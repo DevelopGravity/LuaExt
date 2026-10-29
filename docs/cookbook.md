@@ -530,8 +530,8 @@ Three things make it fit that job rather than `compile()` in a `try`/`catch`:
 - **The sandbox's limits apply**, because it is an instance method. `maxSourceBytes` above
   refuses an oversized submission before the parser sees it — and reports `valid: false`
   with a `line` of `null`, since a size refusal has no position in the file. The CPU and
-  wall-clock limits bound the parse too: a breach throws `CpuLimitError` or
-  `WallClockLimitError` rather than returning `valid: false`, and a reused sandbox whose
+  wall-clock limits bound the parse too: a breach throws `CpuLimitError`,
+  `WallClockLimitError` or `HostAbortError` rather than returning `valid: false`, and a reused sandbox whose
   lifetime budget is already spent refuses to validate at all.
 - **Only a parse failure is data.** A closed sandbox, a cross-thread call or a limit breach
   still throws: those say something went wrong on the *host*, and reporting them as "your Lua is

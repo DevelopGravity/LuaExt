@@ -271,8 +271,9 @@ typedef struct {
 	size_t max_string_length;
 
 	/*
-	 * The parser runs before any interrupt hook can fire, so pathological
-	 * sources are bounded by length rather than by the CPU limit.
+	 * The byte ceiling bounds the memory a hostile source can make the parser
+	 * build; the CPU and wall-clock limits bound its time, because the parse
+	 * runs inside the armed window.
 	 */
 	size_t max_source_bytes;
 

@@ -374,8 +374,9 @@ final readonly class Limits
     public int $maxStringLength;
 
     /**
-     * Longest chunk that may be compiled. The parser runs before any interrupt
-     * can fire, so pathological sources are bounded by length rather than CPU.
+     * Longest chunk that may be compiled. The byte ceiling bounds the memory a
+     * hostile source can make the parser build; the CPU and wall-clock limits
+     * bound the time it can spend, because the parse runs inside the armed window.
      */
     public int $maxSourceBytes;
 
