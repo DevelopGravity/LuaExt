@@ -222,7 +222,7 @@ static int luaext_phpcall_push_result(lua_State *L)
 typedef enum {
 	LUAEXT_PHPCALL_ARGS_OK,
 	LUAEXT_PHPCALL_ARGS_MISMATCH,  /* message formatted; raise after cleanup */
-	LUAEXT_PHPCALL_ARGS_EXCEPTION, /* a check ran PHP that threw; EG(exception) rules */
+	LUAEXT_PHPCALL_ARGS_EXCEPTION, /* defensive: an exception already pending; the gate itself never produces one */
 } luaext_phpcall_args_verdict;
 
 /*
@@ -388,8 +388,9 @@ static bool luaext_phpcall_object_matches(const zend_function *fn, const zend_ty
  * converted in place; the result is a non-refcounted double, so a LATER
  * argument refusing strands nothing).
  *
- * The `callable` member of a type admits only a Closure or a LuaFunction
- * object: pure C, no PHP runs here. A Lua string or table is never resolved
+ * The `callable` member of a type admits only a LuaFunction object (the one
+ * callable a script can supply) or, defensively, a Closure -- a script cannot
+ * pass a Closure today, as it fails to convert to Lua. Pure C, no PHP runs here. A Lua string or table is never resolved
  * as a callable, however PHP would read it ("shell_exec", {"Class", "method"}):
  * the script must not be able to name a host function and have it called. A
  * union that also lists `string` / `array` still takes that text or table
@@ -405,6 +406,7 @@ static bool luaext_phpcall_arg_matches(const zend_function *fn, const zend_type 
 			return true;
 		}
 
+		/* The Closure branch is defensive: a script cannot supply one. */
 		return (mask & MAY_BE_CALLABLE) != 0 &&
 			   (instanceof_function(Z_OBJCE_P(arg), zend_ce_closure) ||
 				instanceof_function(Z_OBJCE_P(arg), luaext_ce_lua_function));
@@ -649,10 +651,10 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		bool gate_paused = false;
 
 		/*
-		 * The gate no longer runs host PHP itself (the callable check is pure
-		 * C), and type-name resolution never autoloads. The in_php frame and
-		 * billHostTime pause are kept for class-name resolution, matching the
-		 * dispatch below.
+		 * The gate runs no host PHP today: the callable check is pure C and
+		 * class-name resolution never autoloads. The in_php frame and
+		 * billHostTime pause are kept only as cheap defence, in case a future
+		 * check does run PHP, and to match the dispatch below.
 		 */
 		sandbox->in_php++;
 
@@ -666,10 +668,10 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		sandbox->in_php--;
 
 		/*
-		 * The check's own PHP can throw and still answer "callable" — a user
-		 * error handler, most easily. The engine refuses to run anything with
-		 * an exception pending, so that crossing will never happen and must
-		 * not be billed as one.
+		 * Defensive: the gate runs no PHP today, so it cannot raise. Should an
+		 * exception ever be pending anyway (a future check that runs PHP), the
+		 * engine refuses to run anything with one pending, so that crossing
+		 * will never happen and must not be billed as one.
 		 */
 		if (verdict == LUAEXT_PHPCALL_ARGS_OK && EG(exception) != NULL) {
 			verdict = LUAEXT_PHPCALL_ARGS_EXCEPTION;

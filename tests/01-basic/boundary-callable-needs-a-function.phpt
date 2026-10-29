@@ -38,7 +38,6 @@ $sandbox->registerLibrary('t', [
 	'either' => static fn (callable|string $value): string => get_debug_type($value),
 	'data' => static fn (callable|array $value): string => get_debug_type($value),
 	'many' => static fn (callable ...$fns): int => count($fns),
-	'closure' => static fn (): Closure => static fn (): int => 1,
 ]);
 // Internal functions registered directly cross the same gate.
 $sandbox->registerLibrary('arr', ['map' => 'array_map']);
