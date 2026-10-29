@@ -324,6 +324,14 @@ void luaext_vfs_note_bytes(luaext_sandbox *sandbox, size_t bytes);
 void luaext_vfs_note_file_removed(luaext_sandbox *sandbox);
 
 /*
+ * A ghost handle (slot_charged at open) reached the backend with a write, so the
+ * file exists and its slot is spent. `was_ghost` is the flag as it stood BEFORE
+ * the crossing; the backend may have closed the handle during it.
+ */
+void luaext_vfs_note_ghost_written(luaext_sandbox *sandbox, luaext_vfs_handle *handle,
+								   bool was_ghost);
+
+/*
  * Uncharged stat. `*is_file` is true only for an existing non-directory; a
  * VfsError refusal reads as "not a file". A false return means a Lua error was
  * raised or a PHP exception is pending, exactly as for luaext_vfs_call().

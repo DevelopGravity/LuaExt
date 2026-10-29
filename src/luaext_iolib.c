@@ -696,6 +696,7 @@ static int luaext_iolib_file_write(lua_State *L)
 		if (handle->ranged) {
 			zval args[3];
 			zval result;
+			bool was_ghost;
 			zend_string *refusal = NULL;
 			zend_string *payload;
 
@@ -718,6 +719,8 @@ static int luaext_iolib_file_write(lua_State *L)
 			 * write refused by the operations quota leaked its whole payload, at
 			 * whatever size the script picked.
 			 */
+			was_ghost = handle->slot_charged;
+
 			ZVAL_STR(&args[0], handle->path);
 			ZVAL_LONG(&args[1], (zend_long)handle->offset);
 			ZVAL_STR(&args[2], payload);
@@ -731,7 +734,7 @@ static int luaext_iolib_file_write(lua_State *L)
 			zval_ptr_dtor(&result);
 
 			/* The file exists now, so the slot taken for it at open is spent. */
-			handle->slot_charged = false;
+			luaext_vfs_note_ghost_written(sandbox, handle, was_ghost);
 		} else {
 			/*
 			 * Splice into the buffer. The write may land past the current end,
