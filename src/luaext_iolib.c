@@ -291,6 +291,16 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 		size_t string_limit = sandbox->policy.limits.max_string_length;
 		int produced;
 
+		/*
+		 * Defence only: check_range keeps every offset a script sets within
+		 * ZEND_LONG_MAX, but a backend that returns more than it was asked for
+		 * pushes `offset += produced` over the edge, and the cast below would
+		 * hand the next call a negative offset.
+		 */
+		if (handle->offset > (uint64_t)ZEND_LONG_MAX) {
+			return luaL_error(L, "A file offset past the largest position a backend can be given");
+		}
+
 		ZVAL_STR(&args[0], handle->path);
 		ZVAL_LONG(&args[1], (zend_long)handle->offset);
 		/*

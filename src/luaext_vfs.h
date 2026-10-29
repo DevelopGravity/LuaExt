@@ -120,6 +120,11 @@ bool luaext_vfs_charge_operation(lua_State *L, luaext_sandbox *sandbox);
 luaext_vfs_result luaext_vfs_call(lua_State *L, luaext_sandbox *sandbox, const char *method,
 								  uint32_t argc, zval *args, zval *result, zend_string **refusal);
 
+/*
+ * Refuses a range a backend cannot be given: a negative offset or length, a
+ * wrapped sum, a range past VfsQuota::$maxFileBytes, or an end position past
+ * ZEND_LONG_MAX (the largest integer PHP can pass to readRange()/writeRange()).
+ */
 bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Integer offset,
 							lua_Integer length, uint64_t *end_position);
 

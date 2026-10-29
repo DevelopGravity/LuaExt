@@ -331,6 +331,21 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 	end = (uint64_t)offset + (uint64_t)length;
 
 	/*
+	 * Every offset a handle holds passed through here, so this one bound is what
+	 * keeps the later (zend_long)handle->offset casts non-negative: past
+	 * ZEND_LONG_MAX the cast turns the position into a negative integer that
+	 * reaches the backend's readRange()/writeRange(). Also right where
+	 * zend_long is 32 bits wide.
+	 */
+	if (end > (uint64_t)ZEND_LONG_MAX) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
+						   "A file range ending at %llu is past the largest position a backend "
+						   "can be given (%lld)",
+						   (unsigned long long)end, (long long)ZEND_LONG_MAX);
+		return false;
+	}
+
+	/*
 	 * The END position, not the length. A one-byte write at offset 2^40 asks the
 	 * backend to hold a one terabyte file, and judging it by the single byte it
 	 * carries is how a sparse write walks straight through a per-file quota.
