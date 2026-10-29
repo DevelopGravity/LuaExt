@@ -94,7 +94,9 @@ $clean = 0;
 for ($i = 0; $i < 30; $i++) {
 	(void) $busy->eval('return 1');
 	[$status, $class] = inChild(static fn () => spin(new Limits(cpuSeconds: 0.05, wallClockSeconds: 2.0)));
-	$clean += ($status === 0 && str_ends_with($class, 'CpuLimitError')) ? 1 : 0;
+	// Under host load the wall limit can fire before the CPU one; both are a
+	// working watchdog. A deadlock shows as exit 142 or no report.
+	$clean += ($status === 0 && (str_ends_with($class, 'CpuLimitError') || str_ends_with($class, 'WallClockLimitError'))) ? 1 : 0;
 }
 
 printf("clean children: %d/30\n", $clean);

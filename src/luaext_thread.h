@@ -122,8 +122,8 @@ void luaext_once_run(luaext_once *once, void (*routine)(void));
  *
  * DELIBERATE COST: on POSIX a successful registration also pins this image in
  * memory (RTLD_NODELETE), so dlclose at module shutdown never unmaps it. The
- * handlers cannot be unregistered, and macOS and musl keep them after dlclose,
- * so an unmapped image would crash the next fork() in the process (Apache
+ * handlers cannot be unregistered, and macOS keeps them after dlclose (musl
+ * never unmaps), so an unmapped image would crash the next fork() in the process (Apache
  * graceful restart, embed hosts that unload PHP). On a reload the same image
  * returns with its static "registered" state, so no duplicate handlers are
  * added. There is no automated test: it needs a dlopen/dlclose/fork cycle
