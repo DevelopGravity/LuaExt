@@ -93,8 +93,8 @@ struct luaext_watch_slot {
 	uint64_t generation;
 
 	/*
-	 * Which thread built this slot. Written under the slot lock in acquire and
-	 * read only by the fork handlers, which hold every slot lock.
+	 * Which thread built this slot. Written under the slot lock in acquire; it
+	 * exists for the per-slot clock fixup in the fork child that follows.
 	 */
 	uintptr_t owner;
 
