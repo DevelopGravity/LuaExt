@@ -297,6 +297,20 @@ void luaext_thread_join(luaext_thread *thread)
 #endif
 }
 
+bool luaext_atfork_register(void (*prepare)(void), void (*parent)(void), void (*child)(void))
+{
+#if defined(_WIN32)
+	/* Windows has no fork(), so there is nothing to run handlers around. */
+	(void)prepare;
+	(void)parent;
+	(void)child;
+
+	return true;
+#else
+	return pthread_atfork(prepare, parent, child) == 0;
+#endif
+}
+
 uintptr_t luaext_thread_self(void)
 {
 #if defined(_WIN32)

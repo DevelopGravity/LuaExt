@@ -114,6 +114,14 @@ void luaext_cond_wait_for(luaext_cond *cond, luaext_mutex *mutex, uint64_t ns);
  */
 void luaext_once_run(luaext_once *once, void (*routine)(void));
 
+/*
+ * Register handlers that run around fork(), in the forking thread: `prepare`
+ * before it, `parent` and `child` after it in the respective process. Any of
+ * them may be NULL. Registration is permanent and cannot be undone, so callers
+ * register once. Windows has no fork; this is a no-op that reports success.
+ */
+bool luaext_atfork_register(void (*prepare)(void), void (*parent)(void), void (*child)(void));
+
 bool luaext_thread_start(luaext_thread *thread, void *(*entry)(void *), void *arg);
 void luaext_thread_join(luaext_thread *thread);
 
