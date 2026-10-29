@@ -56,9 +56,9 @@ $probe = static function (string $label, string $expression) use ($sandbox): voi
 $probe('function', 't.only(function() end)');
 $probe('name-string', 't.only("strtoupper")');
 $probe('static-string', 't.only("Closure::fromCallable")');
-$probe('table-callable', 't.only({"Box", "make"})');
+$probe('table-callable', 't.only({[0]="Box",[1]="make"})');
 $probe('union-string', 't.either("strtoupper")');
-$probe('union-table', 't.either({"strtoupper"})');
+$probe('union-table', 't.either({[0]="strtoupper"})');
 $probe('union-array-table', 't.data({"x"})');
 $probe('union-array-function', 't.data(function() end)');
 $probe('variadic-ok', 't.many(function() end, function() end)');
@@ -67,7 +67,7 @@ $probe('internal-map', 'arr.map("php_uname", {"s"})');
 $probe('internal-map-fn', '#arr.map(function(x) return x end, {"s"})');
 $probe('proxy-method', 'Box.new():apply("shell_exec")');
 $probe('proxy-method-fn', 'Box.new():apply(function() end)');
-$probe('proxy-static', 'Box.make(function() end, {"a", "b"})');
+$probe('proxy-static', 'Box.make(function() end, {[0]="Box",[1]="make"})');
 $probe('invokable-object', 't.only(inv)');
 
 $sandbox->close();

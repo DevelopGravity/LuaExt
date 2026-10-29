@@ -222,7 +222,7 @@ static int luaext_phpcall_push_result(lua_State *L)
 typedef enum {
 	LUAEXT_PHPCALL_ARGS_OK,
 	LUAEXT_PHPCALL_ARGS_MISMATCH,  /* message formatted; raise after cleanup */
-	LUAEXT_PHPCALL_ARGS_EXCEPTION, /* defensive: an exception already pending; the gate itself never produces one */
+	LUAEXT_PHPCALL_ARGS_EXCEPTION, /* defensive: exception already pending; never produced here */
 } luaext_phpcall_args_verdict;
 
 /*
@@ -390,12 +390,13 @@ static bool luaext_phpcall_object_matches(const zend_function *fn, const zend_ty
  *
  * The `callable` member of a type admits only a LuaFunction object (the one
  * callable a script can supply) or, defensively, a Closure -- a script cannot
- * pass a Closure today, as it fails to convert to Lua. Pure C, no PHP runs here. A Lua string or table is never resolved
- * as a callable, however PHP would read it ("shell_exec", {"Class", "method"}):
- * the script must not be able to name a host function and have it called. A
- * union that also lists `string` / `array` still takes that text or table
- * through the declared member, which ZEND_TYPE_CONTAINS_CODE settles in the
- * caller before this runs -- the host that wrote `string` asked for the data.
+ * pass a Closure today, as it fails to convert to Lua. Pure C, no PHP runs
+ * here. A Lua string or table is never resolved as a callable, however PHP
+ * would read it ("shell_exec", {"Class", "method"}): the script must not be
+ * able to name a host function and have it called. A union that also lists
+ * `string` / `array` still takes that text or table through the declared
+ * member, which ZEND_TYPE_CONTAINS_CODE settles in the caller before this
+ * runs -- the host that wrote `string` asked for the data.
  */
 static bool luaext_phpcall_arg_matches(const zend_function *fn, const zend_type *type, zval *arg)
 {
@@ -433,9 +434,8 @@ static const char *luaext_phpcall_arg_name(const zend_function *fn, const zend_a
 /*
  * Arity and per-argument types for the call about to be made. On MISMATCH the
  * refusal is formatted into `message` and raised by the caller once the frame
- * owns nothing; nothing here raises. Runs no user PHP except the callable
- * check, whose thrown exception becomes the EXCEPTION verdict and routes
- * through the boundary's ordinary exception path.
+ * owns nothing; nothing here raises. Pure C: no user PHP runs, and the
+ * EXCEPTION verdict is never returned from here.
  */
 static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcall_target *target,
 															 zval *params, uint32_t argc,
