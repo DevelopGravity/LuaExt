@@ -609,24 +609,25 @@ typedef struct {
 
 	/*
 	 * Whether the PHP-side bytes this conversion allocates are charged against
-	 * the sandbox's memory limit -- and why that is the caller's decision rather
-	 * than a property of converting.
+	 * the sandbox's memory limit.
 	 *
 	 * A Lua string is already billed by lua_Alloc, but the PHP copy made here is
 	 * a SECOND allocation the limit never saw: hand a callback a large string and
 	 * the process holds both, so a sandbox capped at N bytes transiently holds
 	 * appreciably more. Tables are worse than strings, since a PHP array costs
-	 * more per element than a Lua table does.
+	 * more per element than a Lua table does, and a table that shares a
+	 * sub-table is expanded once per reference.
 	 *
-	 * It cannot simply be charged everywhere, because a charge is only honest if
-	 * something discharges it. Of the three callers, exactly one owns the zvals
-	 * it asks for: the callback bridge frees its params array when the call
-	 * returns. The other two -- an eval/call result and a global getter -- hand
-	 * the zval to PHP, whose lifetime we neither know nor control, so charging
-	 * there would burn budget that is never given back and shrink the effective
-	 * limit on every call until the sandbox refused to run.
+	 * A charge is only honest if something discharges it, so the caller that
+	 * owns the lifetime decides how long it is held. The callback bridge holds
+	 * it until the call returns and its params array is freed. The result paths
+	 * (eval/call results and a global getter) bill for the walk and discharge
+	 * the moment it ends, success or failure: from then on the zval is PHP's and
+	 * PHP's own memory_limit governs it, but while it is being built the peak is
+	 * bounded by the sandbox's remaining headroom. Holding that charge past the
+	 * walk would burn budget nothing ever gives back.
 	 *
-	 * So the converter MEASURES (always, into `produced`) and the boundary that
+	 * The converter MEASURES (always, into `produced`) and the boundary that
 	 * owns the lifetime DECIDES (by setting `bill`). Callers that bill must
 	 * discharge `produced` when they release the values.
 	 */
@@ -1124,7 +1125,18 @@ static bool luaext_convert_to_zval_inner(luaext_sandbox *sandbox, lua_State *L, 
 
 bool luaext_convert_to_zval(luaext_sandbox *sandbox, lua_State *L, int index, zval *out)
 {
-	return luaext_convert_to_zval_inner(sandbox, L, index, out, false, NULL);
+	size_t produced = 0;
+	bool converted;
+
+	/* Billed for the walk only; see luaext_convert_to_ctx::bill. A NULL sandbox
+	 * has nothing to charge. */
+	converted = luaext_convert_to_zval_inner(sandbox, L, index, out, sandbox != NULL, &produced);
+
+	if (sandbox != NULL) {
+		luaext_alloc_discharge(sandbox, produced);
+	}
+
+	return converted;
 }
 
 bool luaext_convert_to_zval_billed(luaext_sandbox *sandbox, lua_State *L, int index, zval *out,
@@ -1140,6 +1152,9 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	int base;
 	int offset;
 	bool converted = true;
+	luaext_convert_to_ctx ctx = {0};
+	luaext_convert_step root;
+	char label[48];
 
 	if (count <= 0) {
 		array_init(out);
@@ -1158,38 +1173,47 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 		return false;
 	}
 
-	array_init_size(out, (uint32_t)count);
+	/*
+	 * One context for every returned value: the walk is billed as a whole, so a
+	 * string returned four times is four copies against one budget rather than
+	 * four separate budgets. Zeroed, because `bill` and `produced` decide
+	 * whether the memory limit is charged. Billed for the walk only and
+	 * discharged below on every path, since the zvals are PHP's afterwards.
+	 */
+	ctx.sandbox = sandbox;
+	ctx.L = L;
+	ctx.root = label;
+	ctx.max_depth = luaext_convert_depth_limit(sandbox);
+	ctx.bill = sandbox != NULL;
 
 	LUAEXT_NO_RAISE_BEGIN(L);
 
+	/* The outer array is PHP memory too, and is paid for before it exists. */
+	luaext_convert_step_root(&root);
+	snprintf(label, sizeof(label), "return values");
+
+	if (!luaext_convert_account(&ctx, (size_t)count * sizeof(Bucket), &root)) {
+		array_init(out);
+		LUAEXT_NO_RAISE_END(L);
+		if (sandbox != NULL) {
+			luaext_alloc_discharge(sandbox, ctx.produced);
+		}
+
+		return false;
+	}
+
+	array_init_size(out, (uint32_t)count);
+
 	for (offset = 0; offset < count && converted; offset++) {
-		/*
-		 * Zeroed, and that is a FIX rather than tidying: this site assigned only
-		 * sandbox/L/root/max_depth and left `bill` and `produced` as stack
-		 * garbage, both of which luaext_convert_account() reads. A non-zero
-		 * `bill` here charges the memory limit for values on the results path --
-		 * the one path the design says must never be charged, because nothing
-		 * ever discharges it. It would have shrunk the effective limit on every
-		 * call until the sandbox refused to run, and only stayed invisible
-		 * because that stack slot happened to be zero.
-		 */
-		luaext_convert_to_ctx ctx = {0};
-		luaext_convert_step root;
-		char label[48];
+		luaext_convert_step element_root;
 		zval element;
 
 		snprintf(label, sizeof(label), "return value %d", offset + 1);
-
-		ctx.sandbox = sandbox;
-		ctx.L = L;
-		ctx.root = label;
-		ctx.max_depth = luaext_convert_depth_limit(sandbox);
-
-		luaext_convert_step_root(&root);
+		luaext_convert_step_root(&element_root);
 
 		ZVAL_UNDEF(&element);
 
-		converted = luaext_convert_value(&ctx, base + offset, &root, 0, &element);
+		converted = luaext_convert_value(&ctx, base + offset, &element_root, 0, &element);
 
 		if (converted) {
 			/* Zero-indexed and in stack order, which is the shape every
@@ -1203,6 +1227,10 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	if (!converted) {
 		zval_ptr_dtor(out);
 		array_init(out);
+	}
+
+	if (sandbox != NULL) {
+		luaext_alloc_discharge(sandbox, ctx.produced);
 	}
 
 	return converted;
