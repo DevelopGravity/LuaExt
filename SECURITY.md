@@ -12,7 +12,7 @@ LuaExt's entire purpose is running Lua code you do not trust. This document is t
 
 **Untrusted-script CPU exhaustion.** A process-wide watchdog thread tracks per-sandbox thread-CPU time against `Limits::cpuSeconds` and raises a sticky interrupt flag when it's exceeded. Delivery is in four tiers:
 
-1. **The interpreter itself.** The vendored `lvm.c` checks the flag at the four back edges a loop can close through — backward jumps, numeric `for`, generic `for`, and tail calls. This is the primary mechanism and it costs no hook: any non-zero `hookmask` sets `ci->u.l.trap`, which makes `vmfetch` call `luaG_traceexec` on *every* instruction, measured at 2.6× on dispatch-bound code.
+1. **The interpreter itself.** The vendored `lvm.c` checks the flag at the four back edges a loop can close through — backward jumps, numeric `for`, generic `for`, and tail calls — and at the entry of every Lua function call (`luaD_precall` in `ldo.c`, which every call reaches, including calls made by `pcall`, coroutines, metamethods, sort comparators, `gsub` callbacks and finalisers). This is the primary mechanism and it costs no hook: any non-zero `hookmask` sets `ci->u.l.trap`, which makes `vmfetch` call `luaG_traceexec` on *every* instruction, measured at 2.6× on dispatch-bound code.
 2. **`LUAEXT_CHECK` in vendored Lua's long-running C loops** — pattern matching, `table.move`/`sort`/`concat`, UTF-8 scanning. This is what makes `table.move(t, 1, 2^40, 1, {})` and catastrophic backtracking interruptible; the older `luasandbox` banned `table.move` outright because it had no equivalent.
 3. **The PHP call boundary.**
 4. **A count hook, only as a fallback** when the watchdog thread could not be started — where its strided clock self-check becomes the only thing that could notice an overrun.
@@ -154,9 +154,9 @@ Disclosure timing is yours to set; say what you want in the report. Absent anyth
 
 Where the interesting surface actually is, roughly in the order a reviewer would get value from it:
 
-- **`third_party/lua-5.5.1/patches/`** — the ten patches applied to the interpreter, each guarded by `LUAEXT_LUA_HOOKS`. This is the smallest diff with the largest consequence: `tools/vendor-lua.sh --check` proves the tree is the pinned tarball plus exactly these, and building with the guard at `0` reproduces stock Lua.
+- **`third_party/lua-5.5.1/patches/`** — the twelve patches applied to the interpreter, each guarded by `LUAEXT_LUA_HOOKS`. This is the smallest diff with the largest consequence: `tools/vendor-lua.sh --check` proves the tree is the pinned tarball plus exactly these, and building with the guard at `0` reproduces stock Lua.
 - **`src/luaext_openlibs.c`** — the standard-library allow-list, assembled member by member into a scratch table rather than scrubbed from an open state. `tests/golden/stdlib/exposed.txt` is the committed surface; `tools/audit-stdlib.php` regenerates it.
-- **Interrupt delivery** — `src/luaext_timers.c` and `src/luaext_watchdog.c`, plus the back-edge checks in the patched `lvm.c`. The question worth asking is whether a script can outrun, outlive or disarm a limit.
+- **Interrupt delivery** — `src/luaext_timers.c` and `src/luaext_watchdog.c`, plus the back-edge checks in the patched `lvm.c` and the call-entry check in the patched `ldo.c`. The question worth asking is whether a script can outrun, outlive or disarm a limit.
 - **The boundary** — `src/luaext_phpcall.c` and `src/luaext_convert.c`, where untrusted values become host values and back.
 - **`tests/03-adversarial/`** — read this first if you want to know what has already been tried. It is append-only, and every entry is an attack that once worked or was thought plausible.
 
