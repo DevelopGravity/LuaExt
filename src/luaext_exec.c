@@ -143,6 +143,12 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 		return false;
 	}
 
+	/* Timed like every other way into the interpreter: a parse is a loop no
+	 * script instruction ever reaches, so without a window nothing could stop
+	 * it. A breach inside it surfaces as the fatal userdata (status != OK); one
+	 * that lands as the parse finishes is reported here instead. */
+	luaext_timers_enter_lua(sandbox, &frame);
+
 	/*
 	 * The security boundary of the whole extension sits in this one argument.
 	 * Lua has no bytecode verifier and has never claimed one: a crafted binary
@@ -150,11 +156,6 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	 * unreachable from a string an untrusted caller supplied; "bt" is only
 	 * reached once the caller has checked the loadBytecode capability.
 	 */
-	/* Timed like every other way into the interpreter: a parse is a loop no
-	 * script instruction ever reaches, so without a window nothing could stop
-	 * it. A breach inside it surfaces as the fatal userdata (status != OK); one
-	 * that lands as the parse finishes is reported here instead. */
-	luaext_timers_enter_lua(sandbox, &frame);
 	status = luaL_loadbufferx(L, code, code_len, chunk_name, allow_binary ? "bt" : "t");
 	interrupted = status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
 	luaext_timers_leave_lua(sandbox, &frame);
