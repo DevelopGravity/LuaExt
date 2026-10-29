@@ -331,11 +331,12 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 	end = (uint64_t)offset + (uint64_t)length;
 
 	/*
-	 * Every offset a handle holds passed through here, so this one bound is what
-	 * keeps the later (zend_long)handle->offset casts non-negative: past
-	 * ZEND_LONG_MAX the cast turns the position into a negative integer that
-	 * reaches the backend's readRange()/writeRange(). Also right where
-	 * zend_long is 32 bits wide.
+	 * Bounds every range a script asks for to ZEND_LONG_MAX: past it the
+	 * (zend_long) cast turns a position into a negative integer that would
+	 * reach the backend's readRange()/writeRange(). Offsets a handle advances
+	 * itself (a read's `offset += produced`) do not pass through here; the ranged
+	 * read refuses a reply that would carry the offset over the same bound.
+	 * Also right where zend_long is 32 bits wide.
 	 */
 	if (end > (uint64_t)ZEND_LONG_MAX) {
 		luaext_error_raise(L, LUAEXT_ERR_VFS, false,

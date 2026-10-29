@@ -292,13 +292,15 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 		int produced;
 
 		/*
-		 * Defence only: check_range keeps every offset a script sets within
-		 * ZEND_LONG_MAX, but a backend that returns more than it was asked for
-		 * pushes `offset += produced` over the edge, and the cast below would
-		 * hand the next call a negative offset.
+		 * Defence only: the reply guard below keeps this offset within
+		 * ZEND_LONG_MAX, and check_range bounds every offset a script sets, but
+		 * the cast must never be the thing that finds out. A position past the
+		 * limit would reach the backend as a negative integer.
 		 */
 		if (handle->offset > (uint64_t)ZEND_LONG_MAX) {
-			return luaL_error(L, "A file offset past the largest position a backend can be given");
+			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
+							   "A file offset past the largest position a backend can be given");
+			return -1;
 		}
 
 		ZVAL_STR(&args[0], handle->path);
@@ -345,6 +347,19 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
 							   "RangedFileSystem::readRange() returned more than "
 							   "Limits::$maxStringLength permits");
+			return -1;
+		}
+
+		/*
+		 * An honest reply to a read at the top of the range can still carry the
+		 * offset past ZEND_LONG_MAX (readRange(PHP_INT_MAX, 512) answering the
+		 * 512 bytes it was asked for). Refused before the offset moves, so no
+		 * handle ever holds a position the backend cannot be given.
+		 */
+		if ((uint64_t)Z_STRLEN(result) > (uint64_t)ZEND_LONG_MAX - handle->offset) {
+			zval_ptr_dtor(&result);
+			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
+							   "A file offset past the largest position a backend can be given");
 			return -1;
 		}
 
