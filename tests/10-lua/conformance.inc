@@ -11,8 +11,9 @@ declare(strict_types=1);
  * here is patched -- interrupt checks at the four back edges of lvm.c and the
  * call entry in ldo.c, LUAEXT_CHECK inside the pattern matcher and
  * table.move/sort/concat, a replaced tostring, a replaced math.randomseed, a
- * rewritten io and os -- and those patches live in exactly the functions a conformance suite covers. Before this
- * directory, a patch that changed an answer shipped green.
+ * rewritten io and os -- and those patches live in exactly the functions a
+ * conformance suite covers. Before this directory, a patch that changed an
+ * answer shipped green.
  *
  * WHY IT REPORTS VALUES, NOT PASS/FAIL. A row here prints what Lua actually
  * produced. A regression then shows up as the wrong answer rather than as the

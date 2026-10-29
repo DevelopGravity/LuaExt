@@ -55,9 +55,10 @@ about 0.2 ns per call.
 ## Reading it honestly
 
 **Run-to-run spread is 0.5–2.6%, which is comparable to most of the per-benchmark
-deltas.** Only the tight loops, at +4% to +5.5%, clearly clear that noise floor, and the
-loop-free `arithmetic` row paying as much as the call-heavy rows shows how much of the
-remainder is code layout rather than the check. The honest quotable range is:
+deltas.** Only the tight loops, at +4% to +5.5%, rise well above that noise floor. The
+`arithmetic` row makes no calls, so the call-entry check cannot account for any of its
+cost: its +4.8% before that check was added was the real back-edge check, and only the
+rise from +4.8% to +5.5% can be put down to code layout. The honest quotable range is:
 
 > **0% to +6% on the interpreter, worst case ~+5.5%, +1.9% across the whole suite.**
 

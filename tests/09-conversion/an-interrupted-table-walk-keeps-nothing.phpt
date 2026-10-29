@@ -30,9 +30,10 @@ use DevelopGravity\LuaExt\SandboxConfig;
 //   1. Sandbox::interrupt() sets the sticky flag synchronously, and a VFS
 //      backend is PHP, so a backend method can set it mid-script.
 //   2. Nothing on the VFS return path delivers it.
-//   3. LUAEXT_VMCHECK is patched into loop back edges and OP_TAILCALL only --
-//      so a plain OP_CALL immediately after reaches argument conversion with
-//      the flag still merely pending.
+//   3. LUAEXT_VMCHECK is patched into loop back edges, OP_TAILCALL and the
+//      entry of a Lua function call -- but a call into a C function does not
+//      pass through it, so such a call immediately after reaches argument
+//      conversion with the flag still merely pending.
 //
 // The table is nested because the leak is the INNER array: the outer one is
 // released by the caller either way, and only the inner is orphaned.
