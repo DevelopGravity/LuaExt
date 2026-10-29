@@ -636,6 +636,7 @@ static int luaext_proxy_new_call(lua_State *L)
 	if (EG(exception) != NULL) {
 		/* Init SUCCEEDED, so the zval holds a fresh object this raise would
 		 * strand; the defer queue carries it to the next boundary drain. */
+		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
 		luaext_error_raise_from_exception(L);
 	}
@@ -654,12 +655,14 @@ static int luaext_proxy_new_call(lua_State *L)
 	 * so it outlives the record; retirement only clears its magic.
 	 */
 	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
+		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
 						   "%s cannot run: its registration was withdrawn", name);
 	}
 
 	if (sandbox->closed || sandbox->L == NULL) {
+		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
 		luaext_error_raise(L, LUAEXT_ERR_ABORT, true, "%s cannot run: its sandbox is gone", name);
 	}
@@ -683,7 +686,13 @@ static int luaext_proxy_new_call(lua_State *L)
 	target.label = ZSTR_VAL(cls->constructor_lua_name);
 	target.first_arg = 2;
 
+	/* The engine marks an object whose constructor did not complete so its
+	 * destructor never runs. The invoke below raises on every failure (throw,
+	 * gate refusal, conversion failure, interrupt), so mark first and clear on
+	 * the one path that returns. */
+	zend_object_store_ctor_failed(object);
 	(void)luaext_phpcall_invoke_target(L, &target);
+	GC_DEL_FLAGS(object, IS_OBJ_DESTRUCTOR_CALLED);
 
 	/* Drop the constructor's nil result; the proxy is the value of `.new`. */
 	lua_settop(L, 1);
