@@ -1,0 +1,26 @@
+Subject: check for an interrupt once per token in the parser
+
+The parser is the one unbounded C loop with no observation point: it
+runs no hook and no VM back edge, so a hostile source cannot be stopped
+once it starts. 'a and a and ...' walks a jump list in 'luaK_concat'
+that grows with every term, and 900 KB ran 16 s under a 0.1 s limit.
+Checking once per token bounds latency to one token's work, which is
+well under a millisecond at the source ceiling. 'luaK_concat' stays
+upstream; the walk is not rewritten. Raising here takes the same path a
+syntax error does, so the buffer and parser state are freed.
+
+--- a/src/llex.c	2026-07-24 06:23:06
++++ b/src/llex.c	2026-10-28 20:43:52
+@@ -586,6 +586,12 @@
+ 
+ 
+ void luaX_next (LexState *ls) {
++#if LUAEXT_LUA_HOOKS
++  /* luaext: the parser is a C loop no hook or VM back edge can reach. One
++  ** relaxed load per token keeps a hostile source interruptible; the walk
++  ** a single token can trigger (luaK_concat) is bounded by maxSourceBytes. */
++  LUAEXT_CHECK(ls->L);
++#endif
+   ls->lastline = ls->linenumber;
+   if (ls->lookahead.token != TK_EOS) {  /* is there a look-ahead token? */
+     ls->t = ls->lookahead;  /* use this one */
