@@ -106,6 +106,8 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	lua_State *L;
 	size_t max_source;
 	int status;
+	bool interrupted;
+	luaext_watch_frame frame;
 
 	if (!luaext_exec_ready(sandbox)) {
 		return false;
@@ -115,12 +117,11 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	max_source = sandbox->policy.limits.max_source_bytes;
 
 	/*
-	 * Before the parser sees a byte of it. Parsing is the one phase no
-	 * interrupt can land in -- the hook that stops a runaway script only runs
-	 * between instructions of a chunk that already compiled -- so a
-	 * pathological source is bounded by its length or not at all. Truncating to
-	 * fit would compile something the caller did not write, which is worse than
-	 * refusing.
+	 * Before the parser sees a byte of it. The parser is bounded twice: by this
+	 * byte ceiling, which caps the memory a hostile source can make it build,
+	 * and by the armed window below, inside which the lexer observes the
+	 * interrupt flag once per token. Truncating to fit would compile something
+	 * the caller did not write, which is worse than refusing.
 	 */
 	if (max_source != 0 && code_len > max_source) {
 		/* SourceLimitError, not SyntaxError: the parser never saw this chunk, so
@@ -149,7 +150,19 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	 * unreachable from a string an untrusted caller supplied; "bt" is only
 	 * reached once the caller has checked the loadBytecode capability.
 	 */
+	/* Timed like every other way into the interpreter: a parse is a loop no
+	 * script instruction ever reaches, so without a window nothing could stop
+	 * it. A breach inside it surfaces as the fatal userdata (status != OK); one
+	 * that lands as the parse finishes is reported here instead. */
+	luaext_timers_enter_lua(sandbox, &frame);
 	status = luaL_loadbufferx(L, code, code_len, chunk_name, allow_binary ? "bt" : "t");
+	interrupted = status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
+	luaext_timers_leave_lua(sandbox, &frame);
+
+	if (interrupted) {
+		lua_pop(L, 1);
+		return false;
+	}
 
 	if (status != LUA_OK) {
 		/* Pops the message the loader pushed, so the stack is as we found it. */
