@@ -207,9 +207,21 @@ static bool luaext_require_load(lua_State *L, luaext_sandbox *sandbox, const cha
 	status = luaL_loadbufferx(L, code, code_len, chunk_name, allow_binary ? "bt" : "t");
 
 	if (status != LUA_OK) {
+		const char *message;
+
+		/*
+		 * The parser observes the interrupt, so a failure here is not always a
+		 * compile error: it can be the fatal limit userdata. That must propagate
+		 * as-is (a CpuLimitError a script cannot catch), never be wrapped into a
+		 * catchable module error.
+		 */
+		if (luaext_error_is_fatal(L, -1)) {
+			lua_error(L);
+		}
+
 		/* The loader's message is on the stack; re-raised as a module error so
 		 * the caller learns which module rather than only what the parser said. */
-		const char *message = lua_tostring(L, -1);
+		message = lua_tostring(L, -1);
 
 		luaext_error_raise(L, LUAEXT_ERR_MODULE, false, "%s",
 						   message != NULL ? message : "the module did not compile");
