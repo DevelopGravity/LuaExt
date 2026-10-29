@@ -1195,6 +1195,7 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	if (!luaext_convert_account(&ctx, (size_t)count * sizeof(Bucket), &root)) {
 		array_init(out);
 		LUAEXT_NO_RAISE_END(L);
+
 		if (sandbox != NULL) {
 			luaext_alloc_discharge(sandbox, ctx.produced);
 		}
