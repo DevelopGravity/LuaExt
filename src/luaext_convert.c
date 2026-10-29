@@ -634,6 +634,10 @@ typedef struct {
 	bool bill;
 	size_t produced;
 
+	/* Bytes charged ahead of need and not yet spent; see luaext_convert_account.
+	 * Always handed back by luaext_convert_settle before a walk returns. */
+	size_t reserve;
+
 	/* Elements walked, for the strided interrupt check. Counts across the whole
 	 * conversion rather than per table, so a wide tree of small tables is bounded
 	 * the same way one large table is. */
@@ -642,6 +646,22 @@ typedef struct {
 
 static bool luaext_convert_value(luaext_convert_to_ctx *ctx, int index, luaext_convert_step *step,
 								 uint32_t depth, zval *out);
+
+/* Size of one advance charge: 256 hash buckets. */
+#define LUAEXT_CONVERT_CHARGE_BLOCK (256 * sizeof(Bucket))
+
+/*
+ * Hand back the unspent part of the advance charge. Must run on every exit of
+ * a walk, so the ledger holds exactly `produced` afterwards.
+ */
+static void luaext_convert_settle(luaext_convert_to_ctx *ctx)
+{
+	if (ctx->bill && ctx->reserve != 0) {
+		luaext_alloc_discharge(ctx->sandbox, ctx->reserve);
+	}
+
+	ctx->reserve = 0;
+}
 
 /*
  * Account for `bytes` of PHP-side allocation, refusing when it does not fit.
@@ -654,20 +674,41 @@ static bool luaext_convert_value(luaext_convert_to_ctx *ctx, int index, luaext_c
 static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
 								   const luaext_convert_step *step)
 {
-	if (ctx->bill && bytes != 0 && !luaext_alloc_charge(ctx->sandbox, bytes)) {
-		/*
-		 * MemoryLimitError, not ConversionError: the value is perfectly
-		 * convertible and the sandbox simply cannot afford it. Reporting it as a
-		 * conversion problem would send a host looking for a type bug.
-		 */
-		char path[LUAEXT_CONVERT_PATH_MAX];
+	if (ctx->bill && bytes != 0) {
+		if (bytes <= ctx->reserve) {
+			/* Already paid for by an earlier block charge. */
+			ctx->reserve -= bytes;
+		} else {
+			/*
+			 * Small items are charged in blocks of 256 buckets: the allocator
+			 * charge is cheap but not free, and a 200000-element result paid it
+			 * 200000 times. The block is still taken BEFORE what it covers is
+			 * built. If it does not fit, fall back to charging exactly what is
+			 * needed, so batching never refuses a conversion that per-item
+			 * charging would have allowed.
+			 */
+			size_t block = bytes < LUAEXT_CONVERT_CHARGE_BLOCK ? LUAEXT_CONVERT_CHARGE_BLOCK : bytes;
 
-		luaext_convert_render_path(ctx->root, step, path, sizeof(path));
-		zend_throw_exception_ex(luaext_ce_memory_limit_error, 0,
-								"Converting %s for the host would need %zu more byte(s) than the "
-								"sandbox's memory limit allows",
-								path, bytes);
-		return false;
+			if (luaext_alloc_charge(ctx->sandbox, block)) {
+				ctx->reserve += block - bytes;
+			} else if (block == bytes || !luaext_alloc_charge(ctx->sandbox, bytes)) {
+				/*
+				 * MemoryLimitError, not ConversionError: the value is perfectly
+				 * convertible and the sandbox simply cannot afford it. Reporting
+				 * it as a conversion problem would send a host looking for a
+				 * type bug.
+				 */
+				char path[LUAEXT_CONVERT_PATH_MAX];
+
+				luaext_convert_render_path(ctx->root, step, path, sizeof(path));
+				zend_throw_exception_ex(
+					luaext_ce_memory_limit_error, 0,
+					"Converting %s for the host would need %zu more byte(s) than the "
+					"sandbox's memory limit allows",
+					path, bytes);
+				return false;
+			}
+		}
 	}
 
 	/*
@@ -1113,6 +1154,7 @@ static bool luaext_convert_to_zval_inner(luaext_sandbox *sandbox, lua_State *L, 
 	LUAEXT_NO_RAISE_BEGIN(L);
 	converted = luaext_convert_value(&ctx, lua_absindex(L, index), &root, 0, out);
 	LUAEXT_NO_RAISE_END(L);
+	luaext_convert_settle(&ctx);
 
 	/* Reported even on failure: a partial conversion has already charged for
 	 * what it managed to build, and the caller has to give that back. */
@@ -1195,6 +1237,7 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	if (!luaext_convert_account(&ctx, (size_t)count * sizeof(Bucket), &root)) {
 		array_init(out);
 		LUAEXT_NO_RAISE_END(L);
+		luaext_convert_settle(&ctx);
 
 		if (sandbox != NULL) {
 			luaext_alloc_discharge(sandbox, ctx.produced);
@@ -1224,6 +1267,7 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	}
 
 	LUAEXT_NO_RAISE_END(L);
+	luaext_convert_settle(&ctx);
 
 	if (!converted) {
 		zval_ptr_dtor(out);
