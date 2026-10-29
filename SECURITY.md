@@ -81,6 +81,8 @@ A blob is always verified against the mode **the sandbox is configured for**, ne
 
 What has **no test coverage** is the behaviour under real concurrency. `.phpt` cannot spawn PHP threads, and the sanitizer legs build NTS php-src, so pool contention, cross-thread slot recycling, and the MSHUTDOWN join have never been exercised against more than one PHP thread. The design is reasoned; it is not demonstrated. Hosts running a threaded SAPI should treat this as the least-proven part of the extension, and should build a sandbox per request rather than caching one across worker threads — a `Sandbox` picked up by a different thread throws `ThreadAffinityError` by design.
 
+**A script cannot make a host `callable` parameter run a function it merely names.** A Lua string or table never satisfies `callable`, however PHP would resolve it (`"shell_exec"`, `{"Class", "method"}`); only a Lua function or a host `Closure` does. The one exception is a parameter whose declared type includes `string`, `array` or `mixed`: there the host asked for the data and must not call it.
+
 **Handing a sandbox to its own script defeats every limit it has.** This is the one failure mode where the host, not the script, is the vulnerability — and it is not guarded against.
 
 Every limit in this extension is enforced in C, below anything a script can reach. But `Sandbox` is an ordinary PHP object, and the callback bridge will expose any callable a host registers. So both of these hand a script the controls:

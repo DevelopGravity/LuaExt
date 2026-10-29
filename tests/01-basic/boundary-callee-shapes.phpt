@@ -72,7 +72,7 @@ $sandbox->registerLibrary('t', [
 	// An explicit nil is an argument, not an omission.
 	'padded' => static fn (int $a, int $b = 7): int => $a + $b,
 
-	// The IS_ARRAY branch of the callable check.
+	// A table never satisfies callable.
 	'call' => static fn (callable $fn): mixed => $fn(),
 
 	// Internal callees go through the same gate: arity, types, prefer-ref.
@@ -134,8 +134,8 @@ union-int-stays-int    ok: int
 union-float            ok: float
 variadic-widens        ok: float,float
 nil-into-optional      err: padded: argument #2 ($b) must be of type int, null given
-array-callable         ok: 7
-array-not-callable     err: call: argument #1 ($fn) must be of type callable, array given
+array-callable         err: call: argument #1 ($fn) must be of type callable, array given (a Lua string or table never satisfies callable; pass a function)
+array-not-callable     err: call: argument #1 ($fn) must be of type callable, array given (a Lua string or table never satisfies callable; pass a function)
 internal-type          err: upper: argument #1 ($string) must be of type string, int given
 internal-arity-over    err: upper expects at most 1 argument(s), 2 given
 internal-arity-under   err: upper expects at least 1 argument(s), 0 given

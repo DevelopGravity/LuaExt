@@ -38,6 +38,7 @@
 #include <string.h>
 
 #include <Zend/zend_attributes.h>
+#include <Zend/zend_closures.h>
 #include <Zend/zend_exceptions.h>
 #include <Zend/zend_smart_str.h>
 
@@ -387,11 +388,15 @@ static bool luaext_phpcall_object_matches(const zend_function *fn, const zend_ty
  * converted in place; the result is a non-refcounted double, so a LATER
  * argument refusing strands nothing).
  *
- * `ran_php` reports that zend_is_callable ran — the one branch that can
- * autoload and reach user error handlers; the caller re-checks EG(exception).
+ * The `callable` member of a type admits only a Closure or a LuaFunction
+ * object: pure C, no PHP runs here. A Lua string or table is never resolved
+ * as a callable, however PHP would read it ("shell_exec", {"Class", "method"}):
+ * the script must not be able to name a host function and have it called. A
+ * union that also lists `string` / `array` still takes that text or table
+ * through the declared member, which ZEND_TYPE_CONTAINS_CODE settles in the
+ * caller before this runs -- the host that wrote `string` asked for the data.
  */
-static bool luaext_phpcall_arg_matches(const zend_function *fn, const zend_type *type, zval *arg,
-									   bool *ran_php)
+static bool luaext_phpcall_arg_matches(const zend_function *fn, const zend_type *type, zval *arg)
 {
 	uint32_t mask = ZEND_TYPE_FULL_MASK(*type);
 
@@ -400,24 +405,9 @@ static bool luaext_phpcall_arg_matches(const zend_function *fn, const zend_type 
 			return true;
 		}
 
-		/* IS_CALLABLE_SUPPRESS_DEPRECATIONS because this is a CHECK, not a
-		 * call: the engine's own arg verification suppresses them too, and the
-		 * dispatch that follows will surface any deprecation exactly once. */
-		if ((mask & MAY_BE_CALLABLE) != 0) {
-			*ran_php = true;
-			return zend_is_callable(arg, IS_CALLABLE_SUPPRESS_DEPRECATIONS, NULL);
-		}
-
-		return false;
-	}
-
-	if ((mask & MAY_BE_CALLABLE) != 0 &&
-		(Z_TYPE_P(arg) == IS_STRING || Z_TYPE_P(arg) == IS_ARRAY)) {
-		*ran_php = true;
-
-		if (zend_is_callable(arg, IS_CALLABLE_SUPPRESS_DEPRECATIONS, NULL)) {
-			return true;
-		}
+		return (mask & MAY_BE_CALLABLE) != 0 &&
+			   (instanceof_function(Z_OBJCE_P(arg), zend_ce_closure) ||
+				instanceof_function(Z_OBJCE_P(arg), luaext_ce_lua_function));
 	}
 
 	return zend_verify_scalar_type_hint(mask, arg, true, false);
@@ -486,7 +476,6 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 	for (index = 0; index < argc; index++) {
 		/* Surplus args of a variadic callee validate against its slot. */
 		const zend_arg_info *info = &fn->common.arg_info[index < declared ? index : declared];
-		bool ran_php = false;
 
 		/* Only a hard by-ref parameter cannot cross. Prefer-ref (array_multisort's
 		 * arrays, sort's array) accepts a plain value, which is exactly what
@@ -505,12 +494,8 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 			continue;
 		}
 
-		if (luaext_phpcall_arg_matches(fn, &info->type, &params[index], &ran_php)) {
+		if (luaext_phpcall_arg_matches(fn, &info->type, &params[index])) {
 			continue;
-		}
-
-		if (ran_php && EG(exception) != NULL) {
-			return LUAEXT_PHPCALL_ARGS_EXCEPTION;
 		}
 
 		{
@@ -518,9 +503,16 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 			 * names its class the way the engine's own TypeError would. */
 			zend_string *expected = luaext_phpcall_type_string(fn, info->type);
 
-			snprintf(message, message_size, "%s: argument #%u ($%s) must be of type %s, %s given",
+			bool named_callable =
+				(ZEND_TYPE_FULL_MASK(info->type) & MAY_BE_CALLABLE) != 0 &&
+				(Z_TYPE(params[index]) == IS_STRING || Z_TYPE(params[index]) == IS_ARRAY);
+
+			snprintf(message, message_size, "%s: argument #%u ($%s) must be of type %s, %s given%s",
 					 label, (unsigned int)(index + 1), luaext_phpcall_arg_name(fn, info),
-					 ZSTR_VAL(expected), zend_zval_value_name(&params[index]));
+					 ZSTR_VAL(expected), zend_zval_value_name(&params[index]),
+					 named_callable ? " (a Lua string or table never satisfies callable; pass a "
+									  "function)"
+									: "");
 			zend_string_release(expected);
 		}
 
@@ -657,12 +649,10 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		bool gate_paused = false;
 
 		/*
-		 * The gate's callable check is the one branch that can run host PHP —
-		 * an autoloader, an error handler — and that work is the host's, not
-		 * the script's: the same in_php frame and billHostTime pause the
-		 * dispatch below applies. Without this, a slow autoloader fired by the
-		 * check was charged to the script's clocks, on a call that might then
-		 * never even be made.
+		 * The gate no longer runs host PHP itself (the callable check is pure
+		 * C), and type-name resolution never autoloads. The in_php frame and
+		 * billHostTime pause are kept for class-name resolution, matching the
+		 * dispatch below.
 		 */
 		sandbox->in_php++;
 
@@ -872,8 +862,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		luaext_error_raise_from_exception(L);
 	}
 
-	/* After the exception routing on purpose: a real exception (including one
-	 * the callable check's autoload threw) outranks the gate's message. */
+	/* After the exception routing on purpose: a real exception outranks the gate's message. */
 	if (verdict == LUAEXT_PHPCALL_ARGS_MISMATCH) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false, "%s", gate_message);
 	}
