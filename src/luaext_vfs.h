@@ -186,6 +186,12 @@ typedef struct {
 	 * that crossed into a re-entrant backend can tell whether the bytes it sent
 	 * are still the bytes the handle holds. */
 	uint32_t revision;
+
+	/* The file this handle was opened on was removed or renamed. A write-back
+	 * would recreate a path the quota has already given back, so it is dropped
+	 * and said so: a dirty orphan's flush and close refuse, and a ranged one
+	 * refuses its crossings. */
+	bool orphaned;
 } luaext_vfs_handle;
 
 /*
@@ -305,8 +311,29 @@ void luaext_vfs_note_bytes(luaext_sandbox *sandbox, size_t bytes);
 
 /*
  * Tell the quota a file is gone, so a script that deletes can create again.
+ *
+ * Called only after a removal has been PROVEN (luaext_vfs_probe_file saw a
+ * file before the delete): a backend whose delete() of a missing path returns
+ * quietly must not hand slots back for files that never existed.
  */
 void luaext_vfs_note_file_removed(luaext_sandbox *sandbox);
+
+/*
+ * Uncharged stat. `*is_file` is true only for an existing non-directory; a
+ * VfsError refusal reads as "not a file". A false return means a Lua error was
+ * raised or a PHP exception is pending, exactly as for luaext_vfs_call().
+ */
+bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *path,
+						   bool *is_file);
+
+/*
+ * Marks every live handle whose path equals `path` orphaned and not dirty. No
+ * backend call, no allocation, no raise.
+ */
+void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path);
+
+/* What a script is told when it uses an orphaned handle. */
+#define LUAEXT_VFS_ORPHANED_MESSAGE "the file was removed or renamed while it was open"
 
 /*
  * Close every handle still open, at the end of the outermost call.

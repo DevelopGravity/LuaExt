@@ -196,6 +196,14 @@ static int luaext_iolib_failed(lua_State *L)
 	return lua_error(L);
 }
 
+/* The refusal an orphaned handle gives for any backend crossing: its file was
+ * removed or renamed, so a ranged read or write would address a path that is no
+ * longer this handle's. */
+static zend_string *luaext_iolib_orphaned_refusal(void)
+{
+	return zend_string_init(LUAEXT_VFS_ORPHANED_MESSAGE, strlen(LUAEXT_VFS_ORPHANED_MESSAGE), 0);
+}
+
 /* `nil, message` -- the conventional Lua shape for a refusal a script may
  * handle. Owns the refusal string: adopted into a collector-owned box BEFORE
  * the push, because lua_pushlstring can raise LUA_ERRMEM and a longjmp runs
@@ -283,6 +291,11 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 		handle->offset = start + take;
 
 		return (int)take;
+	}
+
+	if (handle->orphaned) {
+		*refusal = luaext_iolib_orphaned_refusal();
+		return -1;
 	}
 
 	{
@@ -436,6 +449,11 @@ static int luaext_iolib_read_line(lua_State *L, luaext_sandbox *sandbox, luaext_
 	 * which after the first growth is the box: the buffer's own storage,
 	 * released while B->b still pointed into it.
 	 */
+	if (handle->orphaned) {
+		*refusal = luaext_iolib_orphaned_refusal();
+		return -1;
+	}
+
 	luaL_buffinit(L, &line);
 
 	for (;;) {
@@ -686,7 +704,13 @@ static int luaext_iolib_file_write(lua_State *L)
 			zval args[3];
 			zval result;
 			zend_string *refusal = NULL;
-			zend_string *payload = luaext_vfs_anchor_string(L, sandbox, data, length);
+			zend_string *payload;
+
+			if (handle->orphaned) {
+				return luaext_iolib_refused(L, luaext_iolib_orphaned_refusal());
+			}
+
+			payload = luaext_vfs_anchor_string(L, sandbox, data, length);
 
 			if (payload == NULL) {
 				return lua_error(L);
@@ -767,6 +791,10 @@ static int luaext_iolib_file_seek(lua_State *L)
 			zval args[1];
 			zval result;
 			zend_string *refusal = NULL;
+
+			if (handle->orphaned) {
+				return luaext_iolib_refused(L, luaext_iolib_orphaned_refusal());
+			}
 
 			ZVAL_STR(&args[0], handle->path);
 
@@ -858,6 +886,12 @@ static int luaext_iolib_file_flush(lua_State *L)
 {
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	luaext_vfs_handle *handle = luaext_iolib_check_handle(L, 1);
+
+	/* Nowhere for the bytes to go: the file was removed or renamed under this
+	 * handle. The handle stays open and dirty, so close() says the same. */
+	if (handle->orphaned && handle->dirty) {
+		return luaext_iolib_refused(L, luaext_iolib_orphaned_refusal());
+	}
 
 	if (handle->dirty && handle->buffer != NULL) {
 		zval args[2];

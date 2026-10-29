@@ -686,6 +686,45 @@ void luaext_vfs_note_file_removed(luaext_sandbox *sandbox)
 	}
 }
 
+bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *path,
+						   bool *is_file)
+{
+	zval args[1];
+	zval result;
+	zend_string *refusal = NULL;
+
+	*is_file = false;
+
+	ZVAL_STR(&args[0], path);
+
+	/* Uncharged for the reason the file-count walk is: this is the layer's own
+	 * bookkeeping, and the one charged delete/rename each call already pays
+	 * bounds how often it can run. */
+	if (luaext_vfs_call_maybe_charged(L, sandbox, "stat", 1, args, &result, &refusal, false) !=
+		LUAEXT_VFS_OK) {
+		if (refusal != NULL) {
+			zend_string_release(refusal);
+
+			return true;
+		}
+
+		return false;
+	}
+
+	if (Z_TYPE(result) == IS_OBJECT) {
+		/* A directory is not a file the quota counts, so removing one gives
+		 * nothing back. */
+		zval *flag = zend_read_property(luaext_ce_file_stat, Z_OBJ(result), "isDirectory",
+										strlen("isDirectory"), 1, NULL);
+
+		*is_file = !(flag != NULL && Z_TYPE_P(flag) == IS_TRUE);
+	}
+
+	zval_ptr_dtor(&result);
+
+	return true;
+}
+
 /* -------------------------------------------------------------------------
  * Open files
  * ---------------------------------------------------------------------- */
@@ -776,6 +815,38 @@ luaext_vfs_handle *luaext_vfs_handle_test(lua_State *L, int index)
 	}
 
 	return handle;
+}
+
+void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path)
+{
+	/* Nothing to mark while the sweep runs: it detaches the table first, and a
+	 * remove issued from inside the sweep's own flush is out of scope. */
+	if (!lua_checkstack(L, 3)) {
+		return;
+	}
+
+	if (lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_handles) != LUA_TTABLE) {
+		lua_pop(L, 1);
+		return;
+	}
+
+	lua_pushnil(L);
+
+	while (lua_next(L, -2) != 0) {
+		/* Identity-gated like the sweep: debugMutate can plant any key here. */
+		luaext_vfs_handle *handle = luaext_vfs_handle_test(L, -2);
+
+		lua_pop(L, 1); /* value; the key stays for lua_next */
+
+		if (handle != NULL && !handle->closed && handle->path != NULL &&
+			zend_string_equals(handle->path, path)) {
+			handle->orphaned = true;
+			handle->dirty = false;
+			handle->revision++;
+		}
+	}
+
+	lua_pop(L, 1);
 }
 
 /* Release what a handle owns and stop counting it. Never calls the backend. */
@@ -1018,6 +1089,7 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 {
 	uint32_t cap = sandbox->policy.vfs_quota.max_files;
+	bool counted_now = false;
 
 	if (cap == 0) {
 		return true;
@@ -1032,6 +1104,25 @@ static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 
 		sandbox->vfs_file_count = count;
 		sandbox->vfs_file_count_known = true;
+		counted_now = true;
+	}
+
+	/*
+	 * A counter at the cap is recounted once before it refuses. The count is
+	 * exact on the way down (removals are proven) but can only over-count on the
+	 * way up -- a ranged "w" open of a missing file that never writes, or two
+	 * handles opened on one missing path, charge a slot for a file that does not
+	 * exist -- and fixing that exactly would cost a crossing on every open. A
+	 * count taken in this very call is not taken again.
+	 */
+	if (sandbox->vfs_file_count >= cap && !counted_now) {
+		uint32_t count = 0;
+
+		if (!luaext_vfs_count_files(L, sandbox, "/", cap, 0, &count)) {
+			return false;
+		}
+
+		sandbox->vfs_file_count = count;
 	}
 
 	if (sandbox->vfs_file_count >= cap) {
@@ -1238,8 +1329,11 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 		ZSTR_VAL(handle->buffer)[0] = '\0';
 
 		/* A truncating open of an existing file is itself a change, or closing
-		 * without writing would leave the old contents behind. */
-		handle->dirty = truncate && exists;
+		 * without writing would leave the old contents behind. So is opening a
+		 * missing file for writing: the count was charged for it above, and the
+		 * file has to exist at close to be what the count says. (A ranged handle
+		 * still creates on its first writeRange.) */
+		handle->dirty = truncate || !exists;
 	}
 
 	if (append) {
@@ -1264,6 +1358,16 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 
 	if (handle->closed) {
 		return true;
+	}
+
+	/* The file is gone from under this handle: the bytes have nowhere to go, and
+	 * the script is told rather than left believing they were stored. */
+	if (handle->orphaned && handle->dirty) {
+		luaext_vfs_handle_release(sandbox, handle);
+		*refusal = zend_string_init(LUAEXT_VFS_ORPHANED_MESSAGE,
+									strlen(LUAEXT_VFS_ORPHANED_MESSAGE), 0);
+
+		return false;
 	}
 
 	if (handle->dirty && handle->buffer != NULL) {

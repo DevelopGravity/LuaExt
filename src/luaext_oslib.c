@@ -56,6 +56,7 @@
  * time zone sensitive should withhold osTime entirely.
  */
 
+#include "luaext_error.h"
 #include "luaext_openlibs.h"
 #include "luaext_timers.h"
 #include "luaext_vfs.h"
@@ -618,6 +619,17 @@ static int luaext_oslib_difftime(lua_State *L)
  * modify the store, and read access must not imply the ability to delete.
  * ---------------------------------------------------------------------- */
 
+/* A failed probe either raised already or left the host's exception pending;
+ * the pending one must travel out as itself, not as whatever is on the stack. */
+static int luaext_oslib_probe_failed(lua_State *L)
+{
+	if (EG(exception) != NULL) {
+		luaext_error_raise_from_exception(L);
+	}
+
+	return lua_error(L);
+}
+
 static int luaext_oslib_remove(lua_State *L)
 {
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
@@ -625,9 +637,16 @@ static int luaext_oslib_remove(lua_State *L)
 	zend_string *refusal = NULL;
 	zval args[1];
 	zval result;
+	bool was_file = false;
 
 	if (path == NULL) {
 		return lua_error(L);
+	}
+
+	/* Asked first, uncharged: only a delete that removed a file gives a
+	 * maxFiles slot back, and delete() of a missing path may succeed quietly. */
+	if (!luaext_vfs_probe_file(L, sandbox, path, &was_file)) {
+		return luaext_oslib_probe_failed(L);
 	}
 
 	/* Borrowed from a box on the stack, so this frame owns nothing across a call
@@ -652,7 +671,12 @@ static int luaext_oslib_remove(lua_State *L)
 
 	zval_ptr_dtor(&result);
 
-	luaext_vfs_note_file_removed(sandbox);
+	/* Handles still open on the path must not write it back into existence. */
+	luaext_vfs_orphan_handles(L, path);
+
+	if (was_file) {
+		luaext_vfs_note_file_removed(sandbox);
+	}
 
 	lua_pushboolean(L, 1);
 
@@ -667,6 +691,8 @@ static int luaext_oslib_rename(lua_State *L)
 	zend_string *refusal = NULL;
 	zval args[2];
 	zval result;
+	bool from_was_file = false;
+	bool to_was_file = false;
 
 	if (from == NULL) {
 		return lua_error(L);
@@ -678,6 +704,14 @@ static int luaext_oslib_rename(lua_State *L)
 
 	if (to == NULL) {
 		return lua_error(L);
+	}
+
+	/* Both ends asked before the move: two files becoming one is the only rename
+	 * that frees a slot, and renaming over a missing target or from a missing
+	 * source frees none. */
+	if (!luaext_vfs_probe_file(L, sandbox, from, &from_was_file) ||
+		!luaext_vfs_probe_file(L, sandbox, to, &to_was_file)) {
+		return luaext_oslib_probe_failed(L);
 	}
 
 	ZVAL_STR(&args[0], from);
@@ -698,6 +732,14 @@ static int luaext_oslib_rename(lua_State *L)
 	}
 
 	zval_ptr_dtor(&result);
+
+	/* Handles open on either path now point at a file that is not theirs. */
+	luaext_vfs_orphan_handles(L, from);
+	luaext_vfs_orphan_handles(L, to);
+
+	if (from_was_file && to_was_file) {
+		luaext_vfs_note_file_removed(sandbox);
+	}
 
 	lua_pushboolean(L, 1);
 
