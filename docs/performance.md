@@ -57,8 +57,9 @@ about 0.2 ns per call.
 **Run-to-run spread is 0.5–2.6%, which is comparable to most of the per-benchmark
 deltas.** Only the tight loops, at +4% to +5.5%, rise well above that noise floor. The
 `arithmetic` row makes no calls, so the call-entry check cannot account for any of its
-cost: its +4.8% before that check was added was the real back-edge check, and only the
-rise from +4.8% to +5.5% can be put down to code layout. The honest quotable range is:
+cost: it was +4.8% in the 2026-08-25 run (4878718), before that check was added, and
+the rise to +5.5% is 0.7 points, inside that row's own 1.5% run spread, so it is noise.
+The honest quotable range is:
 
 > **0% to +6% on the interpreter, worst case ~+5.5%, +1.9% across the whole suite.**
 
@@ -81,7 +82,7 @@ trap makes `vmfetch` call `luaG_traceexec` on *every instruction*. Raising
 `luaext.hook_count` does not help, because the count throttles the hook body, not the
 per-instruction call that reaches it.
 
-So the `lvm.c` patch buys roughly a **40× reduction in enforcement overhead**
+So the interpreter patches (`lvm.c` and `ldo.c`) buy roughly a **40× reduction in enforcement overhead**
 (+1.9% against +79.6% on the TOTAL row). It is also why `luaext.hook_count=0` no longer voids the limits:
 the interpreter carries the check itself, so there is no INI setting that can silently
 disarm a security guarantee.

@@ -89,9 +89,10 @@ static bool luaext_timers_hook_armed(void)
  * Whether ANYTHING can notice a limit breach.
  *
  * The interpreter's own checks (LUAEXT_VMCHECK at the back edges of the
- * vendored lvm.c, and the call-entry check in ldo.c) observe the interrupt flag without a hook, so luaext.hook_count no
- * longer decides on its own whether a limit can be enforced -- what it decides
- * is whether the fallback self-check exists.
+ * vendored lvm.c, and the call-entry check in ldo.c) observe the interrupt
+ * flag without a hook, so luaext.hook_count no longer decides on its own
+ * whether a limit can be enforced -- what it decides is whether the fallback
+ * self-check exists.
  *
  * Those checks only OBSERVE the flag, though; something still has to SET it.
  * Normally that is the watchdog thread. If the thread could not be started, the
