@@ -192,6 +192,11 @@ typedef struct {
 	 * and said so: a dirty orphan's flush and close refuse, and a ranged one
 	 * refuses its crossings. */
 	bool orphaned;
+
+	/* A ranged open of a missing file took a maxFiles slot for a file that does
+	 * not exist yet. Cleared by the first write that reaches the backend; a handle
+	 * released with it still set gives the slot back. */
+	bool slot_charged;
 } luaext_vfs_handle;
 
 /*
@@ -327,10 +332,18 @@ bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *p
 						   bool *is_file);
 
 /*
- * Marks every live handle whose path equals `path` orphaned and not dirty. No
- * backend call, no allocation, no raise.
+ * Marks every live handle whose path equals `path`, or lies beneath it as a
+ * directory, orphaned and not dirty. No backend call, no allocation, no raise.
  */
 void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path);
+
+/*
+ * What a failed backend crossing leaves behind: raises the host's pending
+ * exception as itself if there is one, else re-raises the Lua error on the
+ * stack. Does not return. Used wherever luaext_vfs_call reports failure with no
+ * refusal, so a host exception is never flattened into whatever is on the stack.
+ */
+int luaext_vfs_failed(lua_State *L);
 
 /* What a script is told when it uses an orphaned handle. */
 #define LUAEXT_VFS_ORPHANED_MESSAGE "the file was removed or renamed while it was open"

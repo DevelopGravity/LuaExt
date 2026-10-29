@@ -619,17 +619,6 @@ static int luaext_oslib_difftime(lua_State *L)
  * modify the store, and read access must not imply the ability to delete.
  * ---------------------------------------------------------------------- */
 
-/* A failed probe either raised already or left the host's exception pending;
- * the pending one must travel out as itself, not as whatever is on the stack. */
-static int luaext_oslib_probe_failed(lua_State *L)
-{
-	if (EG(exception) != NULL) {
-		luaext_error_raise_from_exception(L);
-	}
-
-	return lua_error(L);
-}
-
 static int luaext_oslib_remove(lua_State *L)
 {
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
@@ -646,7 +635,7 @@ static int luaext_oslib_remove(lua_State *L)
 	/* Asked first, uncharged: only a delete that removed a file gives a
 	 * maxFiles slot back, and delete() of a missing path may succeed quietly. */
 	if (!luaext_vfs_probe_file(L, sandbox, path, &was_file)) {
-		return luaext_oslib_probe_failed(L);
+		return luaext_vfs_failed(L);
 	}
 
 	/* Borrowed from a box on the stack, so this frame owns nothing across a call
@@ -656,7 +645,7 @@ static int luaext_oslib_remove(lua_State *L)
 
 	if (luaext_vfs_call(L, sandbox, "delete", 1, args, &result, &refusal) != LUAEXT_VFS_OK) {
 		if (refusal == NULL) {
-			return lua_error(L);
+			return luaext_vfs_failed(L);
 		}
 
 		/* Adopted before the push: lua_pushlstring can raise LUA_ERRMEM, and a
@@ -711,7 +700,7 @@ static int luaext_oslib_rename(lua_State *L)
 	 * source frees none. */
 	if (!luaext_vfs_probe_file(L, sandbox, from, &from_was_file) ||
 		!luaext_vfs_probe_file(L, sandbox, to, &to_was_file)) {
-		return luaext_oslib_probe_failed(L);
+		return luaext_vfs_failed(L);
 	}
 
 	ZVAL_STR(&args[0], from);
@@ -719,7 +708,7 @@ static int luaext_oslib_rename(lua_State *L)
 
 	if (luaext_vfs_call(L, sandbox, "rename", 2, args, &result, &refusal) != LUAEXT_VFS_OK) {
 		if (refusal == NULL) {
-			return lua_error(L);
+			return luaext_vfs_failed(L);
 		}
 
 		/* Same adoption as os.remove's refusal, for the same longjmp. */
@@ -737,8 +726,22 @@ static int luaext_oslib_rename(lua_State *L)
 	luaext_vfs_orphan_handles(L, from);
 	luaext_vfs_orphan_handles(L, to);
 
-	if (from_was_file && to_was_file) {
-		luaext_vfs_note_file_removed(sandbox);
+	/*
+	 * Two files becoming one frees a slot -- but only if the source is really gone.
+	 * A backend where a rename onto the same file does nothing (rename(2)), or
+	 * where two spellings name one file (a case-insensitive disk), still holds it,
+	 * so the source is asked again rather than inferred.
+	 */
+	if (from_was_file && to_was_file && !zend_string_equals(from, to)) {
+		bool from_still_there = false;
+
+		if (!luaext_vfs_probe_file(L, sandbox, from, &from_still_there)) {
+			return luaext_vfs_failed(L);
+		}
+
+		if (!from_still_there) {
+			luaext_vfs_note_file_removed(sandbox);
+		}
 	}
 
 	lua_pushboolean(L, 1);

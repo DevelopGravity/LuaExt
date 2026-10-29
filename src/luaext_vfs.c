@@ -128,11 +128,13 @@ bool luaext_vfs_charge_operation(lua_State *L, luaext_sandbox *sandbox)
  * The body of luaext_vfs_call, with charging made optional.
  *
  * The quota exists to bound what a SCRIPT can demand of the host. The file-count
- * walk is not that: it is this layer's own bookkeeping, run once per sandbox to
- * answer a question the script never asked. Charging it would make creating a
- * file spend a budget the script cannot see, and -- worse -- would put a raising
- * call inside a loop that holds zvals, so exhausting the quota mid-walk would
- * longjmp past every dtor in it.
+ * walk is not that: it is this layer's own bookkeeping, run once per sandbox and
+ * again whenever the count sits at the cap, to answer a question the script never
+ * asked. Charging it per crossing would make creating a file spend a budget the
+ * script cannot see, and -- worse -- would put a raising call inside a loop that
+ * holds zvals, so exhausting the quota mid-walk would longjmp past every dtor in
+ * it. A recount is instead BILLED after the walk (see luaext_vfs_charge_new_file),
+ * where nothing is held.
  */
 static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sandbox *sandbox,
 													   const char *method, uint32_t argc,
@@ -817,6 +819,35 @@ luaext_vfs_handle *luaext_vfs_handle_test(lua_State *L, int index)
 	return handle;
 }
 
+int luaext_vfs_failed(lua_State *L)
+{
+	if (EG(exception) != NULL) {
+		/* Retains the object, decides catchable from its class, does not return. */
+		luaext_error_raise_from_exception(L);
+	}
+
+	/* No exception means luaext_error_raise already ran and did not return, so
+	 * this is unreachable; it keeps the stack value meaningful if that changes. */
+	return lua_error(L);
+}
+
+/* Whether `candidate` is `path` itself or lies beneath it as a directory. */
+static bool luaext_vfs_path_covers(const zend_string *path, const zend_string *candidate)
+{
+	size_t length = ZSTR_LEN(path);
+
+	if (zend_string_equals(path, candidate)) {
+		return true;
+	}
+
+	if (ZSTR_LEN(candidate) <= length || memcmp(ZSTR_VAL(candidate), ZSTR_VAL(path), length) != 0) {
+		return false;
+	}
+
+	/* "/d" covers "/d/x" but not "/dx"; "/" already ends in the separator. */
+	return (length > 0 && ZSTR_VAL(path)[length - 1] == '/') || ZSTR_VAL(candidate)[length] == '/';
+}
+
 void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path)
 {
 	/* Nothing to mark while the sweep runs: it detaches the table first, and a
@@ -839,7 +870,7 @@ void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path)
 		lua_pop(L, 1); /* value; the key stays for lua_next */
 
 		if (handle != NULL && !handle->closed && handle->path != NULL &&
-			zend_string_equals(handle->path, path)) {
+			luaext_vfs_path_covers(path, handle->path)) {
 			handle->orphaned = true;
 			handle->dirty = false;
 			handle->revision++;
@@ -852,6 +883,12 @@ void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path)
 /* Release what a handle owns and stop counting it. Never calls the backend. */
 static void luaext_vfs_handle_release(luaext_sandbox *sandbox, luaext_vfs_handle *handle)
 {
+	/* The file this handle took a slot for was never created. */
+	if (!handle->closed && handle->slot_charged) {
+		handle->slot_charged = false;
+		luaext_vfs_note_file_removed(sandbox);
+	}
+
 	if (handle->buffer_charged != 0) {
 		luaext_vfs_refund_buffer(sandbox, handle->buffer_charged);
 		handle->buffer_charged = 0;
@@ -1117,12 +1154,22 @@ static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 	 */
 	if (sandbox->vfs_file_count >= cap && !counted_now) {
 		uint32_t count = 0;
+		uint64_t crossings_before = sandbox->vfs_operations;
 
 		if (!luaext_vfs_count_files(L, sandbox, "/", cap, 0, &count)) {
 			return false;
 		}
 
 		sandbox->vfs_file_count = count;
+
+		/*
+		 * Billed, not charged: the walk's crossings are added to this call's
+		 * operation count after the fact, with no raise. The next operation the
+		 * script attempts then meets the quota like any other, so a script that
+		 * keeps pushing the count back to the cap cannot make the host walk the
+		 * namespace for free -- it spends maxOperations on the walks it causes.
+		 */
+		sandbox->vfs_ops_this_call += (uint32_t)(sandbox->vfs_operations - crossings_before);
 	}
 
 	if (sandbox->vfs_file_count >= cap) {
@@ -1225,6 +1272,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 	handle->append = append;
 	handle->ranged = sandbox->vfs_ranged;
 	handle->path = zend_string_copy(path);
+	handle->slot_charged = handle->ranged && !exists && sandbox->policy.vfs_quota.max_files != 0;
 
 	lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_filemt);
 	lua_setmetatable(L, -2);

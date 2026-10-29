@@ -186,14 +186,7 @@ static void luaext_iolib_push_stream(lua_State *L, bool is_stderr)
  */
 static int luaext_iolib_failed(lua_State *L)
 {
-	if (EG(exception) != NULL) {
-		/* Retains the object, decides catchable from its class, does not return. */
-		luaext_error_raise_from_exception(L);
-	}
-
-	/* No exception means luaext_error_raise already ran and did not return, so
-	 * this is unreachable; it keeps the stack value meaningful if that changes. */
-	return lua_error(L);
+	return luaext_vfs_failed(L);
 }
 
 /* The refusal an orphaned handle gives for any backend crossing: its file was
@@ -736,6 +729,9 @@ static int luaext_iolib_file_write(lua_State *L)
 
 			luaext_vfs_note_bytes(sandbox, length);
 			zval_ptr_dtor(&result);
+
+			/* The file exists now, so the slot taken for it at open is spent. */
+			handle->slot_charged = false;
 		} else {
 			/*
 			 * Splice into the buffer. The write may land past the current end,
