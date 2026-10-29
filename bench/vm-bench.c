@@ -29,11 +29,11 @@
 #include <time.h>
 
 /*
- * The patched interpreter calls these. In the extension they live in two
- * places: luaext_raise_interrupt and luaext_hook_is_ours belong to the timer
- * subsystem; luaext_string_limit, luaext_raise_string_too_long and
- * luaext_raise_withheld live in src/luaext_error.c; and
- * luaext_withheld_capability lives in src/luaext_openlibs.c. Here every raise
+ * The patched interpreter calls these. In the extension they live in four
+ * files: luaext_raise_interrupt in src/luaext_interrupt.c; luaext_hook_is_ours
+ * in src/luaext_timers.c; luaext_string_limit, luaext_raise_string_too_long
+ * and luaext_raise_withheld in src/luaext_error.c; and
+ * luaext_withheld_capability in src/luaext_openlibs.c. Here every raise
  * path is dead code: the interrupt flag is never raised and the hook is never
  * ours, the string limit is 0 (meaning no limit), and the capability lookup
  * returns NULL, so none of the raise functions is ever reached.
