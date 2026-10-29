@@ -181,6 +181,11 @@ typedef struct {
 	bool ranged; /* streams rather than buffers */
 	bool dirty;	 /* buffer differs from what the backend holds */
 	bool closed;
+
+	/* Bumped whenever the buffer changes or the handle is released, so a flush
+	 * that crossed into a re-entrant backend can tell whether the bytes it sent
+	 * are still the bytes the handle holds. */
+	uint32_t revision;
 } luaext_vfs_handle;
 
 /*

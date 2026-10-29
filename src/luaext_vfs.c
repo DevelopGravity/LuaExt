@@ -796,6 +796,8 @@ static void luaext_vfs_handle_release(luaext_sandbox *sandbox, luaext_vfs_handle
 		handle->path = NULL;
 	}
 
+	handle->revision++;
+
 	if (!handle->closed) {
 		handle->closed = true;
 
@@ -1268,6 +1270,15 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 		zval args[2];
 		zval result;
 
+		/* The backend may re-enter and close this very handle; remember what was
+		 * sent and never read the buffer again. The call frame holds its own
+		 * references to the path and buffer, so the borrowed strings stay valid
+		 * while the handle is released underneath. A re-entrant close inside this
+		 * one flushes once more itself because `dirty` is still set: the
+		 * duplicate write of identical bytes is accepted rather than a guard
+		 * flag a raise could leave stuck. */
+		size_t sent = ZSTR_LEN(handle->buffer);
+
 		ZVAL_STR(&args[0], handle->path);
 		ZVAL_STR(&args[1], handle->buffer);
 
@@ -1282,7 +1293,7 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 			return false;
 		}
 
-		luaext_vfs_note_bytes(sandbox, ZSTR_LEN(handle->buffer));
+		luaext_vfs_note_bytes(sandbox, sent);
 		zval_ptr_dtor(&result);
 		handle->dirty = false;
 	}

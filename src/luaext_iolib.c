@@ -738,6 +738,7 @@ static int luaext_iolib_file_write(lua_State *L)
 
 			handle->buffer = grown;
 			handle->dirty = true;
+			handle->revision++;
 		}
 
 		handle->offset = end;
@@ -863,6 +864,13 @@ static int luaext_iolib_file_flush(lua_State *L)
 		zval result;
 		zend_string *refusal = NULL;
 
+		/* The backend may re-enter and close or rewrite this handle, so what was
+		 * sent is remembered here and the handle is re-checked afterwards. The
+		 * call frame holds its own references to the path and buffer, which keeps
+		 * the borrowed strings valid while the handle is released underneath. */
+		size_t sent = ZSTR_LEN(handle->buffer);
+		uint32_t revision = handle->revision;
+
 		ZVAL_STR(&args[0], handle->path);
 		ZVAL_STR(&args[1], handle->buffer);
 
@@ -877,10 +885,18 @@ static int luaext_iolib_file_flush(lua_State *L)
 		 * skipping this line left every flushed byte out of
 		 * stats()->vfsBytes.
 		 */
-		luaext_vfs_note_bytes(sandbox, ZSTR_LEN(handle->buffer));
+		luaext_vfs_note_bytes(sandbox, sent);
 
 		zval_ptr_dtor(&result);
-		handle->dirty = false;
+
+		if (handle->closed) {
+			return luaL_error(L, "attempt to use a closed file");
+		}
+
+		/* Bytes written during the crossing were never sent: stay dirty. */
+		if (handle->revision == revision) {
+			handle->dirty = false;
+		}
 	}
 
 	lua_pushvalue(L, 1);
