@@ -29,9 +29,14 @@
 #include <time.h>
 
 /*
- * The patched interpreter calls these. In the extension they belong to the
- * timer subsystem; here the flag is never raised, so the raise path is dead
- * code and the hook is never ours.
+ * The patched interpreter calls these. In the extension they live in two
+ * places: luaext_raise_interrupt and luaext_hook_is_ours belong to the timer
+ * subsystem; luaext_string_limit, luaext_raise_string_too_long and
+ * luaext_raise_withheld live in src/luaext_error.c; and
+ * luaext_withheld_capability lives in src/luaext_openlibs.c. Here every raise
+ * path is dead code: the interrupt flag is never raised and the hook is never
+ * ours, the string limit is 0 (meaning no limit), and the capability lookup
+ * returns NULL, so none of the raise functions is ever reached.
  *
  * Deliberately NOT stubbed out of the patches with another #if: the point is to
  * measure the code that actually ships, including the branch that tests the
@@ -86,8 +91,8 @@ typedef struct {
 } benchmark;
 
 /*
- * Chosen so that each one is dominated by a different back edge, because that
- * is where the patches put their cost:
+ * Chosen so that each one is dominated by a different patched site, because
+ * that is where the patches put their cost:
  *
  *   arithmetic / while   backward jump
  *   numeric for          the numeric-'for' back edge
