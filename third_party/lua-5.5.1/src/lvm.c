@@ -1170,11 +1170,14 @@ void luaV_finishOp (lua_State *L) {
 /*
 ** Interrupt check for the VM's own back edges (luaext).
 **
-** A script can only run forever by returning to somewhere it has already
-** been, and in this interpreter there are exactly four ways to do that: a
-** backward jump, the two numeric-'for' back edges, the generic-'for' back
-** edge, and a tail call. Checking those four covers every unbounded loop
-** while leaving straight-line code untouched.
+** A script can only run for unbounded time by closing a loop or by making
+** unboundedly many calls. Loops close through exactly four ways of returning
+** to somewhere already been: a backward jump, the two numeric-'for' back
+** edges, the generic-'for' back edge, and a tail call; those are checked
+** here (and in OP_TAILCALL). Calls are checked where a Lua function is
+** entered, in 'luaD_precall' (ldo.c), which every non-tail call reaches,
+** including the ones that cross a C function. Straight-line code is
+** untouched.
 **
 ** This exists so that the extension does NOT have to keep a LUA_MASKCOUNT
 ** hook armed. Any non-zero 'hookmask' forces 'ci->u.l.trap', which makes

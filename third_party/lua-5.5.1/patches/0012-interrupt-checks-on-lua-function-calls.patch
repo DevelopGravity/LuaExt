@@ -1,0 +1,71 @@
+Subject: check for an interrupt when a Lua function is entered
+
+Patch 0009 rested on the premise that a script can only run forever by
+returning somewhere it has already been. That is true of a loop, and
+false of a call: 'fib(n - 1) + fib(n - 2)' has no backward jump, no
+'for' and no tail call, so the flag was never read and a breach was
+reported only after the work was done (3.9 s under a 0.1 s CPU limit
+for fib(40)).
+
+'luaD_precall' is the single funnel for every entry into a Lua function
+that is not a tail call: OP_CALL, OP_TFORCALL and every metamethod via
+'luaD_call', pcall and xpcall, a coroutine body, table.sort comparators,
+string.gsub callbacks and __gc finalisers. One check there covers all of
+them, including recursion that crosses a C function.
+
+It sits after 'checkstackp', so the error value has stack room even when
+a variadic call left 'top' above the caller's frame, and before
+'prepCallInfo', so the unwind sees the caller's frame and not a
+half-built callee. Tail calls are already checked in OP_TAILCALL, and
+OP_RETURN needs nothing: reaching a return takes a prior call, and a
+loop takes a back edge.
+
+The comment above LUAEXT_VMCHECK in lvm.c is corrected to state the real
+invariant: unbounded time needs a closed loop or unboundedly many calls.
+
+diff --color --color=never -Naur a/src/ldo.c b/src/ldo.c
+--- a/src/ldo.c	2026-10-28 20:56:41
++++ b/src/ldo.c	2026-10-28 20:56:41
+@@ -732,6 +732,19 @@
+       int nfixparams = p->numparams;
+       int fsize = p->maxstacksize;  /* frame size */
+       checkstackp(L, fsize, func);
++#if LUAEXT_LUA_HOOKS
++      /*
++      ** luaext: every entry into a Lua function that is not a tail call
++      ** passes through here -- OP_CALL, and via luaD_call every
++      ** metamethod, pcall, coroutine body, sort comparator, gsub callback
++      ** and finaliser -- so exponential recursion, which has no back edge,
++      ** is stopped here. After 'checkstackp' so the error value has stack
++      ** room even when a variadic call left 'top' above the caller's
++      ** frame; before 'prepCallInfo' so the unwind sees the caller's
++      ** frame, not a half-built callee. OP_CALL has already saved 'pc'.
++      */
++      LUAEXT_CHECK(L);
++#endif
+       L->ci = ci = prepCallInfo(L, func, status, func + 1 + fsize);
+       ci->u.l.savedpc = p->code;  /* starting point */
+       for (; narg < nfixparams; narg++)
+diff --color --color=never -Naur a/src/lvm.c b/src/lvm.c
+--- a/src/lvm.c	2026-10-28 20:56:41
++++ b/src/lvm.c	2026-10-28 20:56:41
+@@ -1170,11 +1170,14 @@
+ /*
+ ** Interrupt check for the VM's own back edges (luaext).
+ **
+-** A script can only run forever by returning to somewhere it has already
+-** been, and in this interpreter there are exactly four ways to do that: a
+-** backward jump, the two numeric-'for' back edges, the generic-'for' back
+-** edge, and a tail call. Checking those four covers every unbounded loop
+-** while leaving straight-line code untouched.
++** A script can only run for unbounded time by closing a loop or by making
++** unboundedly many calls. Loops close through exactly four ways of returning
++** to somewhere already been: a backward jump, the two numeric-'for' back
++** edges, the generic-'for' back edge, and a tail call; those are checked
++** here (and in OP_TAILCALL). Calls are checked where a Lua function is
++** entered, in 'luaD_precall' (ldo.c), which every non-tail call reaches,
++** including the ones that cross a C function. Straight-line code is
++** untouched.
+ **
+ ** This exists so that the extension does NOT have to keep a LUA_MASKCOUNT
+ ** hook armed. Any non-zero 'hookmask' forces 'ci->u.l.trap', which makes

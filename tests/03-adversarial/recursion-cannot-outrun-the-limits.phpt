@@ -1,0 +1,133 @@
+--TEST--
+Recursion that never closes a loop cannot outrun the CPU limit, the wall-clock limit or an interrupt
+--EXTENSIONS--
+luaext
+--SKIPIF--
+<?php
+// Same shape as finalizer-cannot-outlive-limit.phpt: every case runs a recursion
+// that takes seconds when nothing stops it, so a build that cannot enforce the
+// CPU limit at all would only waste the time.
+use DevelopGravity\LuaExt\LimitSupport;
+use DevelopGravity\LuaExt\Sandbox;
+
+if (Sandbox::features()['cpuLimit'] === LimitSupport::Unsupported) {
+	echo "skip this build reports LimitSupport::Unsupported for the CPU limit";
+}
+?>
+--FILE--
+<?php
+
+declare(strict_types=1);
+
+use DevelopGravity\LuaExt\Exception\CpuLimitError;
+use DevelopGravity\LuaExt\Exception\HostAbortError;
+use DevelopGravity\LuaExt\Exception\WallClockLimitError;
+use DevelopGravity\LuaExt\Limits;
+use DevelopGravity\LuaExt\Sandbox;
+use DevelopGravity\LuaExt\SandboxConfig;
+
+/*
+ * The interpreter checked the interrupt flag at backward jumps, 'for' back
+ * edges and tail calls, on the premise that a script can only run forever by
+ * returning somewhere it has already been. Exponential recursion refutes it:
+ * 'fib' has no loop and no tail call, so the flag was never read and the
+ * breach was reported only when the call finally returned (3.9 s under a 0.1 s
+ * limit for fib(40); fib(45) takes ~40 s).
+ *
+ * "stopped" is the message the interrupt path raises; an unfixed build reports
+ * the same class with "reached the end of the call", after the work is done.
+ * "quick" is the second, independent witness: fib(39) takes ~2.4 s unstopped.
+ */
+
+const FIB = 'local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end ';
+const QUICK_SECONDS = 1.5;
+
+function verdict(Sandbox $sandbox, string $script): string
+{
+	$start = microtime(true);
+
+	try {
+		(void) $sandbox->eval($script, '=recursion');
+
+		return 'NOT STOPPED';
+	} catch (CpuLimitError|WallClockLimitError|HostAbortError $error) {
+		return sprintf(
+			'%s stopped=%s quick=%s',
+			(new ReflectionClass($error))->getShortName(),
+			var_export(str_contains($error->getMessage(), 'and was stopped'), true),
+			var_export(microtime(true) - $start < QUICK_SECONDS, true),
+		);
+	}
+}
+
+// 1. CPU limit. The wall limit is generous so only the CPU budget can fire.
+$cpu = new Sandbox(new SandboxConfig(
+	limits: (new Limits())->with(cpuSeconds: 0.1, wallClockSeconds: 5.0),
+));
+echo 'cpu: ', verdict($cpu, FIB . 'local result = fib(39) return result'), "\n";
+$cpu->close();
+
+// 2. Wall-clock limit alone.
+$wall = new Sandbox(new SandboxConfig(
+	limits: (new Limits())->with(cpuSeconds: null, wallClockSeconds: 0.1),
+));
+echo 'wall: ', verdict($wall, FIB . 'local result = fib(39) return result'), "\n";
+$wall->close();
+
+// 3. Sandbox::interrupt(), asked from a host callback. 'reached' counts how
+// many times the script got PAST the recursion: an interrupt that is only
+// noticed once the work is done would still raise, so the class alone proves
+// nothing. (The host call's own return also reads the flag, so this case guards
+// the contract rather than failing without the call-entry check.)
+$reached = 0;
+$sandbox = new Sandbox(new SandboxConfig(
+	limits: (new Limits())->with(cpuSeconds: 5.0, wallClockSeconds: 5.0),
+));
+$sandbox->registerLibrary('host', [
+	'abort' => static function () use ($sandbox): void {
+		$sandbox->interrupt();
+	},
+	'reached' => static function () use (&$reached): void {
+		$reached++;
+	},
+]);
+
+echo 'interrupt: ', verdict($sandbox, FIB . 'host.abort() local result = fib(39) host.reached() return result'), "\n";
+echo 'interrupt reached=', $reached, "\n";
+
+// 4. The raise happens with the stack far above the caller's frame: 'r' passes
+// its 100 varargs on to both recursive calls, so each call is built with 'top'
+// well past the caller's 'ci->top'. The error value has to be built in space
+// the call made sure of first. The wall limit is the asynchronous source here
+// because a host callback's own return would notice an interrupt first.
+$variadic = new Sandbox(new SandboxConfig(
+	limits: (new Limits())->with(cpuSeconds: null, wallClockSeconds: 0.1),
+));
+echo 'variadic: ', verdict($variadic, <<<'LUA'
+	local values = {}
+	for i = 1, 100 do values[i] = i end
+	local function r(n, ...)
+		if n < 2 then return 0 end
+		return r(n - 1, ...) + r(n - 2, ...)
+	end
+	local result = r(32, table.unpack(values))
+	return result
+LUA), "\n";
+$variadic->close();
+
+// An interrupt is not a limit: the unwind must have left the state consistent.
+var_dump($sandbox->eval('return "still alive"', '=after'));
+
+$sandbox->close();
+
+?>
+--EXPECT--
+cpu: CpuLimitError stopped=true quick=true
+wall: WallClockLimitError stopped=true quick=true
+interrupt: HostAbortError stopped=true quick=true
+interrupt reached=0
+variadic: WallClockLimitError stopped=true quick=true
+array(1) {
+  [0]=>
+  string(11) "still alive"
+}

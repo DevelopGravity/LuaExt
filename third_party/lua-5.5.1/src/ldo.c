@@ -732,6 +732,19 @@ CallInfo *luaD_precall (lua_State *L, StkId func, int nresults) {
       int nfixparams = p->numparams;
       int fsize = p->maxstacksize;  /* frame size */
       checkstackp(L, fsize, func);
+#if LUAEXT_LUA_HOOKS
+      /*
+      ** luaext: every entry into a Lua function that is not a tail call
+      ** passes through here -- OP_CALL, and via luaD_call every
+      ** metamethod, pcall, coroutine body, sort comparator, gsub callback
+      ** and finaliser -- so exponential recursion, which has no back edge,
+      ** is stopped here. After 'checkstackp' so the error value has stack
+      ** room even when a variadic call left 'top' above the caller's
+      ** frame; before 'prepCallInfo' so the unwind sees the caller's
+      ** frame, not a half-built callee. OP_CALL has already saved 'pc'.
+      */
+      LUAEXT_CHECK(L);
+#endif
       L->ci = ci = prepCallInfo(L, func, status, func + 1 + fsize);
       ci->u.l.savedpc = p->code;  /* starting point */
       for (; narg < nfixparams; narg++)
