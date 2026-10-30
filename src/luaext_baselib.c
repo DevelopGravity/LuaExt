@@ -133,7 +133,13 @@ static int luaext_baselib_finish(lua_State *L, int status, lua_KContext base)
 						   "limit being reached");
 	}
 
-	if (luaext_error_is_fatal(L, -1)) {
+	/*
+	 * The value in flight may be a <close> handler's replacement for the real
+	 * breach; the latch on the sandbox is the truth. Nothing is rebuilt here
+	 * (that would allocate): the value is re-raised as it is, every enclosing
+	 * boundary repeats this test, and the host boundary classifies from the latch.
+	 */
+	if (luaext_error_is_fatal(L, -1) || luaext_fatal_pending(L)) {
 		return lua_error(L);
 	}
 
@@ -181,6 +187,9 @@ static int luaext_baselib_pcall(lua_State *L)
  * has already happened. The handler is skipped entirely, and the error value is
  * returned exactly as it arrived.
  *
+ * A latched breach counts as a fatal even when the value in flight is not one:
+ * a handler that ran after a breach would be script code running after a fatal.
+ *
  * Nothing in here allocates or raises before the delegation, which is what a
  * message handler must be able to promise: it runs on a stack that has already
  * failed once.
@@ -195,7 +204,7 @@ static int luaext_baselib_xpcall_handler(lua_State *L)
 {
 	lua_settop(L, 1);
 
-	if (luaext_error_is_fatal(L, 1)) {
+	if (luaext_error_is_fatal(L, 1) || luaext_fatal_pending(L)) {
 		return 1;
 	}
 
@@ -684,13 +693,12 @@ static int luaext_baselib_load(lua_State *L)
 	 * return, which hands the script a fatal error as a value it may ignore.
 	 * Re-raised here instead.
 	 *
-	 * The one case this cannot see is a refused ALLOCATION inside the parser:
-	 * Lua raises that with its own preallocated string and no status survives
-	 * the return, so in principle `load(huge)` could answer
-	 * `fail, "not enough memory"` where pcall would have re-raised. Closing that
-	 * properly wants a latched breach flag on the sandbox that every protected
-	 * boundary consults, which is a change to the allocator and error subsystems
-	 * rather than to this one.
+	 * A refused ALLOCATION inside the parser is the case the value cannot show:
+	 * Lua raises it with its own preallocated string and no status survives the
+	 * return, so `load(huge)` could answer `fail, "not enough memory"` where
+	 * pcall would have re-raised. The breach latch on the sandbox is what closes
+	 * that: it is consulted below alongside the value, so a latched breach is
+	 * re-raised whatever load() returned.
 	 *
 	 * IN PRACTICE IT HAS NOT BEEN REACHABLE. Every attempt to drive a parser-side
 	 * refusal produced a fatal MemoryLimitError instead, because the allocator's
@@ -699,9 +707,10 @@ static int luaext_baselib_load(lua_State *L)
 	 * as its `load` case, so if a change to the error path ever does turn a limit
 	 * breach back into a value here, it fails rather than going unnoticed. The
 	 * hazard is left described because the reasoning still holds; what changed is
-	 * that it is now guarded.
+	 * that it is now guarded twice over.
 	 */
-	if (lua_gettop(L) == 2 && lua_isnil(L, 1) && luaext_error_is_fatal(L, 2)) {
+	if (lua_gettop(L) == 2 && lua_isnil(L, 1) &&
+		(luaext_error_is_fatal(L, 2) || luaext_fatal_pending(L))) {
 		lua_remove(L, 1);
 		return lua_error(L);
 	}

@@ -191,7 +191,7 @@ static bool luaext_corolib_is_fatal(lua_State *co, int status)
 		return true;
 	}
 
-	return luaext_error_is_fatal(co, -1);
+	return luaext_error_is_fatal(co, -1) || luaext_fatal_pending(co);
 }
 
 /*
