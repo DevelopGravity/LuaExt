@@ -726,6 +726,22 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
 	return true;
 }
 
+/* Half of the interpreter's 1,000,000-slot stack ceiling (LUAI_MAXSTACK, which
+ * the headers do not export): a refused growth below this is not the ceiling. */
+#define LUAEXT_CONVERT_STACK_FAR_FROM_LIMIT 500000
+
+/*
+ * Tell a memory refusal from a genuine stack-size overflow after a failed
+ * lua_checkstack(). Growing the stack reallocates it through lua_Alloc, so a
+ * ledger at its ceiling refuses the growth; that is a budget refusal, not a
+ * type bug. The depth ceiling can never approach the ceiling by itself, so a
+ * failure with the stack far below the ceiling can only be the allocator.
+ */
+static bool luaext_convert_stack_refusal_is_memory(lua_State *L, int needed)
+{
+	return lua_gettop(L) + needed < LUAEXT_CONVERT_STACK_FAR_FROM_LIMIT;
+}
+
 ZEND_COLD static bool luaext_convert_to_fail(const luaext_convert_to_ctx *ctx,
 											 const luaext_convert_step *step, const char *detail)
 {
@@ -933,6 +949,18 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 	step->container = identity;
 
 	if (!lua_checkstack(L, LUAEXT_CONVERT_SLOTS + 1)) {
+		if (luaext_convert_stack_refusal_is_memory(L, LUAEXT_CONVERT_SLOTS + 1)) {
+			char path[LUAEXT_CONVERT_PATH_MAX];
+
+			luaext_convert_render_path(ctx->root, step, path, sizeof(path));
+			zend_throw_exception_ex(luaext_ce_memory_limit_error, 0,
+									"Converting %s for the host would need more memory than the "
+									"sandbox's memory limit allows",
+									path);
+
+			return false;
+		}
+
 		return luaext_convert_to_fail(
 			ctx, step,
 			"Cannot convert a Lua table to PHP: the interpreter stack cannot grow far enough");
@@ -1433,6 +1461,12 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 	index = lua_absindex(L, index);
 
 	if (!lua_checkstack(L, 5)) {
+		if (luaext_convert_stack_refusal_is_memory(L, 5)) {
+			zend_throw_exception(luaext_ce_memory_limit_error,
+								 "Cannot reference a Lua value: not enough memory", 0);
+			return -1;
+		}
+
 		zend_throw_exception(luaext_ce_conversion_error,
 							 "Cannot reference a Lua value: the interpreter stack cannot grow", 0);
 		return -1;

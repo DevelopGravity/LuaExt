@@ -79,6 +79,36 @@ try {
 	echo "handles: MemoryLimitError\n";
 }
 
+// A walk billed to the ceiling must report the stack growth it cannot afford as
+// a budget refusal, never as a conversion problem. Sweep a band of string
+// lengths so the one that lands the ledger exactly at the ceiling is included.
+$wrong = 0;
+
+for ($length = 2070000; $length <= 2090000; $length += 250) {
+	$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
+	$script = sprintf('local s = string.rep("x", %d) local d = {} local c = d for i=1,60 do c[1] = {} c = c[1] end return s, d', $length);
+
+	try {
+		(void) $sandbox->eval($script, '=deep');
+	} catch (MemoryLimitError) {
+		// expected
+	} catch (Throwable) {
+		$wrong++;
+	}
+}
+
+printf("deep walk at the ceiling never a ConversionError: %s\n", var_export($wrong === 0, true));
+
+// The exact length that used to surface as a ConversionError.
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
+
+try {
+	(void) $sandbox->eval('local s = string.rep("x", 2080254) local d = {} local c = d for i=1,60 do c[1] = {} c = c[1] end return s, d', '=deep');
+	echo "NOT REFUSED\n";
+} catch (MemoryLimitError) {
+	echo "deep: MemoryLimitError\n";
+}
+
 ?>
 --EXPECT--
 getGlobal order difference under 1 KiB: true
@@ -86,3 +116,5 @@ getGlobal element within 1 KiB of the bare string: true
 eval order difference under 1 KiB: true
 eval element within 1 KiB of the bare string: true
 handles: MemoryLimitError
+deep walk at the ceiling never a ConversionError: true
+deep: MemoryLimitError
