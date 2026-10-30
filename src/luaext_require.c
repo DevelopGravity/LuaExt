@@ -305,9 +305,15 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 			continue;
 		}
 
+		/* The box that will hold the path goes up BEFORE any scratch memory
+		 * exists: reserving can raise, and so can a refused charge below, and
+		 * neither may find a buffer this frame still owns. */
+		luaext_vfs_anchor_reserve(L, sandbox);
+
 		expanded = luaext_require_expand(Z_STRVAL_P(entry), Z_STRLEN_P(entry), name, name_len);
 
 		if (expanded == NULL) {
+			lua_pop(L, 1);
 			continue;
 		}
 
@@ -323,6 +329,7 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 			 * fatal: the host wrote it, the script only supplied a name, and one
 			 * unusable entry should not stop the rest of the list being tried. */
 			efree(canonical);
+			lua_pop(L, 1);
 			continue;
 		}
 
@@ -334,12 +341,13 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		 * box holding the path sits on the stack until this iteration is done
 		 * with it; any unwind hands it to the collector instead.
 		 */
-		anchored = luaext_vfs_anchor_string(L, sandbox, canonical, canonical_len);
-		efree(canonical);
-
-		if (anchored == NULL) {
-			return -1;
+		if (!luaext_vfs_anchor_fill(L, sandbox, canonical, canonical_len, &anchored)) {
+			/* Freed before the refusal raises: the longjmp skips this frame. */
+			efree(canonical);
+			luaext_vfs_anchor_refused(L, canonical_len);
 		}
+
+		efree(canonical);
 
 		ZVAL_STR(&args[0], anchored);
 

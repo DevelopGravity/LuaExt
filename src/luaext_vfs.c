@@ -541,7 +541,7 @@ static bool luaext_vfs_try_charge_box(lua_State *L, luaext_sandbox *sandbox,
 	return false;
 }
 
-static void luaext_vfs_raise_charge_refused(lua_State *L, size_t size)
+static ZEND_NORETURN void luaext_vfs_raise_charge_refused(lua_State *L, size_t size)
 {
 	luaext_error_raise(
 		L, LUAEXT_ERR_MEMORY, true,
@@ -552,22 +552,43 @@ static void luaext_vfs_raise_charge_refused(lua_State *L, size_t size)
 zend_string *luaext_vfs_anchor_string(lua_State *L, luaext_sandbox *sandbox, const char *data,
 									  size_t length)
 {
-	luaext_vfs_string_ud *box = luaext_vfs_push_box(L, sandbox);
+	zend_string *held;
 
-	if (box == NULL) {
-		return NULL;
+	luaext_vfs_anchor_reserve(L, sandbox);
+
+	if (!luaext_vfs_anchor_fill(L, sandbox, data, length, &held)) {
+		luaext_vfs_anchor_refused(L, length);
 	}
+
+	return held;
+}
+
+void luaext_vfs_anchor_reserve(lua_State *L, luaext_sandbox *sandbox)
+{
+	/* NULL only after raising, which does not return. */
+	(void)luaext_vfs_push_box(L, sandbox);
+}
+
+bool luaext_vfs_anchor_fill(lua_State *L, luaext_sandbox *sandbox, const char *data, size_t length,
+							zend_string **held)
+{
+	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, -1);
 
 	/* Charged before the copy exists; `held` and `charged` are set together
 	 * with nothing that can raise between them. */
 	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(length))) {
-		luaext_vfs_raise_charge_refused(L, _ZSTR_STRUCT_SIZE(length));
-		return NULL;
+		return false;
 	}
 
 	box->held = zend_string_init(data, length, 0);
+	*held = box->held;
 
-	return box->held;
+	return true;
+}
+
+void luaext_vfs_anchor_refused(lua_State *L, size_t length)
+{
+	luaext_vfs_raise_charge_refused(L, _ZSTR_STRUCT_SIZE(length));
 }
 
 void luaext_vfs_anchor_drop(lua_State *L, luaext_sandbox *sandbox)

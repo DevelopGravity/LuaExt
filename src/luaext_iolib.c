@@ -662,6 +662,7 @@ static int luaext_iolib_file_write(lua_State *L)
 		const char *data;
 		size_t length;
 		uint64_t end;
+		zend_string *payload = NULL;
 
 		/* Re-checked each pass: writeRange crosses into the host once per
 		 * argument, and a backend that re-enters the sandbox can close this
@@ -679,6 +680,27 @@ static int luaext_iolib_file_write(lua_State *L)
 
 		data = lua_tolstring(L, index, &length);
 
+		/*
+		 * A ranged write anchors its payload FIRST. Anchoring can force a
+		 * collection (a refused charge retries after one), and a collection
+		 * runs script finalisers: one holding this file can close it (path
+		 * released, NULL) or seek it anywhere. So nothing about the handle is
+		 * judged until the anchor is in place, and the pass re-checks the
+		 * handle after it -- the box is the top slot while the pass runs.
+		 */
+		if (handle->ranged) {
+			payload = luaext_vfs_anchor_string(L, sandbox, data, length);
+
+			if (payload == NULL) {
+				return lua_error(L);
+			}
+
+			if (handle->closed) {
+				luaext_vfs_anchor_drop(L, sandbox);
+				return luaL_error(L, "attempt to use a closed file");
+			}
+		}
+
 		if (handle->append) {
 			handle->offset = handle->ranged ? handle->offset : ZSTR_LEN(handle->buffer);
 		}
@@ -690,6 +712,8 @@ static int luaext_iolib_file_write(lua_State *L)
 		 */
 		if (!luaext_vfs_check_range(L, sandbox, (lua_Integer)handle->offset, (lua_Integer)length,
 									&end)) {
+			/* A ranged pass leaves its box below the error; the collector
+			 * takes it once the error unwinds. */
 			return lua_error(L);
 		}
 
@@ -698,16 +722,10 @@ static int luaext_iolib_file_write(lua_State *L)
 			zval result;
 			bool was_ghost;
 			zend_string *refusal = NULL;
-			zend_string *payload;
 
 			if (handle->orphaned) {
+				luaext_vfs_anchor_drop(L, sandbox);
 				return luaext_iolib_refused(L, luaext_iolib_orphaned_refusal());
-			}
-
-			payload = luaext_vfs_anchor_string(L, sandbox, data, length);
-
-			if (payload == NULL) {
-				return lua_error(L);
 			}
 
 			/*

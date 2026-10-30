@@ -269,6 +269,25 @@ zend_string *luaext_vfs_anchor_string(lua_State *L, luaext_sandbox *sandbox, con
 									  size_t length);
 
 /*
+ * The three steps of luaext_vfs_anchor_string(), for a caller that owns scratch
+ * memory it must free BEFORE anything can raise. anchor_string() raises on a
+ * refused charge, which longjmps past a caller's efree(); this split lets the
+ * caller free first.
+ *
+ *  1. reserve: push an empty box. Raises (a closing sandbox, no stack, no room
+ *     for the box); call it BEFORE allocating any scratch.
+ *  2. fill: copy `data` into the box on top of the stack, charging the budget.
+ *     Returns false on a refusal with the box still empty and nothing raised.
+ *  3. refused: raise the memory refusal, once the caller has freed its scratch.
+ *
+ * A caller that decides not to fill pops the empty box with lua_pop().
+ */
+void luaext_vfs_anchor_reserve(lua_State *L, luaext_sandbox *sandbox);
+bool luaext_vfs_anchor_fill(lua_State *L, luaext_sandbox *sandbox, const char *data, size_t length,
+							zend_string **held);
+ZEND_NORETURN void luaext_vfs_anchor_refused(lua_State *L, size_t length);
+
+/*
  * Release the anchor box on top of the stack and pop it: the string is freed and
  * its memory charge returned now rather than at the next collection. The box
  * must be the top slot. Only for a payload the callee has finished with; the
