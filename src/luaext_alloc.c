@@ -265,10 +265,12 @@ void *luaext_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 		const size_t growth = nsize - old;
 
 		if (!luaext_alloc_fits(alloc->usage + alloc->charged, alloc->limit, growth)) {
+			alloc->refusals++;
 			return NULL;
 		}
 
 		if (alloc->use_zend_mm && !luaext_alloc_zend_mm_headroom(nsize)) {
+			alloc->refusals++;
 			return NULL;
 		}
 
@@ -281,6 +283,7 @@ void *luaext_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 		 * attempt is refused too it raises a memory error.
 		 */
 		if (block == NULL) {
+			alloc->refusals++;
 			return NULL;
 		}
 
@@ -393,6 +396,11 @@ void luaext_alloc_discharge(luaext_sandbox *sandbox, size_t bytes)
 size_t luaext_alloc_usage(const luaext_sandbox *sandbox)
 {
 	return sandbox->alloc.usage + sandbox->alloc.charged;
+}
+
+size_t luaext_alloc_refusals(const luaext_sandbox *sandbox)
+{
+	return sandbox != NULL ? sandbox->alloc.refusals : 0;
 }
 
 size_t luaext_alloc_peak(const luaext_sandbox *sandbox)

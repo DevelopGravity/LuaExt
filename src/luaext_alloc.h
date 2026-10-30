@@ -42,6 +42,10 @@ void luaext_alloc_discharge(luaext_sandbox *sandbox, size_t bytes);
 /* Live bytes: Lua heap plus host-side charges. */
 size_t luaext_alloc_usage(const luaext_sandbox *sandbox);
 
+/* Growth requests refused so far; compare before and after a call to learn
+ * whether the allocator, rather than some other limit, caused its failure. */
+size_t luaext_alloc_refusals(const luaext_sandbox *sandbox);
+
 /* Highest value luaext_alloc_usage() has reached. */
 size_t luaext_alloc_peak(const luaext_sandbox *sandbox);
 

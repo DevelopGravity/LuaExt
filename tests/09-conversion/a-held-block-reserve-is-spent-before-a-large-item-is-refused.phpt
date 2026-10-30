@@ -99,14 +99,25 @@ for ($length = 2070000; $length <= 2090000; $length += 250) {
 
 printf("deep walk at the ceiling never a ConversionError: %s\n", var_export($wrong === 0, true));
 
-// The exact length that used to surface as a ConversionError.
+// A length over budget under per-item charging too (2083302 is the largest that
+// fits), so the refusal is genuine rather than an artifact of the held reserve.
+// The band just below it, which batching once refused, converts.
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
 
 try {
-	(void) $sandbox->eval('local s = string.rep("x", 2080254) local d = {} local c = d for i=1,60 do c[1] = {} c = c[1] end return s, d', '=deep');
+	(void) $sandbox->eval('local s = string.rep("x", 2083400) local d = {} local c = d for i=1,60 do c[1] = {} c = c[1] end return s, d', '=deep');
 	echo "NOT REFUSED\n";
 } catch (MemoryLimitError) {
 	echo "deep: MemoryLimitError\n";
+}
+
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
+
+try {
+	(void) $sandbox->eval('local s = string.rep("x", 2080600) local d = {} local c = d for i=1,60 do c[1] = {} c = c[1] end return s, d', '=deep');
+	echo "deep, inside the budget: converted\n";
+} catch (Throwable $error) {
+	echo "deep, inside the budget: ", $error::class, "\n";
 }
 
 ?>
@@ -118,3 +129,4 @@ eval element within 1 KiB of the bare string: true
 handles: MemoryLimitError
 deep walk at the ceiling never a ConversionError: true
 deep: MemoryLimitError
+deep, inside the budget: converted

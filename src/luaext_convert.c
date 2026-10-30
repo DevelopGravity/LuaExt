@@ -726,20 +726,43 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
 	return true;
 }
 
-/* Half of the interpreter's 1,000,000-slot stack ceiling (LUAI_MAXSTACK, which
- * the headers do not export): a refused growth below this is not the ceiling. */
-#define LUAEXT_CONVERT_STACK_FAR_FROM_LIMIT 500000
-
 /*
- * Tell a memory refusal from a genuine stack-size overflow after a failed
- * lua_checkstack(). Growing the stack reallocates it through lua_Alloc, so a
- * ledger at its ceiling refuses the growth; that is a budget refusal, not a
- * type bug. The depth ceiling can never approach the ceiling by itself, so a
- * failure with the stack far below the ceiling can only be the allocator.
+ * Grow the interpreter stack by `needed` slots, telling a budget refusal from a
+ * genuine stack-size overflow exactly: growing reallocates the stack through
+ * lua_Alloc, so a failure that moved the allocator's refusal count was the
+ * budget and one that did not was the interpreter's own ceiling. (The stack
+ * height cannot be used for this: lua_gettop is relative to the current frame,
+ * while the ceiling applies to the whole stack, deep recursion included.)
+ *
+ * The advance charge is held against the budget while the walk allocates on
+ * the Lua side, so a refusal with a reserve held is settled and retried once:
+ * batching must never refuse what per-item charging would have allowed.
  */
-static bool luaext_convert_stack_refusal_is_memory(lua_State *L, int needed)
+typedef enum {
+	LUAEXT_CONVERT_STACK_OK,
+	LUAEXT_CONVERT_STACK_MEMORY,
+	LUAEXT_CONVERT_STACK_OVERFLOW,
+} luaext_convert_stack_result;
+
+static luaext_convert_stack_result luaext_convert_grow_stack(luaext_convert_to_ctx *ctx, int needed)
 {
-	return lua_gettop(L) + needed < LUAEXT_CONVERT_STACK_FAR_FROM_LIMIT;
+	size_t before = luaext_alloc_refusals(ctx->sandbox);
+
+	if (lua_checkstack(ctx->L, needed)) {
+		return LUAEXT_CONVERT_STACK_OK;
+	}
+
+	if (luaext_alloc_refusals(ctx->sandbox) != before && ctx->bill && ctx->reserve != 0) {
+		luaext_convert_settle(ctx);
+		before = luaext_alloc_refusals(ctx->sandbox);
+
+		if (lua_checkstack(ctx->L, needed)) {
+			return LUAEXT_CONVERT_STACK_OK;
+		}
+	}
+
+	return luaext_alloc_refusals(ctx->sandbox) != before ? LUAEXT_CONVERT_STACK_MEMORY
+														 : LUAEXT_CONVERT_STACK_OVERFLOW;
 }
 
 ZEND_COLD static bool luaext_convert_to_fail(const luaext_convert_to_ctx *ctx,
@@ -796,6 +819,9 @@ static bool luaext_convert_function(luaext_convert_to_ctx *ctx, int index,
 	 * raise a Lua memory error, and doing that while holding a live zval would
 	 * longjmp past its release.
 	 */
+	/* The registry store allocates on the Lua side: hand back the held advance
+	 * charge first so it does not count against that allocation. */
+	luaext_convert_settle(ctx);
 	ref = luaext_convert_ref_create(ctx->sandbox, ctx->L, index);
 
 	if (ref < LUAEXT_REF_FIRST) {
@@ -948,8 +974,10 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 
 	step->container = identity;
 
-	if (!lua_checkstack(L, LUAEXT_CONVERT_SLOTS + 1)) {
-		if (luaext_convert_stack_refusal_is_memory(L, LUAEXT_CONVERT_SLOTS + 1)) {
+	luaext_convert_stack_result grown = luaext_convert_grow_stack(ctx, LUAEXT_CONVERT_SLOTS + 1);
+
+	if (grown != LUAEXT_CONVERT_STACK_OK) {
+		if (grown == LUAEXT_CONVERT_STACK_MEMORY) {
 			char path[LUAEXT_CONVERT_PATH_MAX];
 
 			luaext_convert_render_path(ctx->root, step, path, sizeof(path));
@@ -1460,8 +1488,10 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 
 	index = lua_absindex(L, index);
 
+	size_t refusals_before = luaext_alloc_refusals(sandbox);
+
 	if (!lua_checkstack(L, 5)) {
-		if (luaext_convert_stack_refusal_is_memory(L, 5)) {
+		if (luaext_alloc_refusals(sandbox) != refusals_before) {
 			zend_throw_exception(luaext_ce_memory_limit_error,
 								 "Cannot reference a Lua value: not enough memory", 0);
 			return -1;

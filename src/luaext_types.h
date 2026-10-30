@@ -395,6 +395,11 @@ typedef struct {
 	size_t peak;
 	size_t gc_last_tune;
 
+	/* Growth requests the allocator has refused, ever. Lets a caller tell a
+	 * budget refusal from a failure that never reached the allocator by
+	 * comparing the count around the call. */
+	size_t refusals;
+
 	/*
 	 * luaext.use_zend_mm, captured at construction so one state allocates and
 	 * frees through a single allocator for its whole life whatever the INI
