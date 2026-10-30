@@ -12,14 +12,25 @@ declare(strict_types=1);
 use DevelopGravity\LuaExt\Exception\MemoryLimitError;
 use DevelopGravity\LuaExt\Sandbox;
 
-foreach ([20, 25] as $depth) {
+$shapes = [
+	'list 20' => 'local t = {} for i = 1, 20 do t = {t, t} end return t',
+	'list 25' => 'local t = {} for i = 1, 25 do t = {t, t} end return t',
+	'hash 25' => 'local t = {} for i = 1, 25 do t = {a = t, b = t} end return t',
+	'sparse 25' => 'local t = {[1000] = 1} for i = 1, 25 do t = {a = t, b = t} end return t',
+];
+
+// Ballast the host already holds, so a conversion that overshoots its charge
+// reaches the uncatchable memory_limit fatal instead of squeaking under it.
+$ballast = str_repeat('x', 8 * 1024 * 1024);
+
+foreach ($shapes as $label => $script) {
 	$sandbox = new Sandbox();
 
 	try {
-		(void) $sandbox->eval("local t = {} for i = 1, $depth do t = {t, t} end return t", '=dag');
-		echo "depth $depth: NOT REFUSED\n";
+		(void) $sandbox->eval($script, '=dag');
+		echo "$label: NOT REFUSED\n";
 	} catch (MemoryLimitError $error) {
-		echo "depth $depth: refused\n";
+		echo "$label: refused\n";
 	}
 
 	// The refusal leaves the sandbox usable.
@@ -28,7 +39,11 @@ foreach ([20, 25] as $depth) {
 
 ?>
 --EXPECT--
-depth 20: refused
+list 20: refused
 int(1)
-depth 25: refused
+list 25: refused
+int(1)
+hash 25: refused
+int(1)
+sparse 25: refused
 int(1)

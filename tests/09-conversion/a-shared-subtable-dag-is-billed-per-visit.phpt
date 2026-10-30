@@ -42,6 +42,24 @@ foreach ([20, 25] as $depth) {
 	var_dump($sandbox->eval('return 1')[0]);
 }
 
+// The same doubling DAG with hash-shaped nodes: each node allocates a rounded
+// data block, an index and two string keys, and the budget bounds the peak at
+// about twice itself.
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
+
+memory_reset_peak_usage();
+$before = memory_get_usage();
+
+try {
+	(void) $sandbox->eval('local t = {} for i = 1, 25 do t = {a = t, b = t} end return t', '=dag');
+	echo "hash NOT REFUSED\n";
+} catch (MemoryLimitError $error) {
+	echo "hash refused\n";
+}
+
+printf("hash peak growth under 2x budget: %s\n",
+	var_export(memory_get_peak_usage() - $before < 8 * 1024 * 1024, true));
+
 // A small DAG is still returned whole.
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
 [$small] = $sandbox->eval('local t = {} for i = 1, 4 do t = {t, t} end return t');
@@ -55,4 +73,6 @@ int(1)
 depth 25 refused: DevelopGravity\LuaExt\Exception\MemoryLimitError
 depth 25 peak growth under 16 MiB: true
 int(1)
+hash refused
+hash peak growth under 2x budget: true
 depth 4 leaves: 30

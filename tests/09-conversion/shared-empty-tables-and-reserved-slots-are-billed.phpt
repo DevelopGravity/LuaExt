@@ -43,9 +43,27 @@ attempt('reserved', 'local s = {} for i = 1, 1024 do s[i] = true end local _ = #
 	. 'for i = 1, 1023 do s[i] = nil end '
 	. 'local t = {} for i = 1, 2000 do t[i] = s end return t');
 
+// Hash-shaped tables allocate far more than one bucket per entry: the data
+// block is rounded up to eight slots, a hash carries a 2*size index, the
+// table doubles as it grows, and every string key is its own zend_string.
+// Two entries per table under a doubling DAG used to be charged a quarter of
+// that, so the peak ran at about four times the budget.
+attempt('hash-dag', 'local t = {} for i = 1, 25 do t = {a = t, b = t} end return t');
+attempt('sparse-dag', 'local t = {[1000] = 1} for i = 1, 25 do t = {a = t, b = t} end return t');
+attempt('sparse-int-keys', 'local t = {[1000] = 1} for i = 1, 25 do t = {[5] = t, [9] = t} end return t');
+attempt('small-hash-refs', 'local e = {x = 1} local t = {} for i = 1, 400000 do t[i] = e end return t');
+
 ?>
 --EXPECT--
 empty: refused
 empty: peak growth under 24 MiB: true
 reserved: refused
 reserved: peak growth under 24 MiB: true
+hash-dag: refused
+hash-dag: peak growth under 24 MiB: true
+sparse-dag: refused
+sparse-dag: peak growth under 24 MiB: true
+sparse-int-keys: refused
+sparse-int-keys: peak growth under 24 MiB: true
+small-hash-refs: refused
+small-hash-refs: peak growth under 24 MiB: true

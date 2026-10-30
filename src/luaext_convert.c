@@ -950,6 +950,56 @@ static void luaext_convert_sink_php_key(luaext_convert_sink *sink, const luaext_
 	}
 }
 
+/*
+ * Bytes of PHP memory inserting the entry described by `child` into `target`
+ * will newly allocate, worked out BEFORE the insert from the table's own state
+ * by following zend_hash's rules: the first insert allocates the data block at
+ * the rounded-up table size (packed for a small integer key, otherwise hashed
+ * with its 2*size index), a full table doubles, and a packed table that takes a
+ * string or distant integer key converts to a hash. A string key is a separate
+ * non-interned zend_string on top. Where the exact path is unclear the larger
+ * outcome is assumed, so the charge never undershoots what PHP allocates.
+ */
+static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_convert_step *child)
+{
+	size_t cost =
+		child->key_stores_as_index ? 0 : ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(child->key_len));
+	uint32_t table_size = target->nTableSize;
+	size_t before;
+	size_t after;
+	bool index_key = child->key_stores_as_index;
+	zend_ulong index = index_key ? (zend_ulong)child->key_index : 0;
+
+	if (HT_FLAGS(target) & HASH_FLAG_UNINITIALIZED) {
+		before = 0;
+		after = (index_key && index < table_size)
+					? HT_PACKED_SIZE_EX(table_size, HT_MIN_MASK)
+					: HT_SIZE_EX(table_size, HT_SIZE_TO_MASK(table_size));
+	} else if (HT_IS_PACKED(target)) {
+		before = HT_PACKED_SIZE(target);
+
+		if (index_key && index < table_size) {
+			after = before;
+		} else if (index_key && (index >> 1) < table_size &&
+				   (table_size >> 1) < target->nNumOfElements) {
+			/* Packed growth: the table doubles and stays packed. */
+			after = HT_PACKED_SIZE_EX(table_size * 2, HT_MIN_MASK);
+		} else {
+			/* Converts to a hash, doubling first when it is already full. */
+			uint32_t hashed_size = target->nNumUsed >= table_size ? table_size * 2 : table_size;
+
+			after = HT_SIZE_EX(hashed_size, HT_SIZE_TO_MASK(hashed_size));
+		}
+	} else {
+		before = HT_SIZE(target);
+		after = target->nNumUsed >= table_size
+					? HT_SIZE_EX(table_size * 2, HT_SIZE_TO_MASK(table_size * 2))
+					: before;
+	}
+
+	return cost + (after > before ? after - before : 0);
+}
+
 static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_convert_step *step,
 								 uint32_t depth, zval *out)
 {
@@ -957,7 +1007,7 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 	const luaext_convert_step *ancestor;
 	const void *identity = lua_topointer(L, index);
 	HashTable *target;
-	size_t prepaid = 0;
+	size_t hint = 0;
 	int top = lua_gettop(L);
 
 	if (depth >= ctx->max_depth) {
@@ -1009,21 +1059,22 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 	{
 		lua_Unsigned sequence = lua_rawlen(L, index);
 
-		prepaid = sequence < LUAEXT_CONVERT_SIZE_HINT_MAX ? (size_t)sequence
-														  : LUAEXT_CONVERT_SIZE_HINT_MAX;
+		hint = sequence < LUAEXT_CONVERT_SIZE_HINT_MAX ? (size_t)sequence
+													   : LUAEXT_CONVERT_SIZE_HINT_MAX;
 
 		/*
-		 * The array header and every slot the hint reserves are real PHP memory
-		 * the moment array_init_size returns, whatever the table ends up
-		 * holding: an empty table shared 100k times is 100k headers, and a
-		 * border of 1024 over one live element reserves 1024 buckets. Charged
-		 * now, before anything is built, so nothing is released on refusal.
+		 * The array header is real PHP memory the moment array_init_size
+		 * returns: an empty table shared 100k times is 100k headers. The slots
+		 * the hint reserves are allocated by the first insert, so they are
+		 * charged there, at the size zend_hash really picks (see
+		 * luaext_convert_insert_cost). Charged now, before anything is built,
+		 * so nothing is released on refusal.
 		 */
-		if (!luaext_convert_account(ctx, sizeof(zend_array) + prepaid * sizeof(Bucket), step)) {
+		if (!luaext_convert_account(ctx, sizeof(zend_array), step)) {
 			return false;
 		}
 
-		array_init_size(out, (uint32_t)prepaid);
+		array_init_size(out, (uint32_t)hint);
 	}
 
 	target = Z_ARRVAL_P(out);
@@ -1099,25 +1150,15 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		lua_pop(L, 1);
 
 		/*
-		 * One hash bucket per entry, plus the key when it is a string. The first
-		 * `prepaid` buckets were charged with the header, so they cost only
-		 * their key; beyond the hint each entry is charged as it arrives, since
-		 * the hint is clamped and a script can inflate rawlen with one sparse
-		 * assignment (see array_init_size above).
+		 * What this insert makes zend_hash allocate: the data block when the
+		 * insert initialises, grows or converts the table, and a separate
+		 * zend_string for a string key. Charged before the insert, from the
+		 * table's own state, so the charge tracks the real allocation however
+		 * the script shaped the table.
 		 */
-		{
-			size_t cost = child.key_stores_as_index ? 0 : child.key_len;
-
-			if (prepaid != 0) {
-				prepaid--;
-			} else {
-				cost += sizeof(Bucket);
-			}
-
-			if (!luaext_convert_account(ctx, cost, step)) {
-				zval_ptr_dtor(&element);
-				goto failed;
-			}
+		if (!luaext_convert_account(ctx, luaext_convert_insert_cost(target, &child), step)) {
+			zval_ptr_dtor(&element);
+			goto failed;
 		}
 
 		if (child.key_stores_as_index) {
