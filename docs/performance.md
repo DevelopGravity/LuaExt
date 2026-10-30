@@ -46,7 +46,7 @@ independent runs, values averaged. Measured 2026-10-28 against `22c2e1b`.
 | table writes | 8,000,000 | 32.5 ms | 33.5 ms | 67.8 ms | 4.19 | +3.2% | +108.8% | 1.5% |
 | string concat | 400,000 | 18.5 ms | 18.6 ms | 25.9 ms | 46.38 | +0.3% | +40.0% | 2.2% |
 | pcall churn | 2,000,000 | 486.3 ms | 487.6 ms | 532.5 ms | 243.78 | +0.3% | +9.5% | 0.5% |
-| **TOTAL** | **93,547,465** | **1192.4 ms** | **1215.4 ms** | **2141.1 ms** | | **+1.9%** | **+79.6%** | |
+| **TOTAL** | **97,547,465** | **1192.4 ms** | **1215.4 ms** | **2141.1 ms** | | **+1.9%** | **+79.6%** | |
 
 `recursion (non-tail)` is `fib(32)` three times over (21,147,465 calls) and is the worst
 case for the call-entry check: nothing but calls, no loop, no tail call. It pays +1.7%,
@@ -55,13 +55,13 @@ about 0.2 ns per call.
 ## Reading it honestly
 
 **Run-to-run spread is 0.5–2.6%, which is comparable to most of the per-benchmark
-deltas.** Only the tight loops, at +4% to +5.5%, rise well above that noise floor. The
+deltas.** Only the loop-only rows, at +4.3% to +5.5%, rise well above that noise floor. The
 `arithmetic` row makes no calls, so the call-entry check cannot account for any of its
 cost: it was +4.8% in the 2026-08-25 run (4878718), before that check was added, and
 the rise to +5.5% is 0.7 points, inside that row's own 1.5% run spread, so it is noise.
 The honest quotable range is:
 
-> **0% to +6% on the interpreter, worst case ~+5.5%, +1.9% across the whole suite.**
+> **0% to +5.5% on the interpreter, +1.9% across the whole suite.**
 
 That matches the mechanism. The check sits at four back edges — backward jumps,
 numeric `for`, generic `for`, and tail calls — and at the entry of every Lua function
