@@ -53,7 +53,7 @@ $closedErrors = $sandbox->eval(<<<'LUA'
 	return closedErrors
 LUA);
 
-echo $closedErrors === 3000 ? "every round ended in a closed-file error\n" : "unexpected: " . json_encode($closedErrors) . "\n";
+echo $closedErrors === [3000] ? "every round ended in a closed-file error\n" : "unexpected: " . json_encode($closedErrors) . "\n";
 $sandbox->close();
 echo "survived\n";
 ?>
