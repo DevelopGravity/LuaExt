@@ -687,11 +687,15 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
 			 * needed, so batching never refuses a conversion that per-item
 			 * charging would have allowed.
 			 */
-			size_t block = bytes < LUAEXT_CONVERT_CHARGE_BLOCK ? LUAEXT_CONVERT_CHARGE_BLOCK : bytes;
+			size_t block =
+				bytes < LUAEXT_CONVERT_CHARGE_BLOCK ? LUAEXT_CONVERT_CHARGE_BLOCK : bytes;
 
 			if (luaext_alloc_charge(ctx->sandbox, block)) {
 				ctx->reserve += block - bytes;
-			} else if (block == bytes || !luaext_alloc_charge(ctx->sandbox, bytes)) {
+			} else if (luaext_alloc_charge(ctx->sandbox, bytes - ctx->reserve)) {
+				/* Only the shortfall was charged: the held reserve is spent. */
+				ctx->reserve = 0;
+			} else {
 				/*
 				 * MemoryLimitError, not ConversionError: the value is perfectly
 				 * convertible and the sandbox simply cannot afford it. Reporting
@@ -1456,12 +1460,23 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 	lua_pushvalue(L, index);
 	lua_pushinteger(L, (lua_Integer)ref);
 
-	if (luaext_pcall_internal(sandbox, L, 2, 0) != LUA_OK) {
+	int status = luaext_pcall_internal(sandbox, L, 2, 0);
+
+	if (status != LUA_OK) {
 		const char *message = lua_tostring(L, -1);
 
 		/* Nothing was written, so the slot goes straight back rather than being
 		 * stranded between the counter and the freelist. */
 		(void)luaext_convert_freelist_push(sandbox, ref);
+
+		if (status == LUA_ERRMEM) {
+			/* The registry could not grow: a budget refusal, not a type bug. */
+			zend_throw_exception(luaext_ce_memory_limit_error,
+								 "Cannot reference a Lua value: not enough memory", 0);
+			lua_pop(L, 1);
+
+			return -1;
+		}
 
 		zend_throw_exception_ex(luaext_ce_conversion_error, 0, "Cannot reference a Lua value: %s",
 								message != NULL ? message : "the interpreter refused the store");
