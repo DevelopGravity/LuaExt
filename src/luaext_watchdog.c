@@ -94,7 +94,7 @@ struct luaext_watch_slot {
 
 	/*
 	 * Which thread built this slot. Written under the slot lock in acquire; it
-	 * exists for the per-slot clock fixup in the fork child that follows.
+	 * is reserved for the per-slot clock fixup in the fork child; nothing reads it yet.
 	 */
 	uintptr_t owner;
 
@@ -800,8 +800,10 @@ static void luaext_watch_fork_parent(void)
 
 	luaext_watch_fork_unlock_slots(false);
 	luaext_mutex_unlock(&luaext_watch.lock);
-	luaext_mutex_unlock(&luaext_watch_pool.lock);
+	/* Cleared while the pool lock is still held: once it drops, another
+	 * thread's prepare may set the flag for its own fork. */
 	luaext_watch_fork.held = false;
+	luaext_mutex_unlock(&luaext_watch_pool.lock);
 }
 
 static void luaext_watch_fork_child(void)
@@ -835,8 +837,10 @@ static void luaext_watch_fork_child(void)
 	 * heap nothing, or covered() would suppress every republish. */
 	luaext_watch_fork_unlock_slots(true);
 	luaext_mutex_unlock(&luaext_watch.lock);
-	luaext_mutex_unlock(&luaext_watch_pool.lock);
+	/* Cleared while the pool lock is still held: once it drops, another
+	 * thread's prepare may set the flag for its own fork. */
 	luaext_watch_fork.held = false;
+	luaext_mutex_unlock(&luaext_watch_pool.lock);
 }
 
 /* -------------------------------------------------------------------------

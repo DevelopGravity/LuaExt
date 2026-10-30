@@ -318,9 +318,10 @@ bool luaext_atfork_register(void (*prepare)(void), void (*parent)(void), void (*
 
 	/*
 	 * pthread_atfork has no inverse, and PHP dlcloses extensions at MSHUTDOWN.
-	 * glibc drops the handlers with the image; macOS keeps them (musl never
-	 * unmaps), so a later fork() would call into unmapped memory. Pin the image (already loaded, so
-	 * NOLOAD just bumps it) so it can never be unmapped. Best effort: a failure
+	 * glibc drops the handlers with the image; macOS keeps them (musl
+	 * never unmaps), so a later fork() would call into unmapped memory. Pin the
+	 * image (already loaded, so NOLOAD just bumps it) so it can never be
+	 * unmapped. Best effort: a failure
 	 * here leaves the previous behaviour.
 	 */
 #if defined(RTLD_NOLOAD) && defined(RTLD_NODELETE)
