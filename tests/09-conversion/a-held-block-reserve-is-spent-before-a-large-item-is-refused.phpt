@@ -18,12 +18,18 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // not fit a whole block, the unspent part of the block already held must count
 // toward it, or putting a small element first would shrink what can be returned.
 
-function converts(string $script, int $length): bool
+function converts(string $mode, string $shape, int $length): bool
 {
 	$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
+	$script = sprintf('local s = string.rep("x", %d) ' . $shape, $length);
 
 	try {
-		(void) $sandbox->eval(sprintf($script, $length), '=probe');
+		if ($mode === 'eval') {
+			(void) $sandbox->eval($script, '=probe');
+		} else {
+			(void) $sandbox->eval($script, '=probe');
+			(void) $sandbox->getGlobal('g');
+		}
 
 		return true;
 	} catch (MemoryLimitError) {
@@ -31,23 +37,37 @@ function converts(string $script, int $length): bool
 	}
 }
 
-$stringLast = 'local s = string.rep("x", %d) return {s, "a"}';
-$stringFirst = 'local s = string.rep("x", %d) return {"a", s}';
+function largest(string $mode, string $shape): int
+{
+	$low = 1024;
+	$high = 4 * 1024 * 1024;
 
-$low = 1024;
-$high = 4 * 1024 * 1024;
+	while ($high - $low > 64) {
+		$middle = intdiv($low + $high, 2);
 
-while ($high - $low > 256) {
-	$middle = intdiv($low + $high, 2);
-
-	if (converts($stringLast, $middle)) {
-		$low = $middle;
-	} else {
-		$high = $middle;
+		if (converts($mode, $shape, $middle)) {
+			$low = $middle;
+		} else {
+			$high = $middle;
+		}
 	}
+
+	return $low;
 }
 
-printf("string-first order within 1 KiB of the other: %s\n", var_export(converts($stringFirst, $low - 1024), true));
+// getGlobal converts the table as the root of the walk, so the order effect
+// shows on the parent. eval opens a reserve for the outer array first, so it is
+// compared against the bare string, which carries no such reserve.
+$getLast = largest('getGlobal', 'g = {s, "a"}');
+$getFirst = largest('getGlobal', 'g = {"a", s}');
+$getBare = largest('getGlobal', 'g = s');
+$evalFirst = largest('eval', 'local t = {"a", s} return t');
+$evalLast = largest('eval', 'local t = {s, "a"} return t');
+
+printf("getGlobal order difference under 1 KiB: %s\n", var_export(abs($getLast - $getFirst) < 1024, true));
+printf("getGlobal element within 1 KiB of the bare string: %s\n", var_export(abs($getFirst - $getBare) < 1024, true));
+printf("eval order difference under 1 KiB: %s\n", var_export(abs($evalLast - $evalFirst) < 1024, true));
+printf("eval element within 1 KiB of the bare string: %s\n", var_export(abs($evalFirst - $getBare) < 1024, true));
 
 // A function handle store that cannot grow the registry is a budget refusal.
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
@@ -61,5 +81,8 @@ try {
 
 ?>
 --EXPECT--
-string-first order within 1 KiB of the other: true
+getGlobal order difference under 1 KiB: true
+getGlobal element within 1 KiB of the bare string: true
+eval order difference under 1 KiB: true
+eval element within 1 KiB of the bare string: true
 handles: MemoryLimitError
