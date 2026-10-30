@@ -814,6 +814,11 @@ static bool luaext_convert_function(luaext_convert_to_ctx *ctx, int index,
 									  "Cannot convert a Lua function without an owning sandbox");
 	}
 
+	/* Every visit makes a handle object, however often the same function recurs. */
+	if (!luaext_convert_account(ctx, sizeof(luaext_function_obj), step)) {
+		return false;
+	}
+
 	/*
 	 * The registry slot is taken before the handle exists. Reserving it can
 	 * raise a Lua memory error, and doing that while holding a live zval would
@@ -952,6 +957,7 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 	const luaext_convert_step *ancestor;
 	const void *identity = lua_topointer(L, index);
 	HashTable *target;
+	size_t prepaid = 0;
 	int top = lua_gettop(L);
 
 	if (depth >= ctx->max_depth) {
@@ -1003,9 +1009,21 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 	{
 		lua_Unsigned sequence = lua_rawlen(L, index);
 
-		array_init_size(out, sequence < LUAEXT_CONVERT_SIZE_HINT_MAX
-								 ? (uint32_t)sequence
-								 : LUAEXT_CONVERT_SIZE_HINT_MAX);
+		prepaid = sequence < LUAEXT_CONVERT_SIZE_HINT_MAX ? (size_t)sequence
+														  : LUAEXT_CONVERT_SIZE_HINT_MAX;
+
+		/*
+		 * The array header and every slot the hint reserves are real PHP memory
+		 * the moment array_init_size returns, whatever the table ends up
+		 * holding: an empty table shared 100k times is 100k headers, and a
+		 * border of 1024 over one live element reserves 1024 buckets. Charged
+		 * now, before anything is built, so nothing is released on refusal.
+		 */
+		if (!luaext_convert_account(ctx, sizeof(zend_array) + prepaid * sizeof(Bucket), step)) {
+			return false;
+		}
+
+		array_init_size(out, (uint32_t)prepaid);
 	}
 
 	target = Z_ARRVAL_P(out);
@@ -1081,16 +1099,25 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		lua_pop(L, 1);
 
 		/*
-		 * One hash bucket per entry, plus the key when it is a string. Charged
-		 * per element rather than up front because the array was sized from a
-		 * hint that a script can inflate with one sparse assignment (see
-		 * array_init_size above) -- billing that hint would let a table claiming
-		 * a million entries charge for a million it does not have.
+		 * One hash bucket per entry, plus the key when it is a string. The first
+		 * `prepaid` buckets were charged with the header, so they cost only
+		 * their key; beyond the hint each entry is charged as it arrives, since
+		 * the hint is clamped and a script can inflate rawlen with one sparse
+		 * assignment (see array_init_size above).
 		 */
-		if (!luaext_convert_account(
-				ctx, sizeof(Bucket) + (child.key_stores_as_index ? 0 : child.key_len), step)) {
-			zval_ptr_dtor(&element);
-			goto failed;
+		{
+			size_t cost = child.key_stores_as_index ? 0 : child.key_len;
+
+			if (prepaid != 0) {
+				prepaid--;
+			} else {
+				cost += sizeof(Bucket);
+			}
+
+			if (!luaext_convert_account(ctx, cost, step)) {
+				zval_ptr_dtor(&element);
+				goto failed;
+			}
 		}
 
 		if (child.key_stores_as_index) {

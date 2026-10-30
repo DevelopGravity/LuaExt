@@ -18,9 +18,8 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // 278 MB of PHP peak at depth 20 and an uncatchable memory_limit fatal at 25.
 // Every visit is now charged against memoryBytes, so the walk is refused after
 // roughly headroom / node-cost visits.
-// Tables are charged per bucket, not for their array header or reserved slots,
-// so the real peak overshoots the charge and the bound here is deliberately
-// loose: 32 MiB for a 4 MiB budget.
+// Array headers and reserved slots are billed too, so the peak stays within
+// 16 MiB for a 4 MiB budget.
 
 foreach ([20, 25] as $depth) {
 	$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
@@ -36,8 +35,8 @@ foreach ([20, 25] as $depth) {
 	}
 
 	$growth = memory_get_peak_usage() - $before;
-	printf("depth %d peak growth under 32 MiB: %s\n", $depth,
-		var_export($growth < 32 * 1024 * 1024, true));
+	printf("depth %d peak growth under 16 MiB: %s\n", $depth,
+		var_export($growth < 16 * 1024 * 1024, true));
 
 	// Refusing the walk must not have spent the budget.
 	var_dump($sandbox->eval('return 1')[0]);
@@ -51,9 +50,9 @@ printf("depth 4 leaves: %d\n", count($small, COUNT_RECURSIVE));
 ?>
 --EXPECT--
 depth 20 refused: DevelopGravity\LuaExt\Exception\MemoryLimitError
-depth 20 peak growth under 32 MiB: true
+depth 20 peak growth under 16 MiB: true
 int(1)
 depth 25 refused: DevelopGravity\LuaExt\Exception\MemoryLimitError
-depth 25 peak growth under 32 MiB: true
+depth 25 peak growth under 16 MiB: true
 int(1)
 depth 4 leaves: 30
