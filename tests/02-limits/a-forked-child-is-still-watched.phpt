@@ -85,13 +85,17 @@ foreach ([
 	printf("%s: exit %d, %s, bounded %s\n", $label, $status, $short, $seconds < BOUND_SECONDS ? 'yes' : "no ($seconds)");
 }
 
-// A fork while the watchdog is busy: a sibling sandbox's wall deadline keeps it
-// servicing. Every child must come back with its own error and exit cleanly,
-// which a lock the dead thread held, or one prepare failed to release, would not.
-$busy = new Sandbox(new SandboxConfig(limits: new Limits(cpuSeconds: null, wallClockSeconds: 4.0)));
+// A fork while the watchdog is busy: every iteration builds a fresh limited
+// sandbox, whose first arm publishes a deadline and signals the thread (a
+// deadline an earlier arm already covers is not published, so reusing one
+// sandbox would leave the thread parked). The fork follows immediately, so the
+// thread is waking and taking its lock as prepare runs. Every child must come
+// back with its own error and exit cleanly, which a lock the dead thread held,
+// or one prepare failed to release, would not.
 $clean = 0;
 
 for ($i = 0; $i < 30; $i++) {
+	$busy = new Sandbox(new SandboxConfig(limits: new Limits(cpuSeconds: null, wallClockSeconds: 4.0)));
 	(void) $busy->eval('return 1');
 	[$status, $class] = inChild(static fn () => spin(new Limits(cpuSeconds: 0.05, wallClockSeconds: 2.0)));
 	// Under host load the wall limit can fire before the CPU one; both are a
