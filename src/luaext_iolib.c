@@ -727,8 +727,15 @@ static int luaext_iolib_file_write(lua_State *L)
 
 			if (luaext_vfs_call(L, sandbox, "writeRange", 3, args, &result, &refusal) !=
 				LUAEXT_VFS_OK) {
+				/* The payload box is the top slot on every outcome: free the
+					 * copy and its charge now, before a refusal pushes its own box. */
+				luaext_vfs_anchor_drop(L, sandbox);
 				return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);
 			}
+
+			/* The callee's own reference keeps whatever the backend kept; ours
+				 * goes now, so a loop of large writes never waits on the collector. */
+			luaext_vfs_anchor_drop(L, sandbox);
 
 			luaext_vfs_note_bytes(sandbox, length);
 			zval_ptr_dtor(&result);

@@ -257,6 +257,11 @@ zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int
  * leaked its whole payload this way, once per refusal, at whatever size the
  * script chose.
  *
+ * The copy is CHARGED to Limits::$memoryBytes (Lua's collector sees only the
+ * tiny box, so an uncharged copy is memory the budget never hears about); the
+ * box discharges exactly what it charged when it is finalised or dropped. A
+ * refusal raises a MemoryLimitError with the box still empty.
+ *
  * Returns NULL with an error raised when the sandbox is closing, where a box
  * would never be finalised.
  */
@@ -264,12 +269,21 @@ zend_string *luaext_vfs_anchor_string(lua_State *L, luaext_sandbox *sandbox, con
 									  size_t length);
 
 /*
+ * Release the anchor box on top of the stack and pop it: the string is freed and
+ * its memory charge returned now rather than at the next collection. The box
+ * must be the top slot. Only for a payload the callee has finished with; the
+ * callee's own reference keeps whatever a backend chose to keep.
+ */
+void luaext_vfs_anchor_drop(lua_State *L, luaext_sandbox *sandbox);
+
+/*
  * Anchor `string` ITSELF: the box takes the caller's reference, no bytes are
  * copied. For a PHP reply the frame already owns and is about to push into
  * Lua -- adopted first, the reply survives the push raising (the collector
  * takes the box) instead of leaking at whatever size the script chose. The
- * exposure left is the box's own ~40-byte allocation, negligible next to the
- * payloads this protects.
+ * exposure left is the box's own ~40-byte allocation, which Lua bills; the
+ * adopted payload itself is NOT charged to memoryBytes (host-produced, already
+ * owned by the frame).
  *
  * The box stays on the stack like anchor_string's; a caller whose stack shape
  * matters removes it once the value it guards is safely in Lua's hands.

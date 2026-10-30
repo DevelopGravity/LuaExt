@@ -405,6 +405,10 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 typedef struct {
 	uint32_t magic;
 	zend_string *held;
+	/* What this box billed to the sandbox's memory ledger for `held`, so the
+	 * finaliser returns exactly that and nothing else. Zero for an adopted
+	 * reply (the frame already owns it) and for a box not yet filled. */
+	size_t charged;
 } luaext_vfs_string_ud;
 
 static int luaext_vfs_string_release(lua_State *L)
@@ -425,6 +429,18 @@ static int luaext_vfs_string_release(lua_State *L)
 	if (box->held != NULL) {
 		zend_string_release(box->held);
 		box->held = NULL;
+	}
+
+	/* A finaliser can run while the state closes, when the sandbox pointer is
+	 * still valid but may be gone in a foreign state; tolerate NULL. */
+	if (box->charged != 0) {
+		luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+		if (sandbox != NULL) {
+			luaext_alloc_discharge(sandbox, box->charged);
+		}
+
+		box->charged = 0;
 	}
 
 	return 0;
@@ -491,11 +507,46 @@ static luaext_vfs_string_ud *luaext_vfs_push_box(lua_State *L, luaext_sandbox *s
 	box = (luaext_vfs_string_ud *)lua_newuserdatauv(L, sizeof(*box), 0);
 	box->magic = LUAEXT_VFS_STRING_MAGIC;
 	box->held = NULL;
+	box->charged = 0;
 
 	luaext_vfs_string_metatable(L);
 	lua_setmetatable(L, -2);
 
 	return box;
+}
+
+/*
+ * Try to bill `size` bytes of host memory to the sandbox's ledger for an EMPTY
+ * box, recording it on the box; false when it does not fit. Lua's collector sees only the ~40 byte userdata, so
+ * without this a script that writes in a loop piles up megabytes of copies the
+ * budget never hears about.
+ *
+ * A refusal first runs one full collection and retries: boxes left by earlier
+ * iterations are garbage, not live memory, and luaext_alloc_charge() never
+ * collects by itself. lua_gc() answers negative inside a finaliser, where the
+ * collector is stopped, and the retry is then skipped.
+ *
+ * The box is still empty when a refusal is raised (held == NULL, charged == 0), so the
+ * finaliser has nothing to release and nothing to discharge twice.
+ */
+static bool luaext_vfs_try_charge_box(lua_State *L, luaext_sandbox *sandbox,
+									  luaext_vfs_string_ud *box, size_t size)
+{
+	if (luaext_alloc_charge(sandbox, size) ||
+		(lua_gc(L, LUA_GCCOLLECT) >= 0 && luaext_alloc_charge(sandbox, size))) {
+		box->charged = size;
+		return true;
+	}
+
+	return false;
+}
+
+static void luaext_vfs_raise_charge_refused(lua_State *L, size_t size)
+{
+	luaext_error_raise(
+		L, LUAEXT_ERR_MEMORY, true,
+		"Holding %zu more byte(s) for the filesystem does not fit in the sandbox's memory budget",
+		size);
 }
 
 zend_string *luaext_vfs_anchor_string(lua_State *L, luaext_sandbox *sandbox, const char *data,
@@ -507,9 +558,35 @@ zend_string *luaext_vfs_anchor_string(lua_State *L, luaext_sandbox *sandbox, con
 		return NULL;
 	}
 
+	/* Charged before the copy exists; `held` and `charged` are set together
+	 * with nothing that can raise between them. */
+	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(length))) {
+		luaext_vfs_raise_charge_refused(L, _ZSTR_STRUCT_SIZE(length));
+		return NULL;
+	}
+
 	box->held = zend_string_init(data, length, 0);
 
 	return box->held;
+}
+
+void luaext_vfs_anchor_drop(lua_State *L, luaext_sandbox *sandbox)
+{
+	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, -1);
+
+	if (box != NULL && lua_rawlen(L, -1) == sizeof(*box) && box->magic == LUAEXT_VFS_STRING_MAGIC) {
+		if (box->held != NULL) {
+			zend_string_release(box->held);
+			box->held = NULL;
+		}
+
+		if (box->charged != 0) {
+			luaext_alloc_discharge(sandbox, box->charged);
+			box->charged = 0;
+		}
+	}
+
+	lua_pop(L, 1);
 }
 
 /* The allocating half of adopt, run under lua_pcall: lua_newuserdatauv
@@ -665,6 +742,14 @@ zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int
 		 */
 		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "This path cannot be used: %s",
 						   luaext_vfs_path_reason(status));
+		return NULL;
+	}
+
+	/* Charged after canonicalisation succeeded and before the copy exists. A
+	 * refusal raises, which longjmps, so the scratch buffer goes first. */
+	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(out_len))) {
+		efree(buffer);
+		luaext_vfs_raise_charge_refused(L, _ZSTR_STRUCT_SIZE(out_len));
 		return NULL;
 	}
 
