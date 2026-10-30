@@ -53,6 +53,24 @@ attempt('sparse-dag', 'local t = {[1000] = 1} for i = 1, 25 do t = {a = t, b = t
 attempt('sparse-int-keys', 'local t = {[1000] = 1} for i = 1, 25 do t = {[5] = t, [9] = t} end return t');
 attempt('small-hash-refs', 'local e = {x = 1} local t = {} for i = 1, 400000 do t[i] = e end return t');
 
+// ZendMM rounds a block above 3 KiB up to whole 4 KiB pages: a 129-element
+// packed array is a 4104-byte data block that really takes 8192, so charging
+// the raw size let this peak at about 1.7x the budget.
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024)));
+memory_reset_peak_usage();
+$before = memory_get_usage();
+
+try {
+	(void) $sandbox->eval('local s = {} for i = 1, 129 do s[i] = i end '
+		. 'local t = {} for i = 1, 100000 do t[i] = s end return t', '=page-rounding');
+	echo "page-rounding: NOT REFUSED\n";
+} catch (MemoryLimitError) {
+	echo "page-rounding: refused\n";
+}
+
+printf("page-rounding: peak growth under 1.25x budget: %s\n",
+	var_export(memory_get_peak_usage() - $before < 10 * 1024 * 1024, true));
+
 ?>
 --EXPECT--
 empty: refused
@@ -67,3 +85,5 @@ sparse-int-keys: refused
 sparse-int-keys: peak growth under 24 MiB: true
 small-hash-refs: refused
 small-hash-refs: peak growth under 24 MiB: true
+page-rounding: refused
+page-rounding: peak growth under 1.25x budget: true

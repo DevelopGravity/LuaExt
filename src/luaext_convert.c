@@ -46,6 +46,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <Zend/zend_alloc_sizes.h>
 #include <Zend/zend_exceptions.h>
 
 /*
@@ -950,6 +951,33 @@ static void luaext_convert_sink_php_key(luaext_convert_sink *sink, const luaext_
 	}
 }
 
+/* ZendMM's small-bin sizes, smallest first. */
+#define LUAEXT_MM_BIN_SIZE(bin_number, size, elements, pages, x, y) size,
+static const uint32_t luaext_convert_mm_bin_sizes[] = {ZEND_MM_BINS_INFO(LUAEXT_MM_BIN_SIZE, x, y)};
+#undef LUAEXT_MM_BIN_SIZE
+
+/* What ZendMM really takes for a request of `size` bytes: the next bin up for a
+ * small block, whole pages above ZEND_MM_MAX_SMALL_SIZE. Larger than a chunk is
+ * left at page granularity, which is the floor of what it takes. */
+static size_t luaext_convert_mm_block_size(size_t size)
+{
+	size_t bin;
+
+	if (size > ZEND_MM_MAX_SMALL_SIZE) {
+		return ZEND_MM_ALIGNED_SIZE_EX(size, ZEND_MM_PAGE_SIZE);
+	}
+
+	for (bin = 0;
+		 bin < sizeof(luaext_convert_mm_bin_sizes) / sizeof(luaext_convert_mm_bin_sizes[0]);
+		 bin++) {
+		if (size <= luaext_convert_mm_bin_sizes[bin]) {
+			return luaext_convert_mm_bin_sizes[bin];
+		}
+	}
+
+	return size;
+}
+
 /*
  * Bytes of PHP memory inserting the entry described by `child` into `target`
  * will newly allocate, worked out BEFORE the insert from the table's own state
@@ -957,13 +985,16 @@ static void luaext_convert_sink_php_key(luaext_convert_sink *sink, const luaext_
  * the rounded-up table size (packed for a small integer key, otherwise hashed
  * with its 2*size index), a full table doubles, and a packed table that takes a
  * string or distant integer key converts to a hash. A string key is a separate
- * non-interned zend_string on top. Where the exact path is unclear the larger
- * outcome is assumed, so the charge never undershoots what PHP allocates.
+ * non-interned zend_string on top. Every block is rounded to the size ZendMM
+ * really takes (bin or whole pages) before the difference is taken. Where the
+ * exact path is unclear the larger outcome is assumed.
  */
 static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_convert_step *child)
 {
 	size_t cost =
-		child->key_stores_as_index ? 0 : ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(child->key_len));
+		child->key_stores_as_index
+			? 0
+			: luaext_convert_mm_block_size(ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(child->key_len)));
 	uint32_t table_size = target->nTableSize;
 	size_t before;
 	size_t after;
@@ -996,6 +1027,9 @@ static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_c
 					? HT_SIZE_EX(table_size * 2, HT_SIZE_TO_MASK(table_size * 2))
 					: before;
 	}
+
+	before = before ? luaext_convert_mm_block_size(before) : 0;
+	after = luaext_convert_mm_block_size(after);
 
 	return cost + (after > before ? after - before : 0);
 }
