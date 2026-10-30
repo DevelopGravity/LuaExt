@@ -688,7 +688,8 @@ void luaext_vfs_note_file_removed(luaext_sandbox *sandbox)
 	}
 }
 
-void luaext_vfs_note_ghost_written(luaext_sandbox *sandbox, luaext_vfs_handle *handle, bool was_ghost)
+void luaext_vfs_note_ghost_written(luaext_sandbox *sandbox, luaext_vfs_handle *handle,
+								   bool was_ghost)
 {
 	if (!was_ghost) {
 		return;
@@ -714,8 +715,7 @@ void luaext_vfs_note_ghost_written(luaext_sandbox *sandbox, luaext_vfs_handle *h
 	}
 }
 
-bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *path,
-						   bool *is_file)
+bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *path, bool *is_file)
 {
 	zval args[1];
 	zval result;
@@ -1185,10 +1185,20 @@ static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 	 */
 	if (sandbox->vfs_file_count >= cap && !counted_now) {
 		uint32_t count = 0;
+		uint64_t crossings_before = sandbox->vfs_operations;
 
 		if (!luaext_vfs_count_files(L, sandbox, "/", cap, 0, &count)) {
 			return false;
 		}
+
+		/*
+		 * Billed, not charged: the walk's crossings are added to this call's
+		 * operation count after the fact, with no raise. The next operation the
+		 * script attempts then meets the quota like any other, so a script that
+		 * keeps pushing the count back to the cap cannot make the host walk the
+		 * namespace for free -- it spends maxOperations on the walks it causes.
+		 */
+		sandbox->vfs_ops_this_call += (uint32_t)(sandbox->vfs_operations - crossings_before);
 
 		/* Live ghosts are slots the walk cannot see yet, and they stay counted. */
 		sandbox->vfs_file_count = count + sandbox->vfs_live_ghosts;
@@ -1438,8 +1448,8 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 	 * the script is told rather than left believing they were stored. */
 	if (handle->orphaned && handle->dirty) {
 		luaext_vfs_handle_release(sandbox, handle);
-		*refusal = zend_string_init(LUAEXT_VFS_ORPHANED_MESSAGE,
-									strlen(LUAEXT_VFS_ORPHANED_MESSAGE), 0);
+		*refusal =
+			zend_string_init(LUAEXT_VFS_ORPHANED_MESSAGE, strlen(LUAEXT_VFS_ORPHANED_MESSAGE), 0);
 
 		return false;
 	}

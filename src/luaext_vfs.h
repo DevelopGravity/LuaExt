@@ -336,8 +336,7 @@ void luaext_vfs_note_ghost_written(luaext_sandbox *sandbox, luaext_vfs_handle *h
  * VfsError refusal reads as "not a file". A false return means a Lua error was
  * raised or a PHP exception is pending, exactly as for luaext_vfs_call().
  */
-bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *path,
-						   bool *is_file);
+bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *path, bool *is_file);
 
 /*
  * Marks every live handle whose path equals `path`, or lies beneath it as a
