@@ -407,6 +407,34 @@ bool luaext_timers_set_wall_limit(luaext_sandbox *sandbox, uint64_t ns)
  * The bracket around every entry into the interpreter
  * ---------------------------------------------------------------------- */
 
+void luaext_timers_gc_park(luaext_sandbox *sandbox)
+{
+	if (sandbox->L == NULL || sandbox->gc_parked) {
+		return;
+	}
+
+	sandbox->gc_was_running = lua_gc(sandbox->L, LUA_GCISRUNNING) == 1;
+
+	if (sandbox->gc_was_running) {
+		lua_gc(sandbox->L, LUA_GCSTOP);
+	}
+
+	sandbox->gc_parked = true;
+}
+
+void luaext_timers_gc_unpark(luaext_sandbox *sandbox)
+{
+	if (!sandbox->gc_parked) {
+		return;
+	}
+
+	if (sandbox->gc_was_running) {
+		lua_gc(sandbox->L, LUA_GCRESTART);
+	}
+
+	sandbox->gc_parked = false;
+}
+
 void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 {
 	frame->prev_allow_pause = (uint8_t)(sandbox->allow_pause ? 1 : 0);
@@ -419,6 +447,12 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 		 * could reset its own budget by bouncing through PHP.
 		 */
 		luaext_watchdog_arm(sandbox->slot);
+
+		/*
+		 * After the arm, so the first collector step, and any finaliser it
+		 * runs, happens with the limits live.
+		 */
+		luaext_timers_gc_unpark(sandbox);
 		sandbox->allow_pause = true;
 	} else {
 		/*
@@ -466,6 +500,12 @@ void luaext_timers_leave_lua(luaext_sandbox *sandbox, const luaext_watch_frame *
 		atomic_store_explicit(&sandbox->irq.interrupted, (unsigned char)0, memory_order_relaxed);
 		atomic_store_explicit(&sandbox->irq.reason, (unsigned char)LUAEXT_IRQ_NONE,
 							  memory_order_relaxed);
+
+		/*
+		 * Only the outermost exit parks. A nested exit is still inside an
+		 * enclosing window, and lua_gc() answers -1 while a finaliser runs.
+		 */
+		luaext_timers_gc_park(sandbox);
 	} else {
 		uint8_t live = luaext_watchdog_pause_mask(sandbox->slot);
 		uint8_t restore = (uint8_t)(frame->was_paused & ~live);

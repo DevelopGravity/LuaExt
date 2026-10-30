@@ -21,6 +21,8 @@ A cross-thread `lua_sethook` "accelerator" appeared in earlier drafts of this de
 
 The flag is deliberately **sticky** — nothing clears it on raise. That is what stops a `__gc` finaliser continuing after a breach, since Lua's own `GCTM` runs finalisers under a protected call and downgrades any error to a warning.
 
+Finalisers run only inside a timed window. The collector is stopped whenever the host is working outside a call into Lua (construction, argument pushes, `setGlobal()`, result handling) and restarted on the outermost entry, after the limits are armed. A looping `__gc` therefore cannot hang the process from host-side work, and the emergency collection Lua runs at the memory ceiling never runs finalisers.
+
 **Untrusted-script memory exhaustion.** All Lua heap allocation goes through a custom `lua_Alloc` that enforces `Limits::memoryBytes`. Critically, VFS read/write buffers and captured script output are PHP-side memory that would otherwise be invisible to that allocator — a script could exhaust host RAM through `io.write` or a large file read without ever touching the Lua heap. LuaExt bills both explicitly against the same memory limit via a charge/discharge API, closing that hole.
 
 **Output flooding.** `Limits::outputBytes` caps total captured/streamed output. Overflow behavior is a config choice — `Truncate` keeps going with a flag set, `Fail` raises an *uncatchable* `OutputLimitError`. The `Fail` case matters because it cannot be swallowed by `pcall`/`xpcall` — a script can't buy itself unlimited output by wrapping its own writes in a handler.

@@ -478,11 +478,12 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
  * bracket, and that is a decision rather than an omission. Both run inside a
  * lua_pcall trampoline, so they do execute interpreter code -- but every lookup
  * is raw, no metamethod can run, and the work is bounded by the length of the
- * path. No timing limit can fire usefully inside one. Arming them would put a
- * lock acquisition and a clock read on every getGlobal() and setGlobal() to
- * bound something that cannot run away. The rawness is what makes that safe: if
- * a future change ever lets a metamethod run here, the bracket has to come back
- * with it.
+ * path. They also run with the collector parked (see luaext_timers_gc_park),
+ * so no finaliser can run either. Arming them would put a lock acquisition and
+ * a clock read on every getGlobal() and setGlobal() to bound something that
+ * cannot run away. The rawness and the parked collector are what make that
+ * safe: if a future change ever lets a metamethod run here, the bracket has to
+ * come back with it.
  * ---------------------------------------------------------------------- */
 
 typedef struct {

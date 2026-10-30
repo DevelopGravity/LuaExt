@@ -145,6 +145,15 @@ typedef struct {
 void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame);
 void luaext_timers_leave_lua(luaext_sandbox *sandbox, const luaext_watch_frame *frame);
 
+/*
+ * Stop the collector while the host is working, and restart it (if parking is
+ * what stopped it) on the outermost entry into Lua. A finaliser is script code,
+ * so it must only ever run where the limits are armed. Park is idempotent and
+ * a no-op before the state exists; unpark is a no-op when not parked.
+ */
+void luaext_timers_gc_park(luaext_sandbox *sandbox);
+void luaext_timers_gc_unpark(luaext_sandbox *sandbox);
+
 /* -------------------------------------------------------------------------
  * Pausing, for the PHP-callback boundary and the VFS bracket
  * ---------------------------------------------------------------------- */
