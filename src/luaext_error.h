@@ -136,6 +136,29 @@ void luaext_error_strip(luaext_sandbox *sandbox, lua_State *L, int index);
 void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int status);
 
 /*
+ * The fatal latch: the first fatal breach of a call, recorded when it is raised
+ * so that Lua's own unwind replacing or dropping the error value cannot make a
+ * breach look like anything else. See luaext_fatal_latch.
+ *
+ * luaext_fatal_pending() allocates nothing and raises nothing, so it is safe
+ * wherever a boundary must decide whether a failure is fatal. The int return is
+ * deliberate: the vendored tree's C-only hook header declares it too.
+ */
+int luaext_fatal_pending(lua_State *L);
+
+/*
+ * Throw the latched breach to the host as its original class (the retained
+ * exception object itself, when a callback threw one) and clear the latch.
+ * Returns false when nothing is latched. Does not pop the stack: the caller
+ * owns whatever value is in flight. `status` classifies only a latched memory
+ * breach and is otherwise unused.
+ */
+bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int status);
+
+/* Release the latch's message and any retained exception, and reset it. */
+void luaext_fatal_clear(luaext_sandbox *sandbox);
+
+/*
  * Give the exception currently in flight the chunk name and line a compile
  * failure knows but cannot carry: the chunk never ran, so there is no stack to
  * capture and getLuaLine()/getChunkName() would both answer null.

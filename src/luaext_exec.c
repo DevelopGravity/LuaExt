@@ -291,6 +291,7 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	int outer_no_raise_depth;
 	bool converted;
 	bool interrupted;
+	bool latched;
 
 	if (!luaext_exec_ready(sandbox)) {
 		return false;
@@ -426,7 +427,14 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		luaext_vfs_sweep(sandbox);
 	}
 
-	interrupted = status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
+	/*
+	 * A breach the unwind swallowed: a finaliser or a swept coroutine's <close>
+	 * handler can raise a fatal that no status reports, so the call returns
+	 * LUA_OK. The latch still knows. It outranks the interrupt, being the first
+	 * breach.
+	 */
+	latched = status == LUA_OK && luaext_fatal_throw_latched(sandbox, L, LUA_OK);
+	interrupted = !latched && status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
 
 	converted = false;
 
@@ -464,7 +472,7 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 
 	luaext_timers_leave_lua(sandbox, &frame);
 
-	if (interrupted) {
+	if (latched || interrupted) {
 		lua_settop(L, base);
 		converted = false;
 	} else if (status != LUA_OK) {
@@ -479,6 +487,15 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		converted = false;
 	} else {
 		lua_settop(L, base);
+	}
+
+	/*
+	 * The latch's end of life, mirroring luaext_timers_leave_lua() clearing the
+	 * interrupt flag: whatever C code converted a failed status to an exception
+	 * without delivering the latch, it does not survive the outermost call.
+	 */
+	if (sandbox->in_lua == 0) {
+		luaext_fatal_clear(sandbox);
 	}
 
 	/*

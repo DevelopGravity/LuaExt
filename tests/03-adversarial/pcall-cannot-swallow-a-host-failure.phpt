@@ -51,18 +51,13 @@ foreach ($attacks as $label => $code) {
 	$sandbox->close();
 }
 
-// A finaliser is the one place the re-raise cannot reach the host, and the
-// reason is Lua's, not ours: luaC_GCTM runs __gc under its own protected call
-// and turns any error into a warning, because there is no caller to hand it to.
-// What pcall still owes here is that it did not RETURN to the finaliser body,
-// and that is what this pins -- a pcall that swallowed the fatal would let the
-// line after it run.
 $sandbox = new Sandbox();
 $sandbox->registerLibrary('host', [
 	'fail' => static function (): never { throw new LogicException('the host broke'); },
 ]);
 
-(void) $sandbox->eval(<<<'LUA'
+try {
+	(void) $sandbox->eval(<<<'LUA'
 	resumed = false
 
 	local doomed = setmetatable({}, {__gc = function()
@@ -73,6 +68,10 @@ $sandbox->registerLibrary('host', [
 	doomed = nil
 	collectgarbage("collect")
 LUA, '=finaliser');
+	echo "in a finaliser     ESCAPED\n";
+} catch (LogicException $error) {
+	printf("in a finaliser     stopped: %s\n", $error->getMessage());
+}
 
 printf("in a finaliser     pcall did not return: %s\n", var_export($sandbox->getGlobal('resumed') === false, true));
 
@@ -95,6 +94,7 @@ nested pcall       stopped: the host broke
 pcall of a pcall   stopped: the host broke
 in a to-be-closed  stopped: the host broke
 in a load reader   stopped: the host broke
+in a finaliser     stopped: the host broke
 in a finaliser     pcall did not return: true
 array(2) {
   [0]=>

@@ -370,6 +370,47 @@ static void luaext_error_assert_may_raise(lua_State *L)
 #define luaext_error_assert_may_raise(L) ((void)(L))
 #endif
 
+/*
+ * Record the fatal at the top of the stack as the call's first breach.
+ *
+ * The status of a fatal travels as the error VALUE, and Lua's own unwind can
+ * replace it (a __close handler's error) or drop it (a finaliser's error
+ * becomes a warning) before any boundary sees it. This is the copy that cannot
+ * be replaced. Called immediately before lua_error(), so it must allocate
+ * nothing and raise nothing: the message is a reference to the userdata's
+ * persistent string and the exception another reference to the retained object.
+ *
+ * Only while a call into Lua is open: host-side work outside the timed bracket
+ * keeps reporting from the value, and the latch's lifetime mirrors the CPU
+ * interrupt flag's -- set inside the bracket, gone when the outermost call
+ * returns. The first breach wins, because it is the root cause.
+ */
+static void luaext_fatal_latch_top(lua_State *L)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+	const luaext_error_ud *error;
+
+	if (sandbox == NULL || sandbox->closed || sandbox->in_lua <= 0 || sandbox->fatal.set ||
+		!luaext_error_is_fatal(L, -1)) {
+		return;
+	}
+
+	error = (const luaext_error_ud *)lua_touserdata(L, -1);
+
+	sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
+	sandbox->fatal.error.kind = error->kind;
+	sandbox->fatal.error.fatal = true;
+	sandbox->fatal.error.message = error->message != NULL ? zend_string_copy(error->message) : NULL;
+
+	if (Z_TYPE(error->php_exception) == IS_OBJECT) {
+		ZVAL_COPY(&sandbox->fatal.error.php_exception, &error->php_exception);
+	} else {
+		ZVAL_UNDEF(&sandbox->fatal.error.php_exception);
+	}
+
+	sandbox->fatal.set = true;
+}
+
 ZEND_COLD ZEND_NORETURN void luaext_error_raise(lua_State *L, luaext_err_kind kind, bool fatal,
 												const char *format, ...)
 {
@@ -391,6 +432,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise(lua_State *L, luaext_err_kind ki
 
 	luaext_error_push(L, kind, fatal, message, (size_t)length);
 
+	luaext_fatal_latch_top(L);
 	lua_error(L);
 	ZEND_UNREACHABLE();
 }
@@ -503,6 +545,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * unwind eventually throws instead of discarding it.
 	 */
 
+	luaext_fatal_latch_top(L);
 	lua_error(L);
 	ZEND_UNREACHABLE();
 }
@@ -802,7 +845,11 @@ int luaext_error_traceback_handler(lua_State *L)
 		if (lua_pcall(L, 1, 1, 0) == LUA_OK) {
 			lua_replace(L, 1);
 		} else {
-			/* A secondary failure is noise; the original error is the answer. */
+			/*
+			 * A secondary failure is noise -- unless it was a breach, in which case
+			 * luaext_error_raise() or the memory hook has already latched it and
+			 * luaext_error_throw_from_lua() reports the latch, not this value.
+			 */
 			lua_pop(L, 1);
 		}
 	}
@@ -1244,6 +1291,112 @@ static zend_string *luaext_error_message_for(lua_State *L, int index, const luae
 	return zend_strpprintf(0, "Lua raised a %s error value", lua_typename(L, lua_type(L, index)));
 }
 
+/*
+ * The latch's accessors. See luaext_fatal_latch.
+ */
+int luaext_fatal_pending(lua_State *L)
+{
+	const luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+	return sandbox != NULL && !sandbox->closed && sandbox->fatal.set;
+}
+
+void luaext_fatal_clear(luaext_sandbox *sandbox)
+{
+	if (!sandbox->fatal.set) {
+		return;
+	}
+
+	if (sandbox->fatal.error.message != NULL) {
+		zend_string_release(sandbox->fatal.error.message);
+	}
+
+	/*
+	 * A still-owned host exception is the last reference the latch holds, and
+	 * releasing it runs that object's __destruct -- host code -- so it is
+	 * deferred exactly as luaext_error_release_payload() defers the same thing.
+	 */
+	if (Z_TYPE(sandbox->fatal.error.php_exception) == IS_OBJECT) {
+		luaext_defer_zval(sandbox, &sandbox->fatal.error.php_exception);
+	}
+
+	memset(&sandbox->fatal, 0, sizeof(sandbox->fatal));
+}
+
+bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int status)
+{
+	luaext_error_ud *error = &sandbox->fatal.error;
+	zend_object *thrown;
+	zval trace;
+
+	if (!sandbox->fatal.set) {
+		return false;
+	}
+
+	/* The host ended the request: the pending sentinel is not ours to replace. */
+	if (EG(exception) != NULL &&
+		(zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)))) {
+		luaext_fatal_clear(sandbox);
+		return true;
+	}
+
+	/*
+	 * A host exception is already pending on the success path: a sink or
+	 * callback threw during the end-of-call sweep and the unwind left it for the
+	 * host. It is the report; the latch neither replaces nor chains onto it.
+	 */
+	if (status == LUA_OK && EG(exception) != NULL) {
+		luaext_fatal_clear(sandbox);
+		return true;
+	}
+
+	/*
+	 * The value in flight may be anything -- a __close handler's replacement
+	 * string, nothing at all -- so the trace comes from it only when it is one of
+	 * ours, and never on the LUA_OK path where there is no error value.
+	 */
+	if (status != LUA_OK && lua_gettop(L) > 0) {
+		luaext_error_trace_to_zval(L, -1, &trace);
+	} else {
+		ZVAL_NULL(&trace);
+	}
+
+	if (Z_TYPE(error->php_exception) == IS_OBJECT) {
+		zval rethrown;
+
+		/* Move the latch's reference to the engine, so clearing does not release it. */
+		ZVAL_COPY_VALUE(&rethrown, &error->php_exception);
+		ZVAL_UNDEF(&error->php_exception);
+		thrown = Z_OBJ(rethrown);
+
+		luaext_error_attach(thrown, sandbox, &trace);
+		zend_throw_exception_object(&rethrown);
+	} else {
+		zend_string *message;
+
+		if (error->message != NULL) {
+			message = zend_string_init(ZSTR_VAL(error->message), ZSTR_LEN(error->message), 0);
+		} else if (error->kind == LUAEXT_ERR_MEMORY) {
+			message = zend_string_init(ZEND_STRL("The script exhausted its memory budget"), 0);
+		} else {
+			message = zend_string_init(ZEND_STRL("The script raised a fatal error"), 0);
+		}
+
+		thrown = zend_throw_exception(luaext_error_class_for(error, status), ZSTR_VAL(message), 0);
+		zend_string_release(message);
+
+		if (thrown != NULL) {
+			luaext_error_attach(thrown, sandbox, &trace);
+		} else {
+			zval_ptr_dtor(&trace);
+		}
+	}
+
+	luaext_fatal_clear(sandbox);
+
+	return true;
+}
+
 void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int status)
 {
 	const luaext_error_ud *error = NULL;
@@ -1267,6 +1420,18 @@ void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int stat
 	 */
 	if (EG(exception) != NULL &&
 		(zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)))) {
+		return;
+	}
+
+	/*
+	 * A latched breach is the truth, whatever value Lua's unwind left in flight.
+	 * "Then pop it" still holds: the value is dropped, the latch delivered.
+	 */
+	if (luaext_fatal_throw_latched(sandbox, L, status)) {
+		if (lua_gettop(L) > 0) {
+			lua_pop(L, 1);
+		}
+
 		return;
 	}
 

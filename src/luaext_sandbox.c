@@ -251,6 +251,9 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 	luaext_require_shutdown(sandbox);
 	luaext_profiler_shutdown(sandbox);
 
+	/* Deferred with the rest, so a retained exception is drained rather than leaked. */
+	luaext_fatal_clear(sandbox);
+
 	L = sandbox->L;
 	sandbox->L = NULL;
 	sandbox->running_L = NULL;
