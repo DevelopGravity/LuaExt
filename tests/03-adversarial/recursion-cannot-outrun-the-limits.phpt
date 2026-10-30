@@ -19,9 +19,12 @@ if (Sandbox::features()['cpuLimit'] === LimitSupport::Unsupported) {
 
 declare(strict_types=1);
 
+use DevelopGravity\LuaExt\Capabilities;
 use DevelopGravity\LuaExt\Exception\CpuLimitError;
 use DevelopGravity\LuaExt\Exception\HostAbortError;
 use DevelopGravity\LuaExt\Exception\WallClockLimitError;
+use DevelopGravity\LuaExt\FileStat;
+use DevelopGravity\LuaExt\FileSystem;
 use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
@@ -115,7 +118,80 @@ echo 'variadic: ', verdict($variadic, <<<'LUA'
 LUA), "\n";
 $variadic->close();
 
-// An interrupt is not a limit: the unwind must have left the state consistent.
+// 5. An interrupt raised where no host return can deliver it, then reused. A VFS
+// backend's exists() asks for the interrupt; io.open() reports it only after
+// the callback returns, so the flag is still set when io.open's own return has
+// been consumed by the script's next call. The next Lua call is a recursive
+// one with 100 spread varargs, so the call-entry check (not a host return) is
+// what raises, with 'top' far above the caller's frame. Nothing may run past
+// it ('reached' stays 0), and the same sandbox must then run a script normally.
+final class InterruptingFileSystem implements FileSystem
+{
+	public ?Sandbox $sandbox = null;
+
+	public function exists(string $path): bool
+	{
+		$this->sandbox?->interrupt();
+
+		return false;
+	}
+
+	public function stat(string $path): ?FileStat
+	{
+		return null;
+	}
+
+	public function read(string $path): string
+	{
+		return '';
+	}
+
+	public function write(string $path, string $contents): void {}
+
+	public function delete(string $path): void {}
+
+	public function rename(string $from, string $to): void {}
+
+	public function list(string $path): array
+	{
+		return [];
+	}
+}
+
+$filesystem = new InterruptingFileSystem();
+$reused = new Sandbox(new SandboxConfig(
+	capabilities: (new Capabilities())->with(vfs: true),
+	filesystem: $filesystem,
+	limits: (new Limits())->with(cpuSeconds: 5.0, wallClockSeconds: 5.0),
+));
+$filesystem->sandbox = $reused;
+$reachedAfterVfs = 0;
+$reused->registerLibrary('host', [
+	'reached' => static function () use (&$reachedAfterVfs): void {
+		$reachedAfterVfs++;
+	},
+]);
+
+echo 'reused: ', verdict($reused, <<<'LUA'
+	local values = {}
+	for i = 1, 100 do values[i] = i end
+	io.open("/trip", "r")
+	local function r(n, ...)
+		if n < 2 then return n end
+		return r(n - 1, ...) + r(n - 2, ...)
+	end
+	local result = r(32, table.unpack(values))
+	host.reached()
+	return result
+LUA), "\n";
+echo 'reused reached=', $reachedAfterVfs, "\n";
+
+// An interrupt is not a limit: the unwind from the call-entry raise must have
+// left this very state consistent, so it still runs a recursive script.
+var_dump($reused->eval('local function f(n) if n < 2 then return n end return f(n-1) + f(n-2) end return f(20)', '=after'));
+$reused->close();
+
+// The host-callback interrupt sandbox from case 3 is reusable too.
 var_dump($sandbox->eval('return "still alive"', '=after'));
 
 $sandbox->close();
@@ -127,6 +203,12 @@ wall: WallClockLimitError stopped=true quick=true
 interrupt: HostAbortError stopped=true quick=true
 interrupt reached=0
 variadic: WallClockLimitError stopped=true quick=true
+reused: HostAbortError stopped=true quick=true
+reused reached=0
+array(1) {
+  [0]=>
+  int(6765)
+}
 array(1) {
   [0]=>
   string(11) "still alive"

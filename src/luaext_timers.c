@@ -211,7 +211,7 @@ bool luaext_timers_attach(luaext_sandbox *sandbox)
 	 * call entry (the vendored ldo.c), so a runaway script is stopped
 	 * without a hook at all -- and without the cost of one. Any non-zero
 	 * hookmask forces ci->u.l.trap, which makes vmfetch call luaG_traceexec on
-	 * EVERY instruction; measured at 2.6x on dispatch-bound code, and
+	 * EVERY instruction; measured at ~2.7x on dispatch-bound code, and
 	 * independent of luaext.hook_count, which throttles only the hook body.
 	 *
 	 * What the back-edge checks cannot do is notice a breach while the owner is

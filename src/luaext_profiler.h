@@ -3,7 +3,7 @@
  *
  * OFF BY DEFAULT, AND THAT IS THE DESIGN. Sampling needs the count hook, and any
  * non-zero hookmask sets ci->u.l.trap, which routes every instruction through
- * luaG_traceexec -- measured at 2.6x on dispatch-bound code. That cost is the
+ * luaG_traceexec -- measured at ~2.7x on dispatch-bound code. That cost is the
  * whole reason the interrupt check moved to the interpreter's back edges
  * (LUAEXT_VMCHECK) and Lua call entry (LUAEXT_CHECK). Arming a hook for a
  * diagnostic that is off by default is fine; arming one for a limit every
