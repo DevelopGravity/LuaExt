@@ -12,10 +12,9 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
- * The collector is stopped between calls and restarted on the next entry. A
- * script that never touched it must see it running, and a script that stopped
- * it must see it still stopped: parking remembers what it stopped and only
- * restarts that.
+ * Finalisers are deferred between calls without touching the collector's own
+ * state. A script that never touched it must see it running, and a script that
+ * stopped it must see it still stopped.
  */
 function hostChurn(Sandbox $sandbox): void
 {

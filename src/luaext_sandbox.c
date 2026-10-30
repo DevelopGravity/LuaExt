@@ -614,8 +614,8 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 
 	/*
 	 * Last, after the final host-side touch of the state: from here until the
-	 * first outermost entry the collector is stopped, so no finaliser can run
-	 * outside an armed window.
+	 * first outermost entry finalisers are deferred, so none can run outside an
+	 * armed window.
 	 */
 	luaext_timers_gc_park(sandbox);
 

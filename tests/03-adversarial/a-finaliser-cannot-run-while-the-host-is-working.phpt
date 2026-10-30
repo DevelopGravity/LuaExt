@@ -23,8 +23,9 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
- * The collector is stopped between calls, so a finaliser only ever runs inside
- * an armed window, where the limits can stop it. Before, the garbage a host
+ * Finalisers are deferred between calls (the collector itself keeps running),
+ * so a finaliser only ever runs inside an armed window, where the limits can
+ * stop it. Before, the garbage a host
  * push or conversion allocated could trigger a collection that ran the trap
  * below with nothing armed, and the process hung.
  *
@@ -49,6 +50,48 @@ $cases = [
 	'registerLibrary'       => [300, static fn (Sandbox $sandbox, int $i) => $sandbox->registerLibrary('lib' . $i, ['len' => 'strlen'])],
 ];
 
+/*
+ * Host work inside a callback that has paused the clocks (billHostTime is
+ * false by default): in_lua is above zero there, so "outside a window" is not
+ * enough. Nothing times that PHP, so the finaliser must wait for the window to
+ * reopen. The trap spins only while armed, and the callback never lets go.
+ */
+$cases['paused callback, setGlobal'] = [1, static function (Sandbox $sandbox, int $i): mixed {
+	$sandbox->registerLibrary('host', ['churn' => static function () use ($sandbox): int {
+		for ($j = 0; $j < 20000; $j++) {
+			$sandbox->setGlobal('slot' . $j, str_repeat('x', 256));
+		}
+
+		return 1;
+	}]);
+
+	return $sandbox->eval('return host.churn()');
+}];
+$cases['paused callback, getGlobal'] = [1, static function (Sandbox $sandbox, int $i): mixed {
+	$sandbox->registerLibrary('host', ['churn' => static function () use ($sandbox): int {
+		$sandbox->setGlobal('pad', str_repeat('x', 1 << 20));
+
+		for ($j = 0; $j < 20000; $j++) {
+			(void) $sandbox->getGlobal('missing' . $j);
+		}
+
+		return 1;
+	}]);
+
+	return $sandbox->eval('return host.churn()');
+}];
+$cases['paused callback, wrapCallable'] = [1, static function (Sandbox $sandbox, int $i): mixed {
+	$sandbox->registerLibrary('host', ['churn' => static function () use ($sandbox): int {
+		for ($j = 0; $j < 20000; $j++) {
+			(void) $sandbox->wrapCallable(static fn (): int => 1);
+		}
+
+		return 1;
+	}]);
+
+	return $sandbox->eval('return host.churn()');
+}];
+
 foreach ($cases as $label => [$iterations, $operation]) {
 	$sandbox = new Sandbox(new SandboxConfig(
 		limits: (new Limits())->with(cpuSeconds: 0.2, wallClockSeconds: 0.5),
@@ -66,9 +109,9 @@ foreach ($cases as $label => [$iterations, $operation]) {
 	// Whatever the loop did, the finaliser is still bounded when it finally runs.
 	try {
 		(void) $sandbox->eval('collectgarbage() return 1', '=sweep');
-		printf("%-24s NOT STOPPED\n", $label);
+		printf("%-30s NOT STOPPED\n", $label);
 	} catch (CpuLimitError | WallClockLimitError) {
-		printf("%-24s bounded, delivered\n", $label);
+		printf("%-30s bounded, delivered\n", $label);
 	}
 
 	$sandbox->close();
@@ -76,12 +119,15 @@ foreach ($cases as $label => [$iterations, $operation]) {
 
 ?>
 --EXPECT--
-call, string argument    bounded, delivered
-call, array argument     bounded, delivered
-eval                     bounded, delivered
-compile                  bounded, delivered
-validate                 bounded, delivered
-setGlobal                bounded, delivered
-getGlobal                bounded, delivered
-LuaFunction::call        bounded, delivered
-registerLibrary          bounded, delivered
+call, string argument          bounded, delivered
+call, array argument           bounded, delivered
+eval                           bounded, delivered
+compile                        bounded, delivered
+validate                       bounded, delivered
+setGlobal                      bounded, delivered
+getGlobal                      bounded, delivered
+LuaFunction::call              bounded, delivered
+registerLibrary                bounded, delivered
+paused callback, setGlobal     bounded, delivered
+paused callback, getGlobal     bounded, delivered
+paused callback, wrapCallable  bounded, delivered

@@ -486,13 +486,12 @@ struct luaext_sandbox {
 	int in_lua; /* nesting depth of calls into Lua */
 
 	/*
-	 * The collector is stopped whenever in_lua is zero, so a script finaliser
-	 * can only run inside an armed window. gc_was_running remembers whether
-	 * parking is what stopped it, so a script's own collectgarbage("stop")
-	 * survives.
+	 * Finalisers are deferred (the collector itself keeps running, vendored
+	 * patch 0015) whenever in_lua is zero and whenever a host callback has
+	 * paused the clocks, so a script finaliser can only run where the limits
+	 * can stop it.
 	 */
 	bool gc_parked;
-	bool gc_was_running;
 	int in_php; /* nesting depth of callbacks out to PHP */
 
 	/*
