@@ -680,6 +680,13 @@ static int luaext_iolib_file_write(lua_State *L)
 
 		data = lua_tolstring(L, index, &length);
 
+		/* Converting a number builds a Lua string and may run a collection,
+		 * whose finalisers can close this file (buffer released, NULL). The
+		 * check is repeated here so both branches judge the handle after it. */
+		if (handle->closed) {
+			return luaL_error(L, "attempt to use a closed file");
+		}
+
 		/*
 		 * A ranged write anchors its payload FIRST. Anchoring can force a
 		 * collection (a refused charge retries after one), and a collection
