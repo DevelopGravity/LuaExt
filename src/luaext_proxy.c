@@ -662,6 +662,9 @@ static int luaext_proxy_new_call(lua_State *L)
 	}
 
 	if (sandbox->closed || sandbox->L == NULL) {
+		/* Effectively unreachable from a script: close() is refused while
+		 * the sandbox is inside Lua. Kept as defence, and marked like every
+		 * other abandoned instantiation so no destructor runs on it. */
 		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
 		luaext_error_raise(L, LUAEXT_ERR_ABORT, true, "%s cannot run: its sandbox is gone", name);
