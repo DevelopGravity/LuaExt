@@ -106,6 +106,7 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	lua_State *L;
 	size_t max_source;
 	int status;
+	int outer_no_raise_depth;
 	bool interrupted;
 	luaext_watch_frame frame;
 
@@ -156,7 +157,15 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	 * unreachable from a string an untrusted caller supplied; "bt" is only
 	 * reached once the caller has checked the loadBytecode capability.
 	 */
+	/* A raise inside the parser unwinds only as far as luaD_protectedparser, so
+	 * a no-raise bracket held by an outer frame (a resolver or an autoloader
+	 * that re-entered compile()) is not at risk. Set its depth aside exactly as
+	 * luaext_exec_pcall does, or the debug assertion reports a violation that
+	 * is not one. */
+	outer_no_raise_depth = sandbox->no_raise_depth;
+	sandbox->no_raise_depth = 0;
 	status = luaL_loadbufferx(L, code, code_len, chunk_name, allow_binary ? "bt" : "t");
+	sandbox->no_raise_depth = outer_no_raise_depth;
 	interrupted = status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
 	luaext_timers_leave_lua(sandbox, &frame);
 

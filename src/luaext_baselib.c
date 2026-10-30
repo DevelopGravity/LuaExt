@@ -590,8 +590,8 @@ static int luaext_baselib_load_reader(lua_State *L)
  *
  *   Source size. Sandbox::compile() enforces Limits::$maxSourceBytes and
  *   upstream's load does not, so granting compileAtRuntime currently opens a
- *   bypass of a limit that exists precisely because the parser is the one phase
- *   no interrupt can land in.
+ *   bypass of a limit that bounds memory; the lexer's per-token interrupt check
+ *   bounds the time a parse can take.
  *
  *   Reader output, capped the same way -- see luaext_baselib_load_reader.
  */
