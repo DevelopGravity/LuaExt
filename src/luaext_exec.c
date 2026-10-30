@@ -428,6 +428,40 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 
 	interrupted = status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
 
+	converted = false;
+
+	if (!interrupted && status == LUA_OK) {
+		/*
+		 * Conversion happens INSIDE the window. Doing it after leave_lua left the
+		 * host walking an arbitrarily large result with the watchdog disarmed and
+		 * the clocks stopped: the time was unbilled, and the strided interrupt
+		 * check in the converter polled a flag that leave_lua had just cleared.
+		 *
+		 * The collector is parked first (idempotent) because the window is still
+		 * armed, and a finaliser must not run script code in the middle of a
+		 * conversion -- the allocations the walk makes would otherwise reach
+		 * luaC_checkGC.
+		 */
+		luaext_timers_gc_park(sandbox);
+
+		converted = luaext_convert_stack_to_array(sandbox, L, handler + 1, lua_gettop(L) - handler,
+												  return_value);
+
+		/*
+		 * A conversion the strided check aborted, or one that finished just as the
+		 * budget ran out, is a breach: the host sees the limit error, with any
+		 * ConversionError left as its previous exception, and nothing half built.
+		 */
+		if (luaext_timers_throw_if_interrupted(sandbox)) {
+			if (converted) {
+				zval_ptr_dtor(return_value);
+				ZVAL_UNDEF(return_value);
+			}
+			converted = false;
+			interrupted = true;
+		}
+	}
+
 	luaext_timers_leave_lua(sandbox, &frame);
 
 	if (interrupted) {
@@ -444,8 +478,6 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		lua_settop(L, base);
 		converted = false;
 	} else {
-		converted = luaext_convert_stack_to_array(sandbox, L, handler + 1, lua_gettop(L) - handler,
-												  return_value);
 		lua_settop(L, base);
 	}
 
