@@ -93,9 +93,9 @@ struct luaext_watch_slot {
 	uint64_t generation;
 
 	/*
-	 * Which thread built this slot. Written under the slot lock in acquire; it
-	 * is reserved for the per-slot clock fixup in the fork child, which a later
-	 * change adds; nothing reads it yet.
+	 * Which thread built this slot. Written under the slot lock in acquire and
+	 * read only by the fork handlers, which use it to find the slots whose CPU
+	 * clock names the forking thread.
 	 */
 	uintptr_t owner;
 
@@ -744,14 +744,42 @@ void luaext_watchdog_prime(void)
  * lazy start (ensure_thread, on the next arm) bring a fresh one back.
  * ---------------------------------------------------------------------- */
 
+/* Defined with the segment helpers further down. */
+static void luaext_watch_open(luaext_watch_slot *slot, uint8_t mask);
+static void luaext_watch_close(luaext_watch_slot *slot, uint8_t mask);
+
 static struct {
 	bool registered; /* handlers cannot be unregistered, so only ever once */
 	bool held;		 /* prepare took the locks and nobody has released them */
 } luaext_watch_fork;
 
-static void luaext_watch_fork_unlock_slots(bool clear_queued)
+/* Child only. The slot's clock handle names the parent's thread; take the
+ * forking thread's own and rebase an open CPU segment on it (prepare folded the
+ * pre-fork spend into cpu_used). A recapture that fails while idle leaves the
+ * slot exactly as a failed capture at acquire() does (clock_ok false); one that
+ * fails mid-segment fails closed like the rest of the file: unmeasurable must
+ * mean stopped, and cpu_open_failed makes evaluate() raise CPU. */
+static void luaext_watch_fork_rebase_clock(luaext_watch_slot *slot)
+{
+	luaext_clock_release(&slot->clock);
+	slot->clock_ok = luaext_clock_capture_self(&slot->clock);
+
+	if ((slot->open & LUAEXT_WATCH_CPU) != 0) {
+		uint64_t now = 0;
+
+		if (slot->clock_ok && luaext_clock_read(&slot->clock, &now)) {
+			slot->cpu_base = now;
+		} else {
+			slot->open = (uint8_t)(slot->open & ~LUAEXT_WATCH_CPU);
+			slot->cpu_open_failed = true;
+		}
+	}
+}
+
+static void luaext_watch_fork_unlock_slots(bool child)
 {
 	luaext_watch_block *block;
+	uintptr_t self = luaext_thread_self();
 
 	for (block = luaext_watch_pool.blocks; block != NULL; block = block->next) {
 		size_t index;
@@ -759,8 +787,12 @@ static void luaext_watch_fork_unlock_slots(bool clear_queued)
 		for (index = 0; index < LUAEXT_WATCH_BLOCK_SLOTS; index++) {
 			luaext_watch_slot *slot = &block->slots[index];
 
-			if (clear_queued) {
+			if (child) {
 				slot->queued = false;
+
+				if (slot->irq != NULL && slot->owner == self) {
+					luaext_watch_fork_rebase_clock(slot);
+				}
 			}
 
 			luaext_mutex_unlock(&slot->lock);
@@ -771,6 +803,7 @@ static void luaext_watch_fork_unlock_slots(bool clear_queued)
 static void luaext_watch_fork_prepare(void)
 {
 	luaext_watch_block *block;
+	uintptr_t self;
 
 	if (!luaext_watch.ready || !luaext_watch_pool.ready) {
 		luaext_watch_fork.held = false;
@@ -782,11 +815,24 @@ static void luaext_watch_fork_prepare(void)
 	luaext_mutex_lock(&luaext_watch_pool.lock);
 	luaext_mutex_lock(&luaext_watch.lock);
 
+	self = luaext_thread_self();
+
 	for (block = luaext_watch_pool.blocks; block != NULL; block = block->next) {
 		size_t index;
 
 		for (index = 0; index < LUAEXT_WATCH_BLOCK_SLOTS; index++) {
-			luaext_mutex_lock(&block->slots[index].lock);
+			luaext_watch_slot *slot = &block->slots[index];
+
+			luaext_mutex_lock(&slot->lock);
+
+			/* Fold the forking thread's open CPU segments into cpu_used, so the
+			 * child inherits the pre-fork spend instead of a segment whose base is
+			 * on a clock it cannot read. Harmless in the parent: close bills the
+			 * segment and open rebases it on the same clock. */
+			if (slot->irq != NULL && slot->owner == self && (slot->open & LUAEXT_WATCH_CPU) != 0) {
+				luaext_watch_close(slot, LUAEXT_WATCH_CPU);
+				luaext_watch_open(slot, LUAEXT_WATCH_CPU);
+			}
 		}
 	}
 
