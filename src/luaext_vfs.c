@@ -1410,7 +1410,10 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 	handle->append = append;
 	handle->ranged = sandbox->vfs_ranged;
 	handle->path = zend_string_copy(path);
-	handle->slot_charged = handle->ranged && !exists && sandbox->policy.vfs_quota.max_files != 0;
+	/* A ghost until the file reaches the backend: a ranged handle on its first
+	 * writeRange, a buffered one on its first successful flush or close. Either
+	 * way a recount cannot see the file yet, so the slot stays counted. */
+	handle->slot_charged = !exists && sandbox->policy.vfs_quota.max_files != 0;
 
 	if (handle->slot_charged) {
 		sandbox->vfs_live_ghosts++;
@@ -1572,6 +1575,9 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 		 * duplicate write of identical bytes is accepted rather than a guard
 		 * flag a raise could leave stuck. */
 		size_t sent = ZSTR_LEN(handle->buffer);
+		uint32_t revision = handle->revision;
+		bool was_ghost = handle->slot_charged;
+		bool changed_during_crossing;
 
 		ZVAL_STR(&args[0], handle->path);
 		ZVAL_STR(&args[1], handle->buffer);
@@ -1589,7 +1595,28 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 
 		luaext_vfs_note_bytes(sandbox, sent);
 		zval_ptr_dtor(&result);
+
+		/* The file exists now, so a slot taken for it at open is spent. */
+		luaext_vfs_note_ghost_written(sandbox, handle, was_ghost);
+
+		/*
+		 * Bytes a re-entrant backend wrote into this handle during the crossing
+		 * were never sent. Re-flushing could chase a backend that writes every
+		 * time (a hang the host cannot interrupt), so the close is refused
+		 * instead: the handle is released either way and the script is told.
+		 */
+		changed_during_crossing = !handle->closed && handle->revision != revision;
 		handle->dirty = false;
+
+		if (changed_during_crossing) {
+			static const char message[] =
+				"bytes written to the file while it was closing were not stored";
+
+			luaext_vfs_handle_release(sandbox, handle);
+			*refusal = zend_string_init(message, sizeof(message) - 1, 0);
+
+			return false;
+		}
 	}
 
 	luaext_vfs_handle_release(sandbox, handle);

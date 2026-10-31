@@ -945,6 +945,7 @@ static int luaext_iolib_file_flush(lua_State *L)
 		 * the borrowed strings valid while the handle is released underneath. */
 		size_t sent = ZSTR_LEN(handle->buffer);
 		uint32_t revision = handle->revision;
+		bool was_ghost = handle->slot_charged;
 
 		ZVAL_STR(&args[0], handle->path);
 		ZVAL_STR(&args[1], handle->buffer);
@@ -963,6 +964,9 @@ static int luaext_iolib_file_flush(lua_State *L)
 		luaext_vfs_note_bytes(sandbox, sent);
 
 		zval_ptr_dtor(&result);
+
+		/* The file exists now, so a slot taken for it at open is spent. */
+		luaext_vfs_note_ghost_written(sandbox, handle, was_ghost);
 
 		if (handle->closed) {
 			return luaL_error(L, "attempt to use a closed file");

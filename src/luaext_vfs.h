@@ -193,9 +193,10 @@ typedef struct {
 	 * refuses its crossings. */
 	bool orphaned;
 
-	/* A ranged open of a missing file took a maxFiles slot for a file that does
-	 * not exist yet. Cleared by the first write that reaches the backend; a handle
-	 * released with it still set gives the slot back. */
+	/* An open of a missing file for writing took a maxFiles slot for a file that
+	 * does not exist yet. Cleared by the first write that reaches the backend (a
+	 * ranged writeRange, a buffered flush or close); a handle released with it
+	 * still set gives the slot back. */
 	bool slot_charged;
 } luaext_vfs_handle;
 
