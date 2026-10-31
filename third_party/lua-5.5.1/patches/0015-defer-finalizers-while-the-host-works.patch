@@ -17,14 +17,15 @@ finalizers directly.
 
 Behind LUAEXT_LUA_HOOKS, so a build without it is byte-identical to
 stock upstream Lua.
-
-diff --color -Naur a/src/lgc.c b/src/lgc.c
---- a/src/lgc.c	2026-10-30 18:50:30
-+++ b/src/lgc.c	2026-10-30 18:50:38
-@@ -1040,6 +1040,18 @@
- 
- 
- /*
+--- a/src/lgc.c	2026-10-31 15:02:09
++++ b/src/lgc.c	2026-10-31 15:02:09
+@@ -1046,6 +1046,18 @@
+     }
+   }
+ }
++
++
++/*
 +** luaext: true while finalizers must not run, i.e. while the host works
 +** outside a timed window. Same effect as an emergency collection, which
 +** is what makes it safe: the cycle completes and the finalizers stay queued.
@@ -34,13 +35,10 @@ diff --color -Naur a/src/lgc.c b/src/lgc.c
 +#else
 +#define deferfinalizers(L)	0
 +#endif
-+
-+
-+/*
- ** call all pending finalizers
- */
- static void callallpendingfinalizers (lua_State *L) {
-@@ -1339,7 +1351,8 @@
+ 
+ 
+ /*
+@@ -1348,7 +1360,8 @@
    correctgraylists(g);
    checkSizes(L, g);
    g->gcstate = GCSpropagate;  /* skip restart */
@@ -50,7 +48,7 @@ diff --color -Naur a/src/lgc.c b/src/lgc.c
      callallpendingfinalizers(L);
  }
  
-@@ -1713,7 +1726,8 @@
+@@ -1722,7 +1735,8 @@
        break;
      }
      case GCScallfin: {  /* call finalizers */
@@ -60,13 +58,12 @@ diff --color -Naur a/src/lgc.c b/src/lgc.c
          g->gcstopem = 0;  /* ok collections during finalizers */
          GCTM(L);  /* call one finalizer */
          stepresult = CWUFIN;
-diff --color -Naur a/src/luaext_lua_hooks.h b/src/luaext_lua_hooks.h
---- a/src/luaext_lua_hooks.h	2026-10-30 18:50:30
-+++ b/src/luaext_lua_hooks.h	2026-10-30 18:50:38
-@@ -41,6 +41,13 @@
-    the Lua heap and any fallback string it pushes is shorter than
-    LUAI_MAXSHORTLEN, so the raise cannot re-enter the gate that called it. */
- extern void luaext_raise_string_too_long(struct lua_State *L, size_t len);
+--- a/src/luaext_lua_hooks.h	2026-10-31 15:02:09
++++ b/src/luaext_lua_hooks.h	2026-10-31 15:02:09
+@@ -51,6 +51,13 @@
+    error propagates instead of becoming a warning. Allocates nothing and never
+    raises. */
+ extern int luaext_fatal_pending(struct lua_State *L);
 +/* Non-zero while the host is working outside a timed window (or inside a
 +   host callback that paused the clocks). Defined by the extension
 +   (src/luaext_timers.c). 'lgc.c' asks before calling a __gc finalizer: the
