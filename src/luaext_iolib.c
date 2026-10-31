@@ -1249,6 +1249,9 @@ static int luaext_iolib_lines(lua_State *L)
 	 * only identifiable from here. */
 	int last_format = lua_gettop(L);
 
+	/* Every catchable raise happens before the path box exists. */
+	luaext_vfs_check_open_request(L, sandbox, "r");
+
 	path = luaext_vfs_path_from_lua(L, sandbox, 1);
 
 	if (path == NULL) {

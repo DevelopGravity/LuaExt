@@ -12,6 +12,8 @@ declare(strict_types=1);
 require __DIR__ . '/memory-filesystem.inc';
 
 use DevelopGravity\LuaExt\Capabilities;
+use DevelopGravity\LuaExt\FileStat;
+use DevelopGravity\LuaExt\FileSystem;
 use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
@@ -109,6 +111,64 @@ run('require-too-long', <<<'LUA'
 	local growth = h.bytes() - before
 	return refused .. (growth < 100 * 2000 and " flat" or " grew " .. growth)
 LUA, [$directory . '/m.lua' => 'return ' . str_repeat('1', 9000)], 8500);
+
+// io.lines opened its file after canonicalising the path, so the sweep refusal
+// ("files cannot be opened while the call that owns them is closing") skipped
+// the release. The backend's write() re-enters the sandbox during the call-end
+// sweep and runs the loop there.
+final class ReentrantFileSystem implements FileSystem
+{
+	public ?Sandbox $sandbox = null;
+	public bool $armed = false;
+
+	public function exists(string $path): bool { return false; }
+
+	public function stat(string $path): ?FileStat { return null; }
+
+	public function read(string $path): string { return ''; }
+
+	public function delete(string $path): void {}
+
+	public function rename(string $from, string $to): void {}
+
+	/** @return list<string> */
+	public function list(string $path): array { return []; }
+
+	public function write(string $path, string $contents): void
+	{
+
+		if ($this->armed && $this->sandbox !== null) {
+			$this->armed = false;
+			echo 'lines-during-sweep: ', var_export($this->sandbox->eval(<<<'LUA'
+				collectgarbage("stop")
+				local segment = ("a"):rep(150)
+				local parts = {}
+				for i = 1, 40 do parts[i] = segment end
+				local path = "/" .. table.concat(parts, "/")
+				local before = h.bytes()
+				local refused = 0
+				for i = 1, 100 do
+					if not pcall(io.lines, path) then refused = refused + 1 end
+				end
+				local growth = h.bytes() - before
+				return refused .. (growth < 100 * 2000 and " flat" or " grew " .. growth)
+LUA)[0], true), "\n";
+		}
+	}
+}
+
+$reentrantFileSystem = new ReentrantFileSystem();
+$reentrantSandbox = new Sandbox(new SandboxConfig(
+	capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true, gcControl: true),
+	filesystem: $reentrantFileSystem,
+	limits: new Limits(memoryBytes: 4 * 1024 * 1024),
+	vfsQuota: new VfsQuota(maxOperations: 0, maxPathLength: 8000, maxPathDepth: 64),
+));
+$reentrantSandbox->registerLibrary('h', ['bytes' => static fn (): int => $reentrantSandbox->stats()->memoryBytes]);
+$reentrantFileSystem->sandbox = $reentrantSandbox;
+$reentrantFileSystem->armed = true;
+(void) $reentrantSandbox->eval('local file = io.open("/x", "w") file:write("hi")');
+$reentrantSandbox->close();
 ?>
 --EXPECT--
 rename: '100 flat'
@@ -116,3 +176,4 @@ rename-bad-type: '100 flat'
 open: '100 flat'
 require-syntax: '100 flat'
 require-too-long: '100 flat'
+lines-during-sweep: '100 flat'
