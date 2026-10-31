@@ -1668,6 +1668,15 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 		changed_during_crossing = !handle->closed && handle->revision != revision;
 		handle->dirty = false;
 
+		if (changed_during_crossing && handle->orphaned) {
+			/* The bytes were sent; the file was then removed or renamed. */
+			luaext_vfs_handle_release(sandbox, handle);
+			*refusal = zend_string_init(LUAEXT_VFS_ORPHANED_MESSAGE,
+										strlen(LUAEXT_VFS_ORPHANED_MESSAGE), 0);
+
+			return false;
+		}
+
 		if (changed_during_crossing) {
 			static const char message[] =
 				"bytes written to the file while it was closing were not stored";

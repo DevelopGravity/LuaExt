@@ -707,6 +707,16 @@ static int luaext_iolib_file_write(lua_State *L)
 		 * handle after it -- the box is the top slot while the pass runs.
 		 */
 		if (handle->ranged) {
+			/* A write the range check will refuse is refused BEFORE anything is
+			 * held: the copy would be useless, and under memory pressure its
+			 * charge would turn a catchable VfsError into a fatal limit. The
+			 * verdict is repeated below, because a finaliser run by the anchor
+			 * can move the offset. */
+			if (!luaext_vfs_range_verdict(sandbox, (lua_Integer)handle->offset, (lua_Integer)length,
+										  &end, range_reason, sizeof(range_reason))) {
+				luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s", range_reason);
+			}
+
 			payload = luaext_vfs_anchor_string(L, sandbox, data, length);
 
 			if (payload == NULL) {

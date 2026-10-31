@@ -377,7 +377,7 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		outcome = luaext_vfs_call(L, sandbox, "exists", 1, args, &result, &refusal);
 
 		if (outcome != LUAEXT_VFS_OK) {
-			lua_pop(L, 1);
+			luaext_vfs_anchor_drop(L, sandbox);
 
 			if (refusal != NULL) {
 				/* The backend declined to answer for this path. Treated as "not
@@ -394,14 +394,14 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		zval_ptr_dtor(&result);
 
 		if (!exists) {
-			lua_pop(L, 1);
+			luaext_vfs_anchor_drop(L, sandbox);
 			continue;
 		}
 
 		outcome = luaext_vfs_call(L, sandbox, "read", 1, args, &result, &refusal);
 
 		if (outcome != LUAEXT_VFS_OK) {
-			lua_pop(L, 1);
+			luaext_vfs_anchor_drop(L, sandbox);
 
 			if (refusal != NULL) {
 				zend_string_release(refusal);
