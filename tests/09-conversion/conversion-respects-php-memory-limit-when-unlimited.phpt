@@ -2,6 +2,14 @@
 With no sandbox ceiling, a result that would breach memory_limit is refused, not fatal
 --EXTENSIONS--
 luaext
+--SKIPIF--
+<?php
+// run-tests.php -m (the valgrind leg) forces USE_ZEND_ALLOC=0, which turns
+// memory_limit into a dead letter, so nothing here would be refused.
+if (getenv('USE_ZEND_ALLOC') === '0') {
+	echo 'skip ZendMM is disabled (USE_ZEND_ALLOC=0), so memory_limit is not enforced';
+}
+?>
 --INI--
 memory_limit=64M
 max_execution_time=30
