@@ -619,9 +619,8 @@ static int luaext_oslib_difftime(lua_State *L)
  * modify the store, and read access must not imply the ability to delete.
  * ---------------------------------------------------------------------- */
 
-static int luaext_oslib_remove(lua_State *L)
+static int luaext_oslib_remove_path(lua_State *L, luaext_sandbox *sandbox)
 {
-	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	zend_string *path = luaext_vfs_path_from_lua(L, sandbox, 1);
 	zend_string *refusal = NULL;
 	zval args[1];
@@ -672,9 +671,8 @@ static int luaext_oslib_remove(lua_State *L)
 	return 1;
 }
 
-static int luaext_oslib_rename(lua_State *L)
+static int luaext_oslib_rename_paths(lua_State *L, luaext_sandbox *sandbox)
 {
-	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	zend_string *from = luaext_vfs_path_from_lua(L, sandbox, 1);
 	zend_string *to;
 	zend_string *refusal = NULL;
@@ -747,6 +745,32 @@ static int luaext_oslib_rename(lua_State *L)
 	lua_pushboolean(L, 1);
 
 	return 1;
+}
+
+/* The path boxes sit directly above the caller's arguments and below the
+ * results; their charges go back on return rather than waiting for a full
+ * collection, which an emergency one never is. */
+static int luaext_oslib_remove(lua_State *L)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+	int box_index = lua_gettop(L) + 1;
+	int produced = luaext_oslib_remove_path(L, sandbox);
+
+	luaext_vfs_anchor_release(L, sandbox, box_index);
+
+	return produced;
+}
+
+static int luaext_oslib_rename(lua_State *L)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+	int box_index = lua_gettop(L) + 1;
+	int produced = luaext_oslib_rename_paths(L, sandbox);
+
+	luaext_vfs_anchor_release(L, sandbox, box_index);
+	luaext_vfs_anchor_release(L, sandbox, box_index + 1);
+
+	return produced;
 }
 
 bool luaext_oslib_install(lua_State *L, luaext_sandbox *sandbox)

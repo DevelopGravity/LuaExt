@@ -294,8 +294,8 @@ luaext_vfs_result luaext_vfs_call(lua_State *L, luaext_sandbox *sandbox, const c
 	return luaext_vfs_call_maybe_charged(L, sandbox, method, argc, args, result, refusal, true);
 }
 
-bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Integer offset,
-							lua_Integer length, uint64_t *end_position)
+bool luaext_vfs_range_verdict(const luaext_sandbox *sandbox, lua_Integer offset, lua_Integer length,
+							  uint64_t *end_position, char *reason, size_t reason_size)
 {
 	uint64_t end;
 	size_t max_file = sandbox->policy.vfs_quota.max_file_bytes;
@@ -306,14 +306,14 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 	 * than reinterpreted anywhere below.
 	 */
 	if (offset < 0) {
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "A file offset cannot be negative (got %lld)",
-						   (long long)offset);
+		snprintf(reason, reason_size, "A file offset cannot be negative (got %lld)",
+				 (long long)offset);
 		return false;
 	}
 
 	if (length < 0) {
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "A byte count cannot be negative (got %lld)",
-						   (long long)length);
+		snprintf(reason, reason_size, "A byte count cannot be negative (got %lld)",
+				 (long long)length);
 		return false;
 	}
 
@@ -323,10 +323,10 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 	 * test below while describing a range that does not fit in the universe.
 	 */
 	if ((uint64_t)offset > UINT64_MAX - (uint64_t)length) {
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
-						   "A file range starting at %lld for %lld byte(s) does not fit in a "
-						   "64-bit position",
-						   (long long)offset, (long long)length);
+		snprintf(reason, reason_size,
+				 "A file range starting at %lld for %lld byte(s) does not fit in a "
+				 "64-bit position",
+				 (long long)offset, (long long)length);
 		return false;
 	}
 
@@ -341,10 +341,10 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 	 * Also right where zend_long is 32 bits wide.
 	 */
 	if (end > (uint64_t)ZEND_LONG_MAX) {
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
-						   "A file range ending at %llu is past the largest position a backend "
-						   "can be given (%lld)",
-						   (unsigned long long)end, (long long)ZEND_LONG_MAX);
+		snprintf(reason, reason_size,
+				 "A file range ending at %llu is past the largest position a backend "
+				 "can be given (%lld)",
+				 (unsigned long long)end, (long long)ZEND_LONG_MAX);
 		return false;
 	}
 
@@ -354,15 +354,28 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 	 * carries is how a sparse write walks straight through a per-file quota.
 	 */
 	if (max_file != 0 && end > (uint64_t)max_file) {
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
-						   "A file range ending at byte %llu exceeds the %zu byte "
-						   "VfsQuota::$maxFileBytes",
-						   (unsigned long long)end, max_file);
+		snprintf(reason, reason_size,
+				 "A file range ending at byte %llu exceeds the %zu byte "
+				 "VfsQuota::$maxFileBytes",
+				 (unsigned long long)end, max_file);
 		return false;
 	}
 
 	if (end_position != NULL) {
 		*end_position = end;
+	}
+
+	return true;
+}
+
+bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Integer offset,
+							lua_Integer length, uint64_t *end_position)
+{
+	char reason[LUAEXT_VFS_RANGE_REASON_SIZE];
+
+	if (!luaext_vfs_range_verdict(sandbox, offset, length, end_position, reason, sizeof(reason))) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s", reason);
+		return false;
 	}
 
 	return true;
@@ -526,14 +539,19 @@ static luaext_vfs_string_ud *luaext_vfs_push_box(lua_State *L, luaext_sandbox *s
  * collects by itself. lua_gc() answers negative inside a finaliser, where the
  * collector is stopped, and the retry is then skipped.
  *
+ * `may_collect` is false for a caller that holds scratch memory: the collection
+ * runs script finalisers, an interrupted one propagates its error, and the
+ * longjmp would skip the caller's efree(). Such a caller calls
+ * luaext_vfs_anchor_make_room() BEFORE the scratch exists instead.
+ *
  * The box is still empty when a refusal is raised (held == NULL, charged == 0), so the
  * finaliser has nothing to release and nothing to discharge twice.
  */
 static bool luaext_vfs_try_charge_box(lua_State *L, luaext_sandbox *sandbox,
-									  luaext_vfs_string_ud *box, size_t size)
+									  luaext_vfs_string_ud *box, size_t size, bool may_collect)
 {
 	if (luaext_alloc_charge(sandbox, size) ||
-		(lua_gc(L, LUA_GCCOLLECT) >= 0 && luaext_alloc_charge(sandbox, size))) {
+		(may_collect && lua_gc(L, LUA_GCCOLLECT) >= 0 && luaext_alloc_charge(sandbox, size))) {
 		box->charged = size;
 		return true;
 	}
@@ -576,7 +594,36 @@ bool luaext_vfs_anchor_fill(lua_State *L, luaext_sandbox *sandbox, const char *d
 
 	/* Charged before the copy exists; `held` and `charged` are set together
 	 * with nothing that can raise between them. */
-	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(length))) {
+	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(length), true)) {
+		return false;
+	}
+
+	box->held = zend_string_init(data, length, 0);
+	*held = box->held;
+
+	return true;
+}
+
+void luaext_vfs_anchor_make_room(lua_State *L, luaext_sandbox *sandbox, size_t length)
+{
+	size_t size = _ZSTR_STRUCT_SIZE(length);
+
+	/* A charge that fits is given straight back: this only asks whether a
+	 * collection is needed. Nothing runs host code between here and the fill. */
+	if (luaext_alloc_charge(sandbox, size)) {
+		luaext_alloc_discharge(sandbox, size);
+		return;
+	}
+
+	(void)lua_gc(L, LUA_GCCOLLECT);
+}
+
+bool luaext_vfs_anchor_fill_held(lua_State *L, luaext_sandbox *sandbox, const char *data,
+								 size_t length, zend_string **held)
+{
+	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, -1);
+
+	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(length), false)) {
 		return false;
 	}
 
@@ -593,9 +640,16 @@ void luaext_vfs_anchor_refused(lua_State *L, size_t length)
 
 void luaext_vfs_anchor_drop(lua_State *L, luaext_sandbox *sandbox)
 {
-	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, -1);
+	luaext_vfs_anchor_release(L, sandbox, -1);
+	lua_pop(L, 1);
+}
 
-	if (box != NULL && lua_rawlen(L, -1) == sizeof(*box) && box->magic == LUAEXT_VFS_STRING_MAGIC) {
+void luaext_vfs_anchor_release(lua_State *L, luaext_sandbox *sandbox, int index)
+{
+	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, index);
+
+	if (box != NULL && lua_rawlen(L, index) == sizeof(*box) &&
+		box->magic == LUAEXT_VFS_STRING_MAGIC) {
 		if (box->held != NULL) {
 			zend_string_release(box->held);
 			box->held = NULL;
@@ -606,8 +660,6 @@ void luaext_vfs_anchor_drop(lua_State *L, luaext_sandbox *sandbox)
 			box->charged = 0;
 		}
 	}
-
-	lua_pop(L, 1);
 }
 
 /* The allocating half of adopt, run under lua_pcall: lua_newuserdatauv
@@ -746,6 +798,12 @@ zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int
 		return NULL;
 	}
 
+	/* The collection a refused charge may need runs HERE, before the scratch
+	 * exists: it runs script finalisers, and an interrupted one propagates its
+	 * error with a longjmp that would skip the efree() below. The canonical form
+	 * is never longer than the input. */
+	luaext_vfs_anchor_make_room(L, sandbox, raw_len + 1);
+
 	buffer = emalloc(raw_len + 2);
 
 	status = luaext_vfs_path_canonical(raw, raw_len, buffer, raw_len + 2, &out_len,
@@ -766,9 +824,10 @@ zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int
 		return NULL;
 	}
 
-	/* Charged after canonicalisation succeeded and before the copy exists. A
-	 * refusal raises, which longjmps, so the scratch buffer goes first. */
-	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(out_len))) {
+	/* Charged after canonicalisation succeeded and before the copy exists, and
+	 * without a collection (see above). A refusal raises, which longjmps, so the
+	 * scratch buffer goes first. */
+	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(out_len), false)) {
 		efree(buffer);
 		luaext_vfs_raise_charge_refused(L, _ZSTR_STRUCT_SIZE(out_len));
 		return NULL;

@@ -310,6 +310,29 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		 * neither may find a buffer this frame still owns. */
 		luaext_vfs_anchor_reserve(L, sandbox);
 
+		/* The collection a refused charge may need runs HERE, before any
+		 * scratch exists: it runs script finalisers, and an interrupted one
+		 * propagates its error with a longjmp that would skip every efree()
+		 * below. The expansion is bounded by the pattern with each `?` replaced
+		 * by the name. */
+		{
+			size_t bound = Z_STRLEN_P(entry) + 1;
+			size_t position;
+
+			/* Past the ceiling the expansion is refused outright (NULL below),
+			 * so there is nothing to make room for. */
+			for (position = 0; position < Z_STRLEN_P(entry) && bound <= LUAEXT_VFS_PATH_MAX_INPUT;
+				 position++) {
+				if (Z_STRVAL_P(entry)[position] == '?') {
+					bound += name_len;
+				}
+			}
+
+			if (bound <= LUAEXT_VFS_PATH_MAX_INPUT + 1) {
+				luaext_vfs_anchor_make_room(L, sandbox, bound);
+			}
+		}
+
 		expanded = luaext_require_expand(Z_STRVAL_P(entry), Z_STRLEN_P(entry), name, name_len);
 
 		if (expanded == NULL) {
@@ -341,7 +364,7 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		 * box holding the path sits on the stack until this iteration is done
 		 * with it; any unwind hands it to the collector instead.
 		 */
-		if (!luaext_vfs_anchor_fill(L, sandbox, canonical, canonical_len, &anchored)) {
+		if (!luaext_vfs_anchor_fill_held(L, sandbox, canonical, canonical_len, &anchored)) {
 			/* Freed before the refusal raises: the longjmp skips this frame. */
 			efree(canonical);
 			luaext_vfs_anchor_refused(L, canonical_len);

@@ -673,6 +673,7 @@ static int luaext_iolib_file_write(lua_State *L)
 		size_t length;
 		uint64_t end;
 		zend_string *payload = NULL;
+		char range_reason[LUAEXT_VFS_RANGE_REASON_SIZE];
 
 		/* Re-checked each pass: writeRange crosses into the host once per
 		 * argument, and a backend that re-enters the sandbox can close this
@@ -727,11 +728,17 @@ static int luaext_iolib_file_write(lua_State *L)
 		 * carries. A one-byte write at a huge offset asks the backend to hold a
 		 * file that large, and luaext_vfs_check_range is where that is refused.
 		 */
-		if (!luaext_vfs_check_range(L, sandbox, (lua_Integer)handle->offset, (lua_Integer)length,
-									&end)) {
-			/* A ranged pass leaves its box below the error; the collector
-			 * takes it once the error unwinds. */
-			return lua_error(L);
+		if (!luaext_vfs_range_verdict(sandbox, (lua_Integer)handle->offset, (lua_Integer)length,
+									  &end, range_reason, sizeof(range_reason))) {
+			/* The payload box is released BEFORE the error is raised: its charge
+			 * is only ever returned by its own finaliser, which an emergency
+			 * collection never runs, so a box left to the collector would hold
+			 * its bytes against the budget while the script holds nothing. */
+			if (handle->ranged) {
+				luaext_vfs_anchor_drop(L, sandbox);
+			}
+
+			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s", range_reason);
 		}
 
 		if (handle->ranged) {
@@ -1041,9 +1048,8 @@ static int luaext_iolib_file_tostring(lua_State *L)
  * io.open, io.lines, io.close
  * ---------------------------------------------------------------------- */
 
-static int luaext_iolib_open(lua_State *L)
+static int luaext_iolib_open_with_path(lua_State *L, luaext_sandbox *sandbox)
 {
-	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	const char *mode = luaL_optstring(L, 2, "r");
 	zend_string *path;
 	zend_string *refusal = NULL;
@@ -1065,6 +1071,21 @@ static int luaext_iolib_open(lua_State *L)
 	}
 
 	return 1;
+}
+
+static int luaext_iolib_open(lua_State *L)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+	/* The path box lands directly above the caller's arguments. */
+	int box_index = lua_gettop(L) + 1;
+	int produced = luaext_iolib_open_with_path(L, sandbox);
+
+	/* Returned with the box below the results: its charge goes back now, not at
+	 * the next full collection, which an emergency one never is. The handle took
+	 * its own reference to the path. */
+	luaext_vfs_anchor_release(L, sandbox, box_index);
+
+	return produced;
 }
 
 /*
@@ -1237,13 +1258,17 @@ static int luaext_iolib_lines(lua_State *L)
 			zend_string_release(refusal);
 		}
 
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "Cannot open '%s' for reading",
-						   ZSTR_VAL(path));
+		lua_pushfstring(L, "Cannot open '%s' for reading", ZSTR_VAL(path));
+		luaext_vfs_anchor_release(L, sandbox, last_format + 1);
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s", lua_tostring(L, -1));
 		return lua_error(L);
 	}
 
 	/* io.lines owns the handle, so the end of the file closes it. */
 	luaext_iolib_push_lines_iter(L, lua_gettop(L), true, 2, last_format);
+
+	/* The path box is below the iterator on return: its charge goes back now. */
+	luaext_vfs_anchor_release(L, sandbox, last_format + 1);
 
 	return 1;
 }

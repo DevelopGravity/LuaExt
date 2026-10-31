@@ -128,6 +128,16 @@ luaext_vfs_result luaext_vfs_call(lua_State *L, luaext_sandbox *sandbox, const c
 bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Integer offset,
 							lua_Integer length, uint64_t *end_position);
 
+/*
+ * The same judgement without the raise: false with the reason written to
+ * `reason`, which check_range raises verbatim. For a caller that holds a charged
+ * box it must release before the error unwinds.
+ */
+#define LUAEXT_VFS_RANGE_REASON_SIZE 256
+
+bool luaext_vfs_range_verdict(const luaext_sandbox *sandbox, lua_Integer offset, lua_Integer length,
+							  uint64_t *end_position, char *reason, size_t reason_size);
+
 /* -------------------------------------------------------------------------
  * Open files
  *
@@ -286,6 +296,17 @@ zend_string *luaext_vfs_anchor_string(lua_State *L, luaext_sandbox *sandbox, con
 void luaext_vfs_anchor_reserve(lua_State *L, luaext_sandbox *sandbox);
 bool luaext_vfs_anchor_fill(lua_State *L, luaext_sandbox *sandbox, const char *data, size_t length,
 							zend_string **held);
+
+/*
+ * For a caller that holds scratch memory across the fill. fill() may run a
+ * collection, and a collection runs script finalisers whose error is a longjmp
+ * past the caller's efree(). So: make_room BEFORE the scratch is allocated (it
+ * collects if `length` bytes would not fit), then fill_held, which never
+ * collects and so cannot raise.
+ */
+void luaext_vfs_anchor_make_room(lua_State *L, luaext_sandbox *sandbox, size_t length);
+bool luaext_vfs_anchor_fill_held(lua_State *L, luaext_sandbox *sandbox, const char *data,
+								 size_t length, zend_string **held);
 ZEND_NORETURN void luaext_vfs_anchor_refused(lua_State *L, size_t length);
 
 /*
@@ -295,6 +316,11 @@ ZEND_NORETURN void luaext_vfs_anchor_refused(lua_State *L, size_t length);
  * callee's own reference keeps whatever a backend chose to keep.
  */
 void luaext_vfs_anchor_drop(lua_State *L, luaext_sandbox *sandbox);
+
+/* The same release for the box at `index`, left in place (empty, so its
+ * finaliser has nothing to do). For a function that returns with the box below
+ * its results. A slot that is not a box is ignored. */
+void luaext_vfs_anchor_release(lua_State *L, luaext_sandbox *sandbox, int index);
 
 /*
  * Anchor `string` ITSELF: the box takes the caller's reference, no bytes are
