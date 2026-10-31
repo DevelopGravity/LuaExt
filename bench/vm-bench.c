@@ -31,12 +31,14 @@
 /*
  * The patched interpreter calls these. In the extension they live in four
  * files: luaext_raise_interrupt in src/luaext_interrupt.c; luaext_hook_is_ours
- * in src/luaext_timers.c; luaext_string_limit, luaext_raise_string_too_long
- * and luaext_raise_withheld in src/luaext_error.c; and
+ * and luaext_finalizers_deferred in src/luaext_timers.c; luaext_string_limit,
+ * luaext_raise_string_too_long, luaext_raise_withheld, luaext_note_memory_error
+ * and luaext_fatal_pending in src/luaext_error.c; and
  * luaext_withheld_capability in src/luaext_openlibs.c. Here every raise
  * path is dead code: the interrupt flag is never raised and the hook is never
- * ours, the string limit is 0 (meaning no limit), and the capability lookup
- * returns NULL, so none of the raise functions is ever reached.
+ * ours, the string limit is 0 (meaning no limit), the capability lookup
+ * returns NULL, no fatal is ever latched and finalizers are never deferred,
+ * so none of the raise functions is ever reached.
  *
  * Deliberately NOT stubbed out of the patches with another #if: the point is to
  * measure the code that actually ships, including the branch that tests the
@@ -82,6 +84,23 @@ void luaext_raise_withheld(lua_State *L, const char *name, const char *capabilit
 	(void)name;
 	(void)capability;
 	(void)luaL_error(L, "luaext: capability withheld");
+}
+
+void luaext_note_memory_error(lua_State *L)
+{
+	(void)L;
+}
+
+int luaext_fatal_pending(lua_State *L)
+{
+	(void)L;
+	return 0;
+}
+
+int luaext_finalizers_deferred(lua_State *L)
+{
+	(void)L;
+	return 0;
 }
 #endif
 
