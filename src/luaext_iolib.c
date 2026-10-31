@@ -260,12 +260,12 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 {
 	*refusal = NULL;
 
-	/* Re-checked here, not only at :read's door: every multi-step read comes
-	 * back through this function, and a backend that re-enters the sandbox
-	 * can close this very handle between two of its crossings — after which
-	 * the buffer slice below, or the path pushed for a ranged call, would
-	 * dereference the NULLs release left behind. The lines iterator makes
-	 * the same per-step check for the same reason. */
+	/* Re-checked here as well as at :read's door and at the top of each format
+	 * in luaext_iolib_read_one(): a backend that re-enters the sandbox can close
+	 * this very handle between two of its crossings, after which the buffer
+	 * slice below, or the path pushed for a ranged call, would dereference the
+	 * NULLs release left behind. The lines iterator makes the same per-step
+	 * check for the same reason. */
 	if (handle->closed) {
 		luaL_error(L, "attempt to use a closed file");
 		return -1;
@@ -516,6 +516,16 @@ static int luaext_iolib_read_one(lua_State *L, luaext_sandbox *sandbox, luaext_v
 								 int index, zend_string **refusal)
 {
 	*refusal = NULL;
+
+	/* Every format starts by judging the handle afresh. The previous format
+	 * pushed a Lua string, which may have run a collection, and a script
+	 * finaliser may have closed this file during it; the buffered line and
+	 * whole-file formats never pass through read_bytes, so this is their only
+	 * guard. */
+	if (handle->closed) {
+		luaL_error(L, "attempt to use a closed file");
+		return -1;
+	}
 
 	if (lua_type(L, index) == LUA_TNUMBER) {
 		lua_Integer wanted = luaL_checkinteger(L, index);
