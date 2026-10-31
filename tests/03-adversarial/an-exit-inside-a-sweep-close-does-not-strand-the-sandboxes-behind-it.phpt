@@ -81,10 +81,10 @@ $script = '$marker = ' . var_export($marker, true) . ';' . <<<'PHP'
 [$output, $status] = run_child($script);
 $lines = explode("\n", trim((string) file_get_contents($marker)));
 sort($lines);
-printf("output: %s\nstatus: %s\nmarker: %s\n", $output, $status, implode(', ', $lines));
+printf("%s\nstatus: %s\nmarker: %s\n", rtrim("output: " . $output), $status, implode(', ', $lines));
 unlink($marker);
 
 --EXPECT--
-output: 
+output:
 status: 9
 marker: a torn down, b torn down, c torn down, d torn down
