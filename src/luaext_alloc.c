@@ -210,20 +210,37 @@ static zend_always_inline bool luaext_alloc_fits(size_t live, size_t limit, size
  * the new one is charged in full on top of a usage figure that still counts
  * the old.
  */
-bool luaext_alloc_host_headroom(size_t demand)
+static bool luaext_alloc_host_fits(size_t limit, size_t demand)
 {
 	const size_t chunk_margin = (size_t)2 * 1024 * 1024;
+	size_t used = zend_memory_usage(true);
+
+	return used < limit && limit - used > demand && limit - used - demand >= chunk_margin;
+}
+
+bool luaext_alloc_host_headroom(size_t demand)
+{
 	zend_long limit = PG(memory_limit);
-	size_t used;
 
 	if (limit <= 0) {
 		return true;
 	}
 
-	used = zend_memory_usage(true);
+	if (luaext_alloc_host_fits((size_t)limit, demand)) {
+		return true;
+	}
 
-	return used < (size_t)limit && (size_t)limit - used > demand &&
-		   (size_t)limit - used - demand >= chunk_margin;
+	/*
+	 * Real usage counts chunks ZendMM holds, not bytes anything is using: after
+	 * a walk that built and freed many small blocks the bins and pages stay
+	 * cached, pinning real usage near the limit while almost nothing is live.
+	 * Refusing on that figure would disable every later allocation in the
+	 * process. ZendMM collects its own caches before it raises the limit error,
+	 * so do the same before refusing, and look again.
+	 */
+	(void)zend_mm_gc(zend_mm_get_heap());
+
+	return luaext_alloc_host_fits((size_t)limit, demand);
 }
 
 void *luaext_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize)

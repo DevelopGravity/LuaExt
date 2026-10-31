@@ -672,7 +672,7 @@ static void luaext_convert_settle(luaext_convert_to_ctx *ctx)
  * Always accumulates into `produced` even when not billing, so a caller can see
  * what a conversion cost without having paid for it.
  */
-static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
+static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes, size_t transient,
 								   const luaext_convert_step *step)
 {
 	if (ctx->bill && bytes != 0) {
@@ -685,7 +685,7 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
 		 * Asked first and measured against what ZendMM really holds, so a
 		 * refusal here has charged nothing and has nothing to hand back.
 		 */
-		if (!luaext_alloc_host_headroom(bytes)) {
+		if (!luaext_alloc_host_headroom(transient > bytes ? transient : bytes)) {
 			affordable = false;
 		} else if (bytes <= ctx->reserve) {
 			/* Already paid for by an earlier block charge. */
@@ -831,7 +831,7 @@ static bool luaext_convert_function(luaext_convert_to_ctx *ctx, int index,
 	}
 
 	/* Every visit makes a handle object, however often the same function recurs. */
-	if (!luaext_convert_account(ctx, sizeof(luaext_function_obj), step)) {
+	if (!luaext_convert_account(ctx, sizeof(luaext_function_obj), 0, step)) {
 		return false;
 	}
 
@@ -1001,10 +1001,13 @@ static size_t luaext_convert_mm_block_size(size_t size)
  * with its 2*size index), a full table doubles, and a packed table that takes a
  * string or distant integer key converts to a hash. A string key is a separate
  * non-interned zend_string on top. Every block is rounded to the size ZendMM
- * really takes (bin or whole pages) before the difference is taken. Where the
+ * really takes (bin or whole pages) before the difference is taken. `transient`
+ * receives the peak ZendMM demand of the insert, which a resize makes larger
+ * than the charge. Where the
  * exact path is unclear the larger outcome is assumed.
  */
-static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_convert_step *child)
+static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_convert_step *child,
+										 size_t *transient)
 {
 	size_t cost =
 		child->key_stores_as_index
@@ -1045,6 +1048,13 @@ static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_c
 
 	before = before ? luaext_convert_mm_block_size(before) : 0;
 	after = luaext_convert_mm_block_size(after);
+
+	/*
+	 * A resize does not grow in place: zend_hash allocates the whole new block
+	 * while the old one is still live, so the demand on ZendMM at that moment is
+	 * the new block in full plus the key, not the growth that gets charged.
+	 */
+	*transient = after > before ? cost + after : cost;
 
 	return cost + (after > before ? after - before : 0);
 }
@@ -1119,7 +1129,7 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		 * luaext_convert_insert_cost). Charged now, before anything is built,
 		 * so nothing is released on refusal.
 		 */
-		if (!luaext_convert_account(ctx, sizeof(zend_array), step)) {
+		if (!luaext_convert_account(ctx, sizeof(zend_array), 0, step)) {
 			return false;
 		}
 
@@ -1205,7 +1215,10 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		 * table's own state, so the charge tracks the real allocation however
 		 * the script shaped the table.
 		 */
-		if (!luaext_convert_account(ctx, luaext_convert_insert_cost(target, &child), step)) {
+		size_t transient = 0;
+		size_t insert_cost = luaext_convert_insert_cost(target, &child, &transient);
+
+		if (!luaext_convert_account(ctx, insert_cost, transient, step)) {
 			zval_ptr_dtor(&element);
 			goto failed;
 		}
@@ -1261,7 +1274,7 @@ static bool luaext_convert_value(luaext_convert_to_ctx *ctx, int index, luaext_c
 				luaext_convert_mm_block_size(ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(length)));
 		}
 
-		if (!luaext_convert_account(ctx, string_cost, step)) {
+		if (!luaext_convert_account(ctx, string_cost, 0, step)) {
 			return false;
 		}
 
@@ -1420,7 +1433,7 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	luaext_convert_step_root(&root);
 	snprintf(label, sizeof(label), "return values");
 
-	if (!luaext_convert_account(&ctx, (size_t)count * sizeof(Bucket), &root)) {
+	if (!luaext_convert_account(&ctx, (size_t)count * sizeof(Bucket), 0, &root)) {
 		array_init(out);
 		LUAEXT_NO_RAISE_END(L);
 		luaext_convert_settle(&ctx);
