@@ -727,6 +727,14 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		} else {
 			zend_call_known_function(target->fn, target->bound, target->scope, &result,
 									 (uint32_t)argc, params, NULL);
+
+			/* The constructor has completed the moment the engine call returns
+			 * without an exception, so the object is healthy from here: every
+			 * later raise (interrupt delivery, the boundary check) happens to
+			 * a fully built object that must still destruct. */
+			if (target->is_constructor && EG(exception) == NULL) {
+				GC_DEL_FLAGS(target->bound, IS_OBJ_DESTRUCTOR_CALLED);
+			}
 		}
 
 		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
@@ -892,7 +900,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 static int luaext_phpcall_invoke(lua_State *L)
 {
 	luaext_phpcall_ud *slot = (luaext_phpcall_ud *)lua_touserdata(L, lua_upvalueindex(1));
-	luaext_phpcall_target target;
+	luaext_phpcall_target target = {0};
 
 	/* Only read out of the storage once the storage has been vouched for: a
 	 * userdata that is not ours has no name field to read. */
