@@ -119,7 +119,7 @@ which drives each one at the bound it names.
 | `maxOpenHandles` | 16 | file handles open at once |
 | `maxFileBytes` | 1 MiB | the size of any one file |
 | `maxTotalBytes` | 8 MiB | bytes buffered across all handles |
-| `maxFiles` | 128 | files that may exist in the namespace |
+| `maxFiles` | 128 | files that may exist in the namespace (a removed or renamed file frees its slot; open handles on it stop writing back) |
 | `maxOperations` | 10000 | calls into the backend **per sandbox call** |
 | `maxPathLength` | 255 | the canonical path, in bytes |
 | `maxPathDepth` | 16 | path components |
