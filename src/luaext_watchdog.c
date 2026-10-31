@@ -602,12 +602,21 @@ static bool luaext_watch_covered(const luaext_watch_slot *slot, uint64_t deadlin
 	return slot->queued && slot->queued_deadline <= deadline;
 }
 
-/* Publish. Caller holds NOTHING: taking watchdog.lock while holding slot->lock
- * would be the one ordering this file forbids. */
-static void luaext_watch_publish(const luaext_watch_entry *entry)
+/*
+ * Publish. Caller holds NOTHING: taking watchdog.lock while holding slot->lock
+ * would be the one ordering this file forbids.
+ *
+ * Returns false when the entry was dropped because the thread is not running
+ * (a forked child has none until the next arm restarts it). The caller then
+ * un-marks the slot, because luaext_watch_stamp() already recorded the deadline
+ * as queued, and a deadline the heap does not hold must never be cached.
+ */
+static bool luaext_watch_publish(const luaext_watch_entry *entry)
 {
+	bool pushed = false;
+
 	if (!luaext_watch.ready) {
-		return;
+		return false;
 	}
 
 	luaext_mutex_lock(&luaext_watch.lock);
@@ -615,9 +624,33 @@ static void luaext_watch_publish(const luaext_watch_entry *entry)
 	if (luaext_watch.running) {
 		luaext_watch_heap_push(entry);
 		luaext_cond_signal(&luaext_watch.cond);
+		pushed = true;
 	}
 
 	luaext_mutex_unlock(&luaext_watch.lock);
+
+	return pushed;
+}
+
+/*
+ * Publish, and take the stamp back if the heap did not receive it. Only the
+ * entry that is still the slot's latest (same generation and epoch) is
+ * un-marked; a newer stamp from another publisher is left alone. Caller holds
+ * NOTHING.
+ */
+static void luaext_watch_publish_or_unmark(luaext_watch_slot *slot, const luaext_watch_entry *entry)
+{
+	if (luaext_watch_publish(entry)) {
+		return;
+	}
+
+	luaext_mutex_lock(&slot->lock);
+
+	if (slot->generation == entry->generation && slot->epoch == entry->epoch) {
+		slot->queued = false;
+	}
+
+	luaext_mutex_unlock(&slot->lock);
 }
 
 /* -------------------------------------------------------------------------
@@ -1189,7 +1222,7 @@ static void luaext_watchdog_republish(luaext_watch_slot *slot)
 	luaext_mutex_unlock(&slot->lock);
 
 	if (queue) {
-		luaext_watch_publish(&entry);
+		luaext_watch_publish_or_unmark(slot, &entry);
 	}
 }
 
@@ -1346,7 +1379,7 @@ void luaext_watchdog_arm(luaext_watch_slot *slot)
 	luaext_mutex_unlock(&slot->lock);
 
 	if (queue) {
-		luaext_watch_publish(&entry);
+		luaext_watch_publish_or_unmark(slot, &entry);
 	}
 }
 
@@ -1437,6 +1470,15 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 
 	slot->paused = (uint8_t)(slot->paused & ~mask);
 
+	/*
+	 * A callback that forked leaves the child with no watchdog thread, and the
+	 * resume below is the first thing to run on return. Restarting it here, as
+	 * arm() does, is what lets the deadline published below reach a heap.
+	 */
+	if (slot->has_limits) {
+		luaext_watch_ensure_thread();
+	}
+
 	luaext_mutex_lock(&slot->lock);
 
 	if (slot->armed) {
@@ -1468,7 +1510,7 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 	luaext_mutex_unlock(&slot->lock);
 
 	if (queue) {
-		luaext_watch_publish(&entry);
+		luaext_watch_publish_or_unmark(slot, &entry);
 	}
 
 	return spent;
