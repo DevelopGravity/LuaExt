@@ -186,14 +186,15 @@ static void luaext_iolib_push_stream(lua_State *L, bool is_stderr)
  */
 static int luaext_iolib_failed(lua_State *L)
 {
-	if (EG(exception) != NULL) {
-		/* Retains the object, decides catchable from its class, does not return. */
-		luaext_error_raise_from_exception(L);
-	}
+	return luaext_vfs_failed(L);
+}
 
-	/* No exception means luaext_error_raise already ran and did not return, so
-	 * this is unreachable; it keeps the stack value meaningful if that changes. */
-	return lua_error(L);
+/* The refusal an orphaned handle gives for any backend crossing: its file was
+ * removed or renamed, so a ranged read or write would address a path that is no
+ * longer this handle's. */
+static zend_string *luaext_iolib_orphaned_refusal(void)
+{
+	return zend_string_init(LUAEXT_VFS_ORPHANED_MESSAGE, strlen(LUAEXT_VFS_ORPHANED_MESSAGE), 0);
 }
 
 /* `nil, message` -- the conventional Lua shape for a refusal a script may
@@ -259,12 +260,12 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 {
 	*refusal = NULL;
 
-	/* Re-checked here, not only at :read's door: every multi-step read comes
-	 * back through this function, and a backend that re-enters the sandbox
-	 * can close this very handle between two of its crossings — after which
-	 * the buffer slice below, or the path pushed for a ranged call, would
-	 * dereference the NULLs release left behind. The lines iterator makes
-	 * the same per-step check for the same reason. */
+	/* Re-checked here as well as at :read's door and at the top of each format
+	 * in luaext_iolib_read_one(): a backend that re-enters the sandbox can close
+	 * this very handle between two of its crossings, after which the buffer
+	 * slice below, or the path pushed for a ranged call, would dereference the
+	 * NULLs release left behind. The lines iterator makes the same per-step
+	 * check for the same reason. */
 	if (handle->closed) {
 		luaL_error(L, "attempt to use a closed file");
 		return -1;
@@ -285,11 +286,28 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 		return (int)take;
 	}
 
+	if (handle->orphaned) {
+		*refusal = luaext_iolib_orphaned_refusal();
+		return -1;
+	}
+
 	{
 		zval args[3];
 		zval result;
 		size_t string_limit = sandbox->policy.limits.max_string_length;
 		int produced;
+
+		/*
+		 * Defence only: the reply guard below keeps this offset within
+		 * ZEND_LONG_MAX, and check_range bounds every offset a script sets, but
+		 * the cast must never be the thing that finds out. A position past the
+		 * limit would reach the backend as a negative integer.
+		 */
+		if (handle->offset > (uint64_t)ZEND_LONG_MAX) {
+			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
+							   "A file offset past the largest position a backend can be given");
+			return -1;
+		}
 
 		ZVAL_STR(&args[0], handle->path);
 		ZVAL_LONG(&args[1], (zend_long)handle->offset);
@@ -335,6 +353,19 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
 							   "RangedFileSystem::readRange() returned more than "
 							   "Limits::$maxStringLength permits");
+			return -1;
+		}
+
+		/*
+		 * An honest reply to a read at the top of the range can still carry the
+		 * offset past ZEND_LONG_MAX (readRange(PHP_INT_MAX, 512) answering the
+		 * 512 bytes it was asked for). Refused before the offset moves, so no
+		 * handle ever holds a position the backend cannot be given.
+		 */
+		if ((uint64_t)Z_STRLEN(result) > (uint64_t)ZEND_LONG_MAX - handle->offset) {
+			zval_ptr_dtor(&result);
+			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
+							   "A file offset past the largest position a backend can be given");
 			return -1;
 		}
 
@@ -411,6 +442,11 @@ static int luaext_iolib_read_line(lua_State *L, luaext_sandbox *sandbox, luaext_
 	 * which after the first growth is the box: the buffer's own storage,
 	 * released while B->b still pointed into it.
 	 */
+	if (handle->orphaned) {
+		*refusal = luaext_iolib_orphaned_refusal();
+		return -1;
+	}
+
 	luaL_buffinit(L, &line);
 
 	for (;;) {
@@ -480,6 +516,16 @@ static int luaext_iolib_read_one(lua_State *L, luaext_sandbox *sandbox, luaext_v
 								 int index, zend_string **refusal)
 {
 	*refusal = NULL;
+
+	/* Every format starts by judging the handle afresh. The previous format
+	 * pushed a Lua string, which may have run a collection, and a script
+	 * finaliser may have closed this file during it; the buffered line and
+	 * whole-file formats never pass through read_bytes, so this is their only
+	 * guard. */
+	if (handle->closed) {
+		luaL_error(L, "attempt to use a closed file");
+		return -1;
+	}
 
 	if (lua_type(L, index) == LUA_TNUMBER) {
 		lua_Integer wanted = luaL_checkinteger(L, index);
@@ -626,6 +672,8 @@ static int luaext_iolib_file_write(lua_State *L)
 		const char *data;
 		size_t length;
 		uint64_t end;
+		zend_string *payload = NULL;
+		char range_reason[LUAEXT_VFS_RANGE_REASON_SIZE];
 
 		/* Re-checked each pass: writeRange crosses into the host once per
 		 * argument, and a backend that re-enters the sandbox can close this
@@ -643,6 +691,44 @@ static int luaext_iolib_file_write(lua_State *L)
 
 		data = lua_tolstring(L, index, &length);
 
+		/* Converting a number builds a Lua string and may run a collection,
+		 * whose finalisers can close this file (buffer released, NULL). The
+		 * check is repeated here so both branches judge the handle after it. */
+		if (handle->closed) {
+			return luaL_error(L, "attempt to use a closed file");
+		}
+
+		/*
+		 * A ranged write anchors its payload FIRST. Anchoring can force a
+		 * collection (a refused charge retries after one), and a collection
+		 * runs script finalisers: one holding this file can close it (path
+		 * released, NULL) or seek it anywhere. So nothing about the handle is
+		 * judged until the anchor is in place, and the pass re-checks the
+		 * handle after it -- the box is the top slot while the pass runs.
+		 */
+		if (handle->ranged) {
+			/* A write the range check will refuse is refused BEFORE anything is
+			 * held: the copy would be useless, and under memory pressure its
+			 * charge would turn a catchable VfsError into a fatal limit. The
+			 * verdict is repeated below, because a finaliser run by the anchor
+			 * can move the offset. */
+			if (!luaext_vfs_range_verdict(sandbox, (lua_Integer)handle->offset, (lua_Integer)length,
+										  &end, range_reason, sizeof(range_reason))) {
+				luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s", range_reason);
+			}
+
+			payload = luaext_vfs_anchor_string(L, sandbox, data, length);
+
+			if (payload == NULL) {
+				return lua_error(L);
+			}
+
+			if (handle->closed) {
+				luaext_vfs_anchor_drop(L, sandbox);
+				return luaL_error(L, "attempt to use a closed file");
+			}
+		}
+
 		if (handle->append) {
 			handle->offset = handle->ranged ? handle->offset : ZSTR_LEN(handle->buffer);
 		}
@@ -652,19 +738,28 @@ static int luaext_iolib_file_write(lua_State *L)
 		 * carries. A one-byte write at a huge offset asks the backend to hold a
 		 * file that large, and luaext_vfs_check_range is where that is refused.
 		 */
-		if (!luaext_vfs_check_range(L, sandbox, (lua_Integer)handle->offset, (lua_Integer)length,
-									&end)) {
-			return lua_error(L);
+		if (!luaext_vfs_range_verdict(sandbox, (lua_Integer)handle->offset, (lua_Integer)length,
+									  &end, range_reason, sizeof(range_reason))) {
+			/* The payload box is released BEFORE the error is raised: its charge
+			 * is only ever returned by its own finaliser, which an emergency
+			 * collection never runs, so a box left to the collector would hold
+			 * its bytes against the budget while the script holds nothing. */
+			if (handle->ranged) {
+				luaext_vfs_anchor_drop(L, sandbox);
+			}
+
+			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s", range_reason);
 		}
 
 		if (handle->ranged) {
 			zval args[3];
 			zval result;
+			bool was_ghost;
 			zend_string *refusal = NULL;
-			zend_string *payload = luaext_vfs_anchor_string(L, sandbox, data, length);
 
-			if (payload == NULL) {
-				return lua_error(L);
+			if (handle->orphaned) {
+				luaext_vfs_anchor_drop(L, sandbox);
+				return luaext_iolib_refused(L, luaext_iolib_orphaned_refusal());
 			}
 
 			/*
@@ -676,17 +771,29 @@ static int luaext_iolib_file_write(lua_State *L)
 			 * write refused by the operations quota leaked its whole payload, at
 			 * whatever size the script picked.
 			 */
+			was_ghost = handle->slot_charged;
+
 			ZVAL_STR(&args[0], handle->path);
 			ZVAL_LONG(&args[1], (zend_long)handle->offset);
 			ZVAL_STR(&args[2], payload);
 
 			if (luaext_vfs_call(L, sandbox, "writeRange", 3, args, &result, &refusal) !=
 				LUAEXT_VFS_OK) {
+				/* The payload box is the top slot on every outcome: free the
+				 * copy and its charge now, before a refusal pushes its own box. */
+				luaext_vfs_anchor_drop(L, sandbox);
 				return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);
 			}
 
+			/* The callee's own reference keeps whatever the backend kept; ours
+			 * goes now, so a loop of large writes never waits on the collector. */
+			luaext_vfs_anchor_drop(L, sandbox);
+
 			luaext_vfs_note_bytes(sandbox, length);
 			zval_ptr_dtor(&result);
+
+			/* The file exists now, so the slot taken for it at open is spent. */
+			luaext_vfs_note_ghost_written(sandbox, handle, was_ghost);
 		} else {
 			/*
 			 * Splice into the buffer. The write may land past the current end,
@@ -713,6 +820,7 @@ static int luaext_iolib_file_write(lua_State *L)
 
 			handle->buffer = grown;
 			handle->dirty = true;
+			handle->revision++;
 		}
 
 		handle->offset = end;
@@ -741,6 +849,10 @@ static int luaext_iolib_file_seek(lua_State *L)
 			zval args[1];
 			zval result;
 			zend_string *refusal = NULL;
+
+			if (handle->orphaned) {
+				return luaext_iolib_refused(L, luaext_iolib_orphaned_refusal());
+			}
 
 			ZVAL_STR(&args[0], handle->path);
 
@@ -833,10 +945,24 @@ static int luaext_iolib_file_flush(lua_State *L)
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	luaext_vfs_handle *handle = luaext_iolib_check_handle(L, 1);
 
+	/* Nowhere for the bytes to go: the file was removed or renamed under this
+	 * handle. The handle stays open and dirty, so close() says the same. */
+	if (handle->orphaned && handle->dirty) {
+		return luaext_iolib_refused(L, luaext_iolib_orphaned_refusal());
+	}
+
 	if (handle->dirty && handle->buffer != NULL) {
 		zval args[2];
 		zval result;
 		zend_string *refusal = NULL;
+
+		/* The backend may re-enter and close or rewrite this handle, so what was
+		 * sent is remembered here and the handle is re-checked afterwards. The
+		 * call frame holds its own references to the path and buffer, which keeps
+		 * the borrowed strings valid while the handle is released underneath. */
+		size_t sent = ZSTR_LEN(handle->buffer);
+		uint32_t revision = handle->revision;
+		bool was_ghost = handle->slot_charged;
 
 		ZVAL_STR(&args[0], handle->path);
 		ZVAL_STR(&args[1], handle->buffer);
@@ -852,10 +978,21 @@ static int luaext_iolib_file_flush(lua_State *L)
 		 * skipping this line left every flushed byte out of
 		 * stats()->vfsBytes.
 		 */
-		luaext_vfs_note_bytes(sandbox, ZSTR_LEN(handle->buffer));
+		luaext_vfs_note_bytes(sandbox, sent);
 
 		zval_ptr_dtor(&result);
-		handle->dirty = false;
+
+		/* The file exists now, so a slot taken for it at open is spent. */
+		luaext_vfs_note_ghost_written(sandbox, handle, was_ghost);
+
+		if (handle->closed) {
+			return luaL_error(L, "attempt to use a closed file");
+		}
+
+		/* Bytes written during the crossing were never sent: stay dirty. */
+		if (handle->revision == revision) {
+			handle->dirty = false;
+		}
 	}
 
 	lua_pushvalue(L, 1);
@@ -921,12 +1058,14 @@ static int luaext_iolib_file_tostring(lua_State *L)
  * io.open, io.lines, io.close
  * ---------------------------------------------------------------------- */
 
-static int luaext_iolib_open(lua_State *L)
+static int luaext_iolib_open_with_path(lua_State *L, luaext_sandbox *sandbox, int box_index)
 {
-	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	const char *mode = luaL_optstring(L, 2, "r");
 	zend_string *path;
 	zend_string *refusal = NULL;
+
+	/* Raised before the path box is charged: a raise cannot release it. */
+	luaext_vfs_check_open_request(L, sandbox, mode);
 
 	path = luaext_vfs_path_from_lua(L, sandbox, 1);
 
@@ -941,10 +1080,33 @@ static int luaext_iolib_open(lua_State *L)
 	 * whatever this frame is holding.
 	 */
 	if (!luaext_vfs_open(L, sandbox, path, mode, &refusal)) {
-		return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);
+		if (refusal != NULL) {
+			return luaext_iolib_refused(L, refusal);
+		}
+
+		/* A backend exception is raised, and RuntimeError is catchable: the box
+		 * goes back first, since the wrapper's release is past the longjmp. */
+		luaext_vfs_anchor_release(L, sandbox, box_index);
+
+		return luaext_iolib_failed(L);
 	}
 
 	return 1;
+}
+
+static int luaext_iolib_open(lua_State *L)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+	/* The path box lands directly above the caller's arguments. */
+	int box_index = lua_gettop(L) + 1;
+	int produced = luaext_iolib_open_with_path(L, sandbox, box_index);
+
+	/* Returned with the box below the results: its charge goes back now, not at
+	 * the next full collection, which an emergency one never is. The handle took
+	 * its own reference to the path. */
+	luaext_vfs_anchor_release(L, sandbox, box_index);
+
+	return produced;
 }
 
 /*
@@ -1095,6 +1257,11 @@ static int luaext_iolib_lines(lua_State *L)
 	 * only identifiable from here. */
 	int last_format = lua_gettop(L);
 
+	/* Every catchable raise happens before the path box exists, the format count
+	 * included: push_lines_iter's own check would run after the box is charged. */
+	luaL_argcheck(L, last_format - 1 <= LUAEXT_IOLIB_MAX_LINE_FORMATS, 2, "too many formats");
+	luaext_vfs_check_open_request(L, sandbox, "r");
+
 	path = luaext_vfs_path_from_lua(L, sandbox, 1);
 
 	if (path == NULL) {
@@ -1107,23 +1274,26 @@ static int luaext_iolib_lines(lua_State *L)
 		 * clause, where a nil is not a value the loop can act on -- upstream
 		 * raises here for the same reason.
 		 *
-		 * The message reads `path` AFTER the release that used to sit above it,
-		 * which was a use-after-free on every refusal this branch exists to
-		 * report. It is safe now for the same reason nothing is released here at
-		 * all: the string belongs to a box on the stack, and the box outlives
-		 * both this message and the unwind that carries it.
+		 * The message is built into a Lua string BEFORE the anchor release below
+		 * frees the box that holds `path`, and the raise reads that Lua string.
+		 * `path` must not be read after luaext_vfs_anchor_release(): passing
+		 * ZSTR_VAL(path) to the raise would be a use-after-free.
 		 */
 		if (refusal != NULL) {
 			zend_string_release(refusal);
 		}
 
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "Cannot open '%s' for reading",
-						   ZSTR_VAL(path));
+		lua_pushfstring(L, "Cannot open '%s' for reading", ZSTR_VAL(path));
+		luaext_vfs_anchor_release(L, sandbox, last_format + 1);
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s", lua_tostring(L, -1));
 		return lua_error(L);
 	}
 
 	/* io.lines owns the handle, so the end of the file closes it. */
 	luaext_iolib_push_lines_iter(L, lua_gettop(L), true, 2, last_format);
+
+	/* The path box is below the iterator on return: its charge goes back now. */
+	luaext_vfs_anchor_release(L, sandbox, last_format + 1);
 
 	return 1;
 }

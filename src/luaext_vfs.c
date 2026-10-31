@@ -128,11 +128,13 @@ bool luaext_vfs_charge_operation(lua_State *L, luaext_sandbox *sandbox)
  * The body of luaext_vfs_call, with charging made optional.
  *
  * The quota exists to bound what a SCRIPT can demand of the host. The file-count
- * walk is not that: it is this layer's own bookkeeping, run once per sandbox to
- * answer a question the script never asked. Charging it would make creating a
- * file spend a budget the script cannot see, and -- worse -- would put a raising
- * call inside a loop that holds zvals, so exhausting the quota mid-walk would
- * longjmp past every dtor in it.
+ * walk is not that: it is this layer's own bookkeeping, run once per sandbox and
+ * again whenever the count sits at the cap, to answer a question the script never
+ * asked. Charging it per crossing would make creating a file spend a budget the
+ * script cannot see, and -- worse -- would put a raising call inside a loop that
+ * holds zvals, so exhausting the quota mid-walk would longjmp past every dtor in
+ * it. A recount is instead BILLED after the walk (see luaext_vfs_charge_new_file),
+ * where nothing is held.
  */
 static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sandbox *sandbox,
 													   const char *method, uint32_t argc,
@@ -292,8 +294,8 @@ luaext_vfs_result luaext_vfs_call(lua_State *L, luaext_sandbox *sandbox, const c
 	return luaext_vfs_call_maybe_charged(L, sandbox, method, argc, args, result, refusal, true);
 }
 
-bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Integer offset,
-							lua_Integer length, uint64_t *end_position)
+bool luaext_vfs_range_verdict(const luaext_sandbox *sandbox, lua_Integer offset, lua_Integer length,
+							  uint64_t *end_position, char *reason, size_t reason_size)
 {
 	uint64_t end;
 	size_t max_file = sandbox->policy.vfs_quota.max_file_bytes;
@@ -304,14 +306,14 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 	 * than reinterpreted anywhere below.
 	 */
 	if (offset < 0) {
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "A file offset cannot be negative (got %lld)",
-						   (long long)offset);
+		snprintf(reason, reason_size, "A file offset cannot be negative (got %lld)",
+				 (long long)offset);
 		return false;
 	}
 
 	if (length < 0) {
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "A byte count cannot be negative (got %lld)",
-						   (long long)length);
+		snprintf(reason, reason_size, "A byte count cannot be negative (got %lld)",
+				 (long long)length);
 		return false;
 	}
 
@@ -321,14 +323,30 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 	 * test below while describing a range that does not fit in the universe.
 	 */
 	if ((uint64_t)offset > UINT64_MAX - (uint64_t)length) {
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
-						   "A file range starting at %lld for %lld byte(s) does not fit in a "
-						   "64-bit position",
-						   (long long)offset, (long long)length);
+		snprintf(reason, reason_size,
+				 "A file range starting at %lld for %lld byte(s) does not fit in a "
+				 "64-bit position",
+				 (long long)offset, (long long)length);
 		return false;
 	}
 
 	end = (uint64_t)offset + (uint64_t)length;
+
+	/*
+	 * Bounds every range a script asks for to ZEND_LONG_MAX: past it the
+	 * (zend_long) cast turns a position into a negative integer that would
+	 * reach the backend's readRange()/writeRange(). Offsets a handle advances
+	 * itself (a read's `offset += produced`) do not pass through here; the ranged
+	 * read refuses a reply that would carry the offset over the same bound.
+	 * Also right where zend_long is 32 bits wide.
+	 */
+	if (end > (uint64_t)ZEND_LONG_MAX) {
+		snprintf(reason, reason_size,
+				 "A file range ending at %llu is past the largest position a backend "
+				 "can be given (%lld)",
+				 (unsigned long long)end, (long long)ZEND_LONG_MAX);
+		return false;
+	}
 
 	/*
 	 * The END position, not the length. A one-byte write at offset 2^40 asks the
@@ -336,15 +354,28 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 	 * carries is how a sparse write walks straight through a per-file quota.
 	 */
 	if (max_file != 0 && end > (uint64_t)max_file) {
-		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
-						   "A file range ending at byte %llu exceeds the %zu byte "
-						   "VfsQuota::$maxFileBytes",
-						   (unsigned long long)end, max_file);
+		snprintf(reason, reason_size,
+				 "A file range ending at byte %llu exceeds the %zu byte "
+				 "VfsQuota::$maxFileBytes",
+				 (unsigned long long)end, max_file);
 		return false;
 	}
 
 	if (end_position != NULL) {
 		*end_position = end;
+	}
+
+	return true;
+}
+
+bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Integer offset,
+							lua_Integer length, uint64_t *end_position)
+{
+	char reason[LUAEXT_VFS_RANGE_REASON_SIZE];
+
+	if (!luaext_vfs_range_verdict(sandbox, offset, length, end_position, reason, sizeof(reason))) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s", reason);
+		return false;
 	}
 
 	return true;
@@ -387,6 +418,10 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
 typedef struct {
 	uint32_t magic;
 	zend_string *held;
+	/* What this box billed to the sandbox's memory ledger for `held`, so the
+	 * finaliser returns exactly that and nothing else. Zero for an adopted
+	 * reply (the frame already owns it) and for a box not yet filled. */
+	size_t charged;
 } luaext_vfs_string_ud;
 
 static int luaext_vfs_string_release(lua_State *L)
@@ -407,6 +442,18 @@ static int luaext_vfs_string_release(lua_State *L)
 	if (box->held != NULL) {
 		zend_string_release(box->held);
 		box->held = NULL;
+	}
+
+	/* A finaliser can run while the state closes, when the sandbox pointer is
+	 * still valid but may be gone in a foreign state; tolerate NULL. */
+	if (box->charged != 0) {
+		luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+		if (sandbox != NULL) {
+			luaext_alloc_discharge(sandbox, box->charged);
+		}
+
+		box->charged = 0;
 	}
 
 	return 0;
@@ -473,6 +520,7 @@ static luaext_vfs_string_ud *luaext_vfs_push_box(lua_State *L, luaext_sandbox *s
 	box = (luaext_vfs_string_ud *)lua_newuserdatauv(L, sizeof(*box), 0);
 	box->magic = LUAEXT_VFS_STRING_MAGIC;
 	box->held = NULL;
+	box->charged = 0;
 
 	luaext_vfs_string_metatable(L);
 	lua_setmetatable(L, -2);
@@ -480,18 +528,138 @@ static luaext_vfs_string_ud *luaext_vfs_push_box(lua_State *L, luaext_sandbox *s
 	return box;
 }
 
+/*
+ * Try to bill `size` bytes of host memory to the sandbox's ledger for an EMPTY
+ * box, recording it on the box; false when it does not fit. Lua's collector
+ * sees only the ~40 byte userdata, so without this a script that writes in a
+ * loop piles up megabytes of copies the budget never hears about.
+ *
+ * A refusal first runs one full collection and retries: boxes left by earlier
+ * iterations are garbage, not live memory, and luaext_alloc_charge() never
+ * collects by itself. lua_gc() answers negative inside a finaliser, where the
+ * collector is stopped, and the retry is then skipped.
+ *
+ * `may_collect` is false for a caller that holds scratch memory: the collection
+ * runs script finalisers, an interrupted one propagates its error, and the
+ * longjmp would skip the caller's efree(). Such a caller calls
+ * luaext_vfs_anchor_make_room() BEFORE the scratch exists instead.
+ *
+ * The box is still empty when a refusal is raised (held == NULL, charged == 0), so the
+ * finaliser has nothing to release and nothing to discharge twice.
+ */
+static bool luaext_vfs_try_charge_box(lua_State *L, luaext_sandbox *sandbox,
+									  luaext_vfs_string_ud *box, size_t size, bool may_collect)
+{
+	if (luaext_alloc_charge(sandbox, size) ||
+		(may_collect && lua_gc(L, LUA_GCCOLLECT) >= 0 && luaext_alloc_charge(sandbox, size))) {
+		box->charged = size;
+		return true;
+	}
+
+	return false;
+}
+
+static ZEND_NORETURN void luaext_vfs_raise_charge_refused(lua_State *L, size_t size)
+{
+	luaext_error_raise(
+		L, LUAEXT_ERR_MEMORY, true,
+		"Holding %zu more byte(s) for the filesystem does not fit in the sandbox's memory budget",
+		size);
+}
+
 zend_string *luaext_vfs_anchor_string(lua_State *L, luaext_sandbox *sandbox, const char *data,
 									  size_t length)
 {
-	luaext_vfs_string_ud *box = luaext_vfs_push_box(L, sandbox);
+	zend_string *held;
 
-	if (box == NULL) {
-		return NULL;
+	luaext_vfs_anchor_reserve(L, sandbox);
+
+	if (!luaext_vfs_anchor_fill(L, sandbox, data, length, &held)) {
+		luaext_vfs_anchor_refused(L, length);
+	}
+
+	return held;
+}
+
+void luaext_vfs_anchor_reserve(lua_State *L, luaext_sandbox *sandbox)
+{
+	/* NULL only after raising, which does not return. */
+	(void)luaext_vfs_push_box(L, sandbox);
+}
+
+bool luaext_vfs_anchor_fill(lua_State *L, luaext_sandbox *sandbox, const char *data, size_t length,
+							zend_string **held)
+{
+	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, -1);
+
+	/* Charged before the copy exists; `held` and `charged` are set together
+	 * with nothing that can raise between them. */
+	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(length), true)) {
+		return false;
 	}
 
 	box->held = zend_string_init(data, length, 0);
+	*held = box->held;
 
-	return box->held;
+	return true;
+}
+
+void luaext_vfs_anchor_make_room(lua_State *L, luaext_sandbox *sandbox, size_t length)
+{
+	size_t size = _ZSTR_STRUCT_SIZE(length);
+
+	/* A charge that fits is given straight back: this only asks whether a
+	 * collection is needed. Nothing runs host code between here and the fill. */
+	if (luaext_alloc_charge(sandbox, size)) {
+		luaext_alloc_discharge(sandbox, size);
+		return;
+	}
+
+	(void)lua_gc(L, LUA_GCCOLLECT);
+}
+
+bool luaext_vfs_anchor_fill_held(lua_State *L, luaext_sandbox *sandbox, const char *data,
+								 size_t length, zend_string **held)
+{
+	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, -1);
+
+	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(length), false)) {
+		return false;
+	}
+
+	box->held = zend_string_init(data, length, 0);
+	*held = box->held;
+
+	return true;
+}
+
+void luaext_vfs_anchor_refused(lua_State *L, size_t length)
+{
+	luaext_vfs_raise_charge_refused(L, _ZSTR_STRUCT_SIZE(length));
+}
+
+void luaext_vfs_anchor_drop(lua_State *L, luaext_sandbox *sandbox)
+{
+	luaext_vfs_anchor_release(L, sandbox, -1);
+	lua_pop(L, 1);
+}
+
+void luaext_vfs_anchor_release(lua_State *L, luaext_sandbox *sandbox, int index)
+{
+	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, index);
+
+	if (box != NULL && lua_rawlen(L, index) == sizeof(*box) &&
+		box->magic == LUAEXT_VFS_STRING_MAGIC) {
+		if (box->held != NULL) {
+			zend_string_release(box->held);
+			box->held = NULL;
+		}
+
+		if (box->charged != 0) {
+			luaext_alloc_discharge(sandbox, box->charged);
+			box->charged = 0;
+		}
+	}
 }
 
 /* The allocating half of adopt, run under lua_pcall: lua_newuserdatauv
@@ -630,6 +798,12 @@ zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int
 		return NULL;
 	}
 
+	/* The collection a refused charge may need runs HERE, before the scratch
+	 * exists: it runs script finalisers, and an interrupted one propagates its
+	 * error with a longjmp that would skip the efree() below. The canonical form
+	 * is never longer than the input. */
+	luaext_vfs_anchor_make_room(L, sandbox, raw_len + 1);
+
 	buffer = emalloc(raw_len + 2);
 
 	status = luaext_vfs_path_canonical(raw, raw_len, buffer, raw_len + 2, &out_len,
@@ -650,10 +824,47 @@ zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int
 		return NULL;
 	}
 
+	/* Charged after canonicalisation succeeded and before the copy exists, and
+	 * without a collection (see above). A refusal raises, which longjmps, so the
+	 * scratch buffer goes first. */
+	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(out_len), false)) {
+		efree(buffer);
+		luaext_vfs_raise_charge_refused(L, _ZSTR_STRUCT_SIZE(out_len));
+		return NULL;
+	}
+
 	box->held = zend_string_init(buffer, out_len, 0);
 	efree(buffer);
 
 	return box->held;
+}
+
+void luaext_vfs_path_check(lua_State *L, luaext_sandbox *sandbox, int index)
+{
+	const char *raw;
+	size_t raw_len;
+	char *buffer;
+	size_t out_len = 0;
+	luaext_vfs_path_status status;
+
+	raw = luaL_checklstring(L, index, &raw_len);
+
+	if (raw_len > LUAEXT_VFS_PATH_MAX_INPUT) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
+						   "A path of %zu bytes is longer than this sandbox will canonicalise",
+						   raw_len);
+	}
+
+	buffer = emalloc(raw_len + 2);
+	status = luaext_vfs_path_canonical(raw, raw_len, buffer, raw_len + 2, &out_len,
+									   sandbox->policy.vfs_quota.max_path_length,
+									   sandbox->policy.vfs_quota.max_path_depth);
+	efree(buffer);
+
+	if (status != LUAEXT_VFS_PATH_OK) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "This path cannot be used: %s",
+						   luaext_vfs_path_reason(status));
+	}
 }
 
 void luaext_vfs_note_bytes(luaext_sandbox *sandbox, size_t bytes)
@@ -668,6 +879,71 @@ void luaext_vfs_note_file_removed(luaext_sandbox *sandbox)
 	if (sandbox->vfs_file_count_known && sandbox->vfs_file_count > 0) {
 		sandbox->vfs_file_count--;
 	}
+}
+
+void luaext_vfs_note_ghost_written(luaext_sandbox *sandbox, luaext_vfs_handle *handle,
+								   bool was_ghost)
+{
+	if (!was_ghost) {
+		return;
+	}
+
+	if (!handle->closed) {
+		if (handle->slot_charged) {
+			handle->slot_charged = false;
+
+			if (sandbox->vfs_live_ghosts > 0) {
+				sandbox->vfs_live_ghosts--;
+			}
+		}
+
+		return;
+	}
+
+	/* The backend closed the handle during the write: release already gave the
+	 * slot back, yet the file now exists. Take the slot again (over-counting is
+	 * the safe side; the next recount sets it right). */
+	if (sandbox->vfs_file_count_known) {
+		sandbox->vfs_file_count++;
+	}
+}
+
+bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *path, bool *is_file)
+{
+	zval args[1];
+	zval result;
+	zend_string *refusal = NULL;
+
+	*is_file = false;
+
+	ZVAL_STR(&args[0], path);
+
+	/* Uncharged for the reason the file-count walk is: this is the layer's own
+	 * bookkeeping, and the one charged delete/rename each call already pays
+	 * bounds how often it can run. */
+	if (luaext_vfs_call_maybe_charged(L, sandbox, "stat", 1, args, &result, &refusal, false) !=
+		LUAEXT_VFS_OK) {
+		if (refusal != NULL) {
+			zend_string_release(refusal);
+
+			return true;
+		}
+
+		return false;
+	}
+
+	if (Z_TYPE(result) == IS_OBJECT) {
+		/* A directory is not a file the quota counts, so removing one gives
+		 * nothing back. */
+		zval *flag = zend_read_property(luaext_ce_file_stat, Z_OBJ(result), "isDirectory",
+										strlen("isDirectory"), 1, NULL);
+
+		*is_file = !(flag != NULL && Z_TYPE_P(flag) == IS_TRUE);
+	}
+
+	zval_ptr_dtor(&result);
+
+	return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -762,9 +1038,82 @@ luaext_vfs_handle *luaext_vfs_handle_test(lua_State *L, int index)
 	return handle;
 }
 
+int luaext_vfs_failed(lua_State *L)
+{
+	if (EG(exception) != NULL) {
+		/* Retains the object, decides catchable from its class, does not return. */
+		luaext_error_raise_from_exception(L);
+	}
+
+	/* No exception means luaext_error_raise already ran and did not return, so
+	 * this is unreachable; it keeps the stack value meaningful if that changes. */
+	return lua_error(L);
+}
+
+/* Whether `candidate` is `path` itself or lies beneath it as a directory. */
+static bool luaext_vfs_path_covers(const zend_string *path, const zend_string *candidate)
+{
+	size_t length = ZSTR_LEN(path);
+
+	if (zend_string_equals(path, candidate)) {
+		return true;
+	}
+
+	if (ZSTR_LEN(candidate) <= length || memcmp(ZSTR_VAL(candidate), ZSTR_VAL(path), length) != 0) {
+		return false;
+	}
+
+	/* "/d" covers "/d/x" but not "/dx"; "/" already ends in the separator. */
+	return (length > 0 && ZSTR_VAL(path)[length - 1] == '/') || ZSTR_VAL(candidate)[length] == '/';
+}
+
+void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path)
+{
+	/* Nothing to mark while the sweep runs: it detaches the table first, and a
+	 * remove issued from inside the sweep's own flush is out of scope. */
+	if (!lua_checkstack(L, 3)) {
+		return;
+	}
+
+	if (lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_handles) != LUA_TTABLE) {
+		lua_pop(L, 1);
+		return;
+	}
+
+	lua_pushnil(L);
+
+	while (lua_next(L, -2) != 0) {
+		/* Identity-gated like the sweep: debugMutate can plant any key here. */
+		luaext_vfs_handle *handle = luaext_vfs_handle_test(L, -2);
+
+		lua_pop(L, 1); /* value; the key stays for lua_next */
+
+		if (handle != NULL && !handle->closed && handle->path != NULL &&
+			luaext_vfs_path_covers(path, handle->path)) {
+			/* `dirty` stays: flush and close refuse on it, so bytes written before
+			 * the remove or rename are reported lost rather than dropped silently. */
+			handle->orphaned = true;
+			handle->revision++;
+		}
+	}
+
+	lua_pop(L, 1);
+}
+
 /* Release what a handle owns and stop counting it. Never calls the backend. */
 static void luaext_vfs_handle_release(luaext_sandbox *sandbox, luaext_vfs_handle *handle)
 {
+	/* The file this handle took a slot for was never created. */
+	if (!handle->closed && handle->slot_charged) {
+		handle->slot_charged = false;
+
+		if (sandbox->vfs_live_ghosts > 0) {
+			sandbox->vfs_live_ghosts--;
+		}
+
+		luaext_vfs_note_file_removed(sandbox);
+	}
+
 	if (handle->buffer_charged != 0) {
 		luaext_vfs_refund_buffer(sandbox, handle->buffer_charged);
 		handle->buffer_charged = 0;
@@ -779,6 +1128,8 @@ static void luaext_vfs_handle_release(luaext_sandbox *sandbox, luaext_vfs_handle
 		zend_string_release(handle->path);
 		handle->path = NULL;
 	}
+
+	handle->revision++;
 
 	if (!handle->closed) {
 		handle->closed = true;
@@ -1000,6 +1351,7 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 {
 	uint32_t cap = sandbox->policy.vfs_quota.max_files;
+	bool counted_now = false;
 
 	if (cap == 0) {
 		return true;
@@ -1014,6 +1366,36 @@ static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 
 		sandbox->vfs_file_count = count;
 		sandbox->vfs_file_count_known = true;
+		counted_now = true;
+	}
+
+	/*
+	 * A counter at the cap is recounted once before it refuses. The count is
+	 * exact on the way down (removals are proven) but can only over-count on the
+	 * way up -- a ranged "w" open of a missing file that never writes, or two
+	 * handles opened on one missing path, charge a slot for a file that does not
+	 * exist -- and fixing that exactly would cost a crossing on every open. A
+	 * count taken in this very call is not taken again.
+	 */
+	if (sandbox->vfs_file_count >= cap && !counted_now) {
+		uint32_t count = 0;
+		uint64_t crossings_before = sandbox->vfs_operations;
+
+		if (!luaext_vfs_count_files(L, sandbox, "/", cap, 0, &count)) {
+			return false;
+		}
+
+		/*
+		 * Billed, not charged: the walk's crossings are added to this call's
+		 * operation count after the fact, with no raise. The next operation the
+		 * script attempts then meets the quota like any other, so a script that
+		 * keeps pushing the count back to the cap cannot make the host walk the
+		 * namespace for free -- it spends maxOperations on the walks it causes.
+		 */
+		sandbox->vfs_ops_this_call += (uint32_t)(sandbox->vfs_operations - crossings_before);
+
+		/* Live ghosts are slots the walk cannot see yet, and they stay counted. */
+		sandbox->vfs_file_count = count + sandbox->vfs_live_ghosts;
 	}
 
 	if (sandbox->vfs_file_count >= cap) {
@@ -1027,6 +1409,25 @@ static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 	sandbox->vfs_file_count++;
 
 	return true;
+}
+
+void luaext_vfs_check_open_request(lua_State *L, luaext_sandbox *sandbox, const char *mode)
+{
+	bool readable;
+	bool writable;
+	bool append;
+	bool truncate;
+
+	if (!luaext_vfs_parse_mode(mode, &readable, &writable, &append, &truncate)) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
+						   "\"%s\" is not a file mode; use r, w, a, r+, w+ or a+", mode);
+	}
+
+	/* A write the sandbox may not make is a refusal, not this raise. */
+	if (sandbox->vfs_sweeping && !(writable && !luaext_vfs_writable(sandbox))) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
+						   "files cannot be opened while the call that owns them is closing");
+	}
 }
 
 bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, const char *mode,
@@ -1116,6 +1517,14 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 	handle->append = append;
 	handle->ranged = sandbox->vfs_ranged;
 	handle->path = zend_string_copy(path);
+	/* A ghost until the file reaches the backend: a ranged handle on its first
+	 * writeRange, a buffered one on its first successful flush or close. Either
+	 * way a recount cannot see the file yet, so the slot stays counted. */
+	handle->slot_charged = !exists && sandbox->policy.vfs_quota.max_files != 0;
+
+	if (handle->slot_charged) {
+		sandbox->vfs_live_ghosts++;
+	}
 
 	lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_filemt);
 	lua_setmetatable(L, -2);
@@ -1220,8 +1629,11 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 		ZSTR_VAL(handle->buffer)[0] = '\0';
 
 		/* A truncating open of an existing file is itself a change, or closing
-		 * without writing would leave the old contents behind. */
-		handle->dirty = truncate && exists;
+		 * without writing would leave the old contents behind. So is opening a
+		 * missing file for writing: the count was charged for it above, and the
+		 * file has to exist at close to be what the count says. (A ranged handle
+		 * still creates on its first writeRange.) */
+		handle->dirty = truncate || !exists;
 	}
 
 	if (append) {
@@ -1248,9 +1660,31 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 		return true;
 	}
 
+	/* The file is gone from under this handle: the bytes have nowhere to go, and
+	 * the script is told rather than left believing they were stored. */
+	if (handle->orphaned && handle->dirty) {
+		luaext_vfs_handle_release(sandbox, handle);
+		*refusal =
+			zend_string_init(LUAEXT_VFS_ORPHANED_MESSAGE, strlen(LUAEXT_VFS_ORPHANED_MESSAGE), 0);
+
+		return false;
+	}
+
 	if (handle->dirty && handle->buffer != NULL) {
 		zval args[2];
 		zval result;
+
+		/* The backend may re-enter and close this very handle; remember what was
+		 * sent and never read the buffer again. The call frame holds its own
+		 * references to the path and buffer, so the borrowed strings stay valid
+		 * while the handle is released underneath. A re-entrant close inside this
+		 * one flushes once more itself because `dirty` is still set: the
+		 * duplicate write of identical bytes is accepted rather than a guard
+		 * flag a raise could leave stuck. */
+		size_t sent = ZSTR_LEN(handle->buffer);
+		uint32_t revision = handle->revision;
+		bool was_ghost = handle->slot_charged;
+		bool changed_during_crossing;
 
 		ZVAL_STR(&args[0], handle->path);
 		ZVAL_STR(&args[1], handle->buffer);
@@ -1266,9 +1700,39 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 			return false;
 		}
 
-		luaext_vfs_note_bytes(sandbox, ZSTR_LEN(handle->buffer));
+		luaext_vfs_note_bytes(sandbox, sent);
 		zval_ptr_dtor(&result);
+
+		/* The file exists now, so a slot taken for it at open is spent. */
+		luaext_vfs_note_ghost_written(sandbox, handle, was_ghost);
+
+		/*
+		 * Bytes a re-entrant backend wrote into this handle during the crossing
+		 * were never sent. Re-flushing could chase a backend that writes every
+		 * time (a hang the host cannot interrupt), so the close is refused
+		 * instead: the handle is released either way and the script is told.
+		 */
+		changed_during_crossing = !handle->closed && handle->revision != revision;
 		handle->dirty = false;
+
+		if (changed_during_crossing && handle->orphaned) {
+			/* The bytes were sent; the file was then removed or renamed. */
+			luaext_vfs_handle_release(sandbox, handle);
+			*refusal = zend_string_init(LUAEXT_VFS_ORPHANED_MESSAGE,
+										strlen(LUAEXT_VFS_ORPHANED_MESSAGE), 0);
+
+			return false;
+		}
+
+		if (changed_during_crossing) {
+			static const char message[] =
+				"bytes written to the file while it was closing were not stored";
+
+			luaext_vfs_handle_release(sandbox, handle);
+			*refusal = zend_string_init(message, sizeof(message) - 1, 0);
+
+			return false;
+		}
 	}
 
 	luaext_vfs_handle_release(sandbox, handle);

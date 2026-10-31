@@ -305,9 +305,38 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 			continue;
 		}
 
+		/* The box that will hold the path goes up BEFORE any scratch memory
+		 * exists: reserving can raise, and so can a refused charge below, and
+		 * neither may find a buffer this frame still owns. */
+		luaext_vfs_anchor_reserve(L, sandbox);
+
+		/* The collection a refused charge may need runs HERE, before any
+		 * scratch exists: it runs script finalisers, and an interrupted one
+		 * propagates its error with a longjmp that would skip every efree()
+		 * below. The expansion is bounded by the pattern with each `?` replaced
+		 * by the name. */
+		{
+			size_t bound = Z_STRLEN_P(entry) + 1;
+			size_t position;
+
+			/* Past the ceiling the expansion is refused outright (NULL below),
+			 * so there is nothing to make room for. */
+			for (position = 0; position < Z_STRLEN_P(entry) && bound <= LUAEXT_VFS_PATH_MAX_INPUT;
+				 position++) {
+				if (Z_STRVAL_P(entry)[position] == '?') {
+					bound += name_len;
+				}
+			}
+
+			if (bound <= LUAEXT_VFS_PATH_MAX_INPUT + 1) {
+				luaext_vfs_anchor_make_room(L, sandbox, bound);
+			}
+		}
+
 		expanded = luaext_require_expand(Z_STRVAL_P(entry), Z_STRLEN_P(entry), name, name_len);
 
 		if (expanded == NULL) {
+			lua_pop(L, 1);
 			continue;
 		}
 
@@ -323,6 +352,7 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 			 * fatal: the host wrote it, the script only supplied a name, and one
 			 * unusable entry should not stop the rest of the list being tried. */
 			efree(canonical);
+			lua_pop(L, 1);
 			continue;
 		}
 
@@ -334,19 +364,20 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		 * box holding the path sits on the stack until this iteration is done
 		 * with it; any unwind hands it to the collector instead.
 		 */
-		anchored = luaext_vfs_anchor_string(L, sandbox, canonical, canonical_len);
-		efree(canonical);
-
-		if (anchored == NULL) {
-			return -1;
+		if (!luaext_vfs_anchor_fill_held(L, sandbox, canonical, canonical_len, &anchored)) {
+			/* Freed before the refusal raises: the longjmp skips this frame. */
+			efree(canonical);
+			luaext_vfs_anchor_refused(L, canonical_len);
 		}
+
+		efree(canonical);
 
 		ZVAL_STR(&args[0], anchored);
 
 		outcome = luaext_vfs_call(L, sandbox, "exists", 1, args, &result, &refusal);
 
 		if (outcome != LUAEXT_VFS_OK) {
-			lua_pop(L, 1);
+			luaext_vfs_anchor_drop(L, sandbox);
 
 			if (refusal != NULL) {
 				/* The backend declined to answer for this path. Treated as "not
@@ -363,14 +394,14 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		zval_ptr_dtor(&result);
 
 		if (!exists) {
-			lua_pop(L, 1);
+			luaext_vfs_anchor_drop(L, sandbox);
 			continue;
 		}
 
 		outcome = luaext_vfs_call(L, sandbox, "read", 1, args, &result, &refusal);
 
 		if (outcome != LUAEXT_VFS_OK) {
-			lua_pop(L, 1);
+			luaext_vfs_anchor_drop(L, sandbox);
 
 			if (refusal != NULL) {
 				zend_string_release(refusal);
@@ -382,6 +413,7 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 
 		if (Z_TYPE(result) != IS_STRING) {
 			zval_ptr_dtor(&result);
+			luaext_vfs_anchor_drop(L, sandbox);
 			luaext_error_raise(L, LUAEXT_ERR_MODULE, false, "%s",
 							   "FileSystem::read() did not return a string for a module");
 			return -1;
@@ -414,6 +446,8 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 
 			if (string_limit != 0 && Z_STRLEN(result) > string_limit) {
 				zval_ptr_dtor(&result);
+				/* The path box goes back before the raise: it is the top slot. */
+				luaext_vfs_anchor_release(L, sandbox, -1);
 				luaext_error_raise(L, LUAEXT_ERR_MODULE, false, "%s",
 								   "That module's source exceeds Limits::$maxStringLength");
 				return -1;
@@ -438,13 +472,19 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 			source = lua_tolstring(L, -2, &source_len);
 			chunk_name = lua_tostring(L, -1);
 
+			/* Both boxes are done with: the name and the source are Lua strings
+			 * now, and the load below can raise on a syntax error. */
+			luaext_vfs_anchor_release(L, sandbox, -4);
+			luaext_vfs_anchor_release(L, sandbox, -3);
+
 			loaded = luaext_require_load(L, sandbox, source, source_len, chunk_name, false);
 
 			if (!loaded) {
 				return -1;
 			}
 
-			/* [box, replybox, source, name, chunk] -> [chunk] */
+			/* [box, replybox, source, name, chunk] -> [chunk]. Both boxes were
+			 * released before the load. */
 			lua_remove(L, -5);
 			lua_remove(L, -4);
 			lua_remove(L, -3);

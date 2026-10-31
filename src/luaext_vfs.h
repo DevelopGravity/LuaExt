@@ -120,8 +120,23 @@ bool luaext_vfs_charge_operation(lua_State *L, luaext_sandbox *sandbox);
 luaext_vfs_result luaext_vfs_call(lua_State *L, luaext_sandbox *sandbox, const char *method,
 								  uint32_t argc, zval *args, zval *result, zend_string **refusal);
 
+/*
+ * Refuses a range a backend cannot be given: a negative offset or length, a
+ * wrapped sum, a range past VfsQuota::$maxFileBytes, or an end position past
+ * ZEND_LONG_MAX (the largest integer PHP can pass to readRange()/writeRange()).
+ */
 bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Integer offset,
 							lua_Integer length, uint64_t *end_position);
+
+/*
+ * The same judgement without the raise: false with the reason written to
+ * `reason`, which check_range raises verbatim. For a caller that holds a charged
+ * box it must release before the error unwinds.
+ */
+#define LUAEXT_VFS_RANGE_REASON_SIZE 256
+
+bool luaext_vfs_range_verdict(const luaext_sandbox *sandbox, lua_Integer offset, lua_Integer length,
+							  uint64_t *end_position, char *reason, size_t reason_size);
 
 /* -------------------------------------------------------------------------
  * Open files
@@ -176,6 +191,23 @@ typedef struct {
 	bool ranged; /* streams rather than buffers */
 	bool dirty;	 /* buffer differs from what the backend holds */
 	bool closed;
+
+	/* Bumped whenever the buffer changes or the handle is released, so a flush
+	 * that crossed into a re-entrant backend can tell whether the bytes it sent
+	 * are still the bytes the handle holds. */
+	uint32_t revision;
+
+	/* The file this handle was opened on was removed or renamed. A write-back
+	 * would recreate a path the quota has already given back, so it is dropped
+	 * and said so: a dirty orphan's flush and close refuse, and a ranged one
+	 * refuses its crossings. */
+	bool orphaned;
+
+	/* An open of a missing file for writing took a maxFiles slot for a file that
+	 * does not exist yet. Cleared by the first write that reaches the backend (a
+	 * ranged writeRange, a buffered flush or close); a handle released with it
+	 * still set gives the slot back. */
+	bool slot_charged;
 } luaext_vfs_handle;
 
 /*
@@ -226,6 +258,22 @@ bool luaext_vfs_handle_close(lua_State *L, luaext_sandbox *sandbox, luaext_vfs_h
 zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int index);
 
 /*
+ * The catchable verdicts of luaext_vfs_path_from_lua() with no box and no charge:
+ * raises for a non-string, an over-long or an unusable path, otherwise returns.
+ * A caller that holds a charged path box calls this for every LATER argument
+ * first, because a raise cannot release a box and an emergency collection never
+ * runs a finaliser.
+ */
+void luaext_vfs_path_check(lua_State *L, luaext_sandbox *sandbox, int index);
+
+/*
+ * The catchable refusals of luaext_vfs_open() that depend on nothing but the
+ * mode string and the sandbox's state -- an unknown mode, and a sweep in
+ * progress -- raised before any path box is charged.
+ */
+void luaext_vfs_check_open_request(lua_State *L, luaext_sandbox *sandbox, const char *mode);
+
+/*
  * Copy `length` bytes into a zend_string Lua's collector owns, for handing to a
  * backend call as an argument.
  *
@@ -236,6 +284,11 @@ zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int
  * leaked its whole payload this way, once per refusal, at whatever size the
  * script chose.
  *
+ * The copy is CHARGED to Limits::$memoryBytes (Lua's collector sees only the
+ * tiny box, so an uncharged copy is memory the budget never hears about); the
+ * box discharges exactly what it charged when it is finalised or dropped. A
+ * refusal raises a MemoryLimitError with the box still empty.
+ *
  * Returns NULL with an error raised when the sandbox is closing, where a box
  * would never be finalised.
  */
@@ -243,12 +296,56 @@ zend_string *luaext_vfs_anchor_string(lua_State *L, luaext_sandbox *sandbox, con
 									  size_t length);
 
 /*
+ * The three steps of luaext_vfs_anchor_string(), for a caller that owns scratch
+ * memory it must free BEFORE anything can raise. anchor_string() raises on a
+ * refused charge, which longjmps past a caller's efree(); this split lets the
+ * caller free first.
+ *
+ *  1. reserve: push an empty box. Raises (a closing sandbox, no stack, no room
+ *     for the box); call it BEFORE allocating any scratch.
+ *  2. fill: copy `data` into the box on top of the stack, charging the budget.
+ *     Returns false on a refusal with the box still empty and nothing raised.
+ *  3. refused: raise the memory refusal, once the caller has freed its scratch.
+ *
+ * A caller that decides not to fill pops the empty box with lua_pop().
+ */
+void luaext_vfs_anchor_reserve(lua_State *L, luaext_sandbox *sandbox);
+bool luaext_vfs_anchor_fill(lua_State *L, luaext_sandbox *sandbox, const char *data, size_t length,
+							zend_string **held);
+
+/*
+ * For a caller that holds scratch memory across the fill. fill() may run a
+ * collection, and a collection runs script finalisers whose error is a longjmp
+ * past the caller's efree(). So: make_room BEFORE the scratch is allocated (it
+ * collects if `length` bytes would not fit), then fill_held, which never
+ * collects and so cannot raise.
+ */
+void luaext_vfs_anchor_make_room(lua_State *L, luaext_sandbox *sandbox, size_t length);
+bool luaext_vfs_anchor_fill_held(lua_State *L, luaext_sandbox *sandbox, const char *data,
+								 size_t length, zend_string **held);
+ZEND_NORETURN void luaext_vfs_anchor_refused(lua_State *L, size_t length);
+
+/*
+ * Release the anchor box on top of the stack and pop it: the string is freed and
+ * its memory charge returned now rather than at the next collection. The box
+ * must be the top slot. Only for a payload the callee has finished with; the
+ * callee's own reference keeps whatever a backend chose to keep.
+ */
+void luaext_vfs_anchor_drop(lua_State *L, luaext_sandbox *sandbox);
+
+/* The same release for the box at `index`, left in place (empty, so its
+ * finaliser has nothing to do). For a function that returns with the box below
+ * its results. A slot that is not a box is ignored. */
+void luaext_vfs_anchor_release(lua_State *L, luaext_sandbox *sandbox, int index);
+
+/*
  * Anchor `string` ITSELF: the box takes the caller's reference, no bytes are
  * copied. For a PHP reply the frame already owns and is about to push into
  * Lua -- adopted first, the reply survives the push raising (the collector
  * takes the box) instead of leaking at whatever size the script chose. The
- * exposure left is the box's own ~40-byte allocation, negligible next to the
- * payloads this protects.
+ * exposure left is the box's own ~40-byte allocation, which Lua bills; the
+ * adopted payload itself is NOT charged to memoryBytes (host-produced, already
+ * owned by the frame).
  *
  * The box stays on the stack like anchor_string's; a caller whose stack shape
  * matters removes it once the value it guards is safely in Lua's hands.
@@ -295,8 +392,45 @@ void luaext_vfs_note_bytes(luaext_sandbox *sandbox, size_t bytes);
 
 /*
  * Tell the quota a file is gone, so a script that deletes can create again.
+ *
+ * Called only after a removal has been PROVEN (luaext_vfs_probe_file saw a
+ * file before the delete): a backend whose delete() of a missing path returns
+ * quietly must not hand slots back for files that never existed.
  */
 void luaext_vfs_note_file_removed(luaext_sandbox *sandbox);
+
+/*
+ * A ghost handle (slot_charged at open) reached the backend with a write, so the
+ * file exists and its slot is spent. `was_ghost` is the flag as it stood BEFORE
+ * the crossing; the backend may have closed the handle during it.
+ */
+void luaext_vfs_note_ghost_written(luaext_sandbox *sandbox, luaext_vfs_handle *handle,
+								   bool was_ghost);
+
+/*
+ * Uncharged stat. `*is_file` is true only for an existing non-directory; a
+ * VfsError refusal reads as "not a file". A false return means a Lua error was
+ * raised or a PHP exception is pending, exactly as for luaext_vfs_call().
+ */
+bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *path, bool *is_file);
+
+/*
+ * Marks every live handle whose path equals `path`, or lies beneath it as a
+ * directory, orphaned. `dirty` is left set, so a later flush or close can report
+ * the bytes it will never write. No backend call, no allocation, no raise.
+ */
+void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path);
+
+/*
+ * What a failed backend crossing leaves behind: raises the host's pending
+ * exception as itself if there is one, else re-raises the Lua error on the
+ * stack. Does not return. Used wherever luaext_vfs_call reports failure with no
+ * refusal, so a host exception is never flattened into whatever is on the stack.
+ */
+int luaext_vfs_failed(lua_State *L);
+
+/* What a script is told when it uses an orphaned handle. */
+#define LUAEXT_VFS_ORPHANED_MESSAGE "the file was removed or renamed while it was open"
 
 /*
  * Close every handle still open, at the end of the outermost call.

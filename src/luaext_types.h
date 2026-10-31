@@ -587,6 +587,10 @@ struct luaext_sandbox {
 	uint32_t vfs_file_count;
 	bool vfs_file_count_known;
 
+	/* Ranged handles that hold a slot for a file not yet created. A recount
+	 * cannot see them, so it adds them back. */
+	uint32_t vfs_live_ghosts;
+
 	/*
 	 * The host's ModuleResolver and the search patterns require() walks, owned
 	 * rather than borrowed from config_zv -- same rule as filesystem_zv.

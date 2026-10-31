@@ -153,7 +153,7 @@ Every registration — `registerLibrary()`, `registerObject()`, `registerClass()
 
 ## Implementing a `FileSystem` backend
 
-Granting the `vfs` capability gives a script a conventional-looking `io` library backed by a `FileSystem` implementation you provide. The interface is intentionally blob-oriented — no handles, no offsets, no quota checks — because all of that lives in the C VFS layer, which enforces `VfsQuota` (open handles, per-file/total byte caps, file count, operation count per sandbox call, path length/depth) *before* your backend ever sees a call — the full table is in [configuration.md](configuration.md#vfsquota). That's why backend implementations stay small: a backend author never re-implements quota logic, and a backend that has no built-in limits of its own is still fully protected by the extension.
+Granting the `vfs` capability gives a script a conventional-looking `io` library backed by a `FileSystem` implementation you provide. The interface is intentionally blob-oriented — no handles, no offsets, no quota checks — because all of that lives in the C VFS layer, which enforces `VfsQuota` (open handles, per-file/total byte caps, file count, charged operation count per sandbox call, path length/depth) *before* your backend ever sees a call — the full table is in [configuration.md](configuration.md#vfsquota). That's why backend implementations stay small: a backend author never re-implements quota logic, and a backend that has no built-in limits of its own is still fully protected by the extension.
 
 ```php
 <?php
