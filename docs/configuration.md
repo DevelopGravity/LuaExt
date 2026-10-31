@@ -120,7 +120,7 @@ which drives each one at the bound it names.
 | `maxFileBytes` | 1 MiB | the size of any one file |
 | `maxTotalBytes` | 8 MiB | bytes buffered across all handles |
 | `maxFiles` | 128 | files that may exist in the namespace (a removed file frees its slot, as does the target a rename replaces; handles open on either path stop writing back) |
-| `maxOperations` | 10000 | calls into the backend **per sandbox call** |
+| `maxOperations` | 10000 | charged calls into the backend **per sandbox call** (see below for what is not charged) |
 | `maxPathLength` | 255 | the canonical path, in bytes |
 | `maxPathDepth` | 16 | path components |
 | `billWallTime` | `false` | whether time inside a backend call counts against the wall clock |
@@ -132,6 +132,11 @@ a host that runs many calls does not find the hundredth refused because the firs
 ninety-nine spent the budget. A nested call reached through a host callback is part of the
 call already running and does not get a fresh budget — otherwise a script could reset its
 own quota by bouncing through the host.
+
+**`maxOperations` is a floor, not an exact count of backend calls.** `os.remove` makes one extra
+existence (stat) call and `os.rename` up to three, and these are not charged. The file-count recount
+run when the namespace sits at `maxFiles` is billed after its walk, so one walk can overshoot the
+cap before the next operation is refused. `stats()->vfsOperations` counts every crossing.
 
 **`billWallTime` defaults to off**, which means a backend that hangs will not trip
 `WallClockLimitError` on its own. That is the same trade the timing limits make for every
