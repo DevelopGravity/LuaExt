@@ -413,6 +413,7 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 
 		if (Z_TYPE(result) != IS_STRING) {
 			zval_ptr_dtor(&result);
+			luaext_vfs_anchor_drop(L, sandbox);
 			luaext_error_raise(L, LUAEXT_ERR_MODULE, false, "%s",
 							   "FileSystem::read() did not return a string for a module");
 			return -1;
@@ -475,7 +476,11 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 				return -1;
 			}
 
-			/* [box, replybox, source, name, chunk] -> [chunk] */
+			/* [box, replybox, source, name, chunk] -> [chunk]. Both boxes are
+			 * released first: removing one from the stack only makes it garbage,
+			 * and its charge would stay until a collection ran its __gc. */
+			luaext_vfs_anchor_release(L, sandbox, -5);
+			luaext_vfs_anchor_release(L, sandbox, -4);
 			lua_remove(L, -5);
 			lua_remove(L, -4);
 			lua_remove(L, -3);
