@@ -69,7 +69,7 @@ build() {
 
 echo "building stock lua 5.5.1 (no patches, no hook) ..." >&2
 build 0 0 "$work/bench-stock"
-echo "building the shipped interpreter (back-edge checks, no hook) ..." >&2
+echo "building the shipped interpreter (back-edge and call checks, no hook) ..." >&2
 build 1 0 "$work/bench-luaext"
 echo "building the rejected design (count hook armed) ..." >&2
 build 0 1 "$work/bench-hooked"
@@ -111,7 +111,8 @@ Three interpreters, one source tree, one compiler, one run:
   stock    third_party/lua-5.5.1 with LUAEXT_LUA_HOOKS=0 -- upstream, byte
            for byte, since every patch is guarded by that macro
   shipped  what luaext actually ships: the interrupt check compiled into the
-           four back edges a loop can close through
+           four back edges a loop can close through and the entry of every
+           Lua function call
   hooked   the design this replaced: a LUA_MASKCOUNT hook, whose body here does
            nothing at all
 

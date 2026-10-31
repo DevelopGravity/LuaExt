@@ -16,7 +16,7 @@ files, the same compiler and the same flags**, differing only in two macros:
 | Build | Macros | What it is |
 |---|---|---|
 | `stock` | `LUAEXT_LUA_HOOKS=0` | Upstream Lua 5.5.1, byte for byte — every patch is guarded by that macro |
-| `shipped` | `LUAEXT_LUA_HOOKS=1` | What LuaExt actually ships: the interrupt check compiled into the four back edges a loop can close through |
+| `shipped` | `LUAEXT_LUA_HOOKS=1` | What LuaExt actually ships: the interrupt check compiled into the four back edges a loop can close through and the entry of every Lua function call |
 | `hooked` | `LUAEXT_BENCH_HOOK=1` | The design this replaced: a `LUA_MASKCOUNT` hook whose body is **empty** |
 
 Building the same tree three ways is the point. Timing a system `lua` binary instead
@@ -33,48 +33,57 @@ tools/bench-vm.sh 7        # best of 7; default is 5
 ## Results
 
 **Apple M2 Max, 12 cores, arm64** · Apple clang 21.0.0 · `-O2` · best-of-7, two
-independent runs, values averaged. Measured 2026-08-25 against `4878718`.
+independent runs, values averaged. Measured 2026-10-28 against `22c2e1b`.
 
 | Benchmark | Iterations | Stock | Shipped | Hooked | Shipped ns/iter | Shipped Δ | Hooked Δ | Run spread |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| arithmetic (while) | 20,000,000 | 82.7 ms | 86.7 ms | 227.4 ms | 4.33 | **+4.8%** | +175.0% | 1.2% |
-| numeric for | 20,000,000 | 42.0 ms | 44.0 ms | 97.3 ms | 2.20 | **+4.8%** | +132.1% | 2.6% |
-| generic for | 10,000,000 | 149.6 ms | 147.9 ms | 185.1 ms | 14.79 | −1.1% | +23.8% | 2.9% |
-| tail recursion | 8,000,000 | 81.6 ms | 82.4 ms | 155.9 ms | 10.30 | +1.0% | +91.1% | 1.5% |
-| function calls | 8,000,000 | 87.8 ms | 88.5 ms | 228.5 ms | 11.06 | +0.7% | +160.1% | 0.8% |
-| table writes | 8,000,000 | 32.5 ms | 33.3 ms | 65.3 ms | 4.17 | +2.5% | +100.6% | 2.2% |
-| string concat | 400,000 | 17.8 ms | 18.1 ms | 23.9 ms | 45.25 | +2.0% | +34.6% | 1.7% |
-| pcall churn | 2,000,000 | 459.0 ms | 456.9 ms | 495.4 ms | 228.47 | −0.4% | +7.9% | 1.7% |
-| **TOTAL** | **76,400,000** | **952.9 ms** | **957.8 ms** | **1478.9 ms** | | **+0.5%** | **+55.2%** | |
+| arithmetic (while) | 20,000,000 | 82.5 ms | 87.1 ms | 227.6 ms | 4.35 | **+5.5%** | +175.7% | 1.5% |
+| numeric for | 20,000,000 | 42.1 ms | 44.0 ms | 97.5 ms | 2.20 | **+4.5%** | +131.5% | 1.9% |
+| generic for | 10,000,000 | 142.8 ms | 148.9 ms | 182.7 ms | 14.89 | +4.3% | +28.0% | 2.6% |
+| tail recursion | 8,000,000 | 79.7 ms | 80.8 ms | 156.3 ms | 10.11 | +1.5% | +96.2% | 1.9% |
+| recursion (non-tail) | 21,147,465 | 220.7 ms | 224.4 ms | 606.0 ms | 10.61 | +1.7% | +174.6% | 1.3% |
+| function calls | 8,000,000 | 87.3 ms | 90.5 ms | 244.8 ms | 11.32 | +3.7% | +180.5% | 2.3% |
+| table writes | 8,000,000 | 32.5 ms | 33.5 ms | 67.8 ms | 4.19 | +3.2% | +108.8% | 1.5% |
+| string concat | 400,000 | 18.5 ms | 18.6 ms | 25.9 ms | 46.38 | +0.3% | +40.0% | 2.2% |
+| pcall churn | 2,000,000 | 486.3 ms | 487.6 ms | 532.5 ms | 243.78 | +0.3% | +9.5% | 0.5% |
+| **TOTAL** | **97,547,465** | **1192.4 ms** | **1215.4 ms** | **2141.1 ms** | | **+1.9%** | **+79.6%** | |
+
+`recursion (non-tail)` is `fib(32)` three times over (21,147,465 calls) and is the worst
+case for the call-entry check: nothing but calls, no loop, no tail call. It pays +1.7%,
+about 0.2 ns per call.
 
 ## Reading it honestly
 
-**Run-to-run spread is 0.8–2.9%, which is larger than most of the per-benchmark
-deltas.** Only the two tight arithmetic loops, at +4.8%, clear that noise floor. The
-negative numbers for `generic for` and `pcall churn` are *not* the patched build being
-faster — they are noise. The honest quotable range is:
+**Run-to-run spread is 0.5–2.6%, which is comparable to most of the per-benchmark
+deltas.** Only the loop-only rows, at +4.3% to +5.5%, rise well above that noise floor. The
+`arithmetic` row makes no calls, so the call-entry check cannot account for any of its
+cost: it was +4.8% in the 2026-08-25 run (4878718), before that check was added, and
+the rise to +5.5% is 0.7 points, inside that row's own 1.5% run spread, so it is noise.
+The honest quotable range is:
 
-> **0% to +5% on the interpreter, worst case ~+5%.**
+> **0% to +5.5% on the interpreter, +1.9% across the whole suite.**
 
 That matches the mechanism. The check sits at four back edges — backward jumps,
-numeric `for`, generic `for`, and tail calls — so its cost scales with **back edges per
-unit of work**, not with wall time. A `while i < N` loop is almost nothing but back
-edges, which is why it pays 4.8% at 4.33 ns/iteration. `pcall churn` spends 228 ns per
+numeric `for`, generic `for`, and tail calls — and at the entry of every Lua function
+call, so its cost scales with **back edges and calls per unit of work**, not with wall
+time. A `while i < N` loop is almost nothing but back edges, which is why it pays 5.5%
+at 4.35 ns/iteration; `recursion (non-tail)`, which is almost nothing but calls, pays
+1.7% at 10.61 ns per call. `pcall churn` spends 244 ns per
 iteration inside call setup and error-handler machinery, so one extra, perfectly
 predictable branch disappears into it.
 
 ## Why the third column exists
 
 `hooked` is not a strawman — it is the design this one replaced, and its hook body here
-is **empty**. It still costs **+55% overall and +175% worst case**.
+is **empty**. It still costs **+80% overall and +181% worst case**.
 
 The expense was never the body. Any non-zero `hookmask` sets `ci->u.l.trap`, and a set
 trap makes `vmfetch` call `luaG_traceexec` on *every instruction*. Raising
 `luaext.hook_count` does not help, because the count throttles the hook body, not the
 per-instruction call that reaches it.
 
-So the `lvm.c` patch buys roughly a **110× reduction in enforcement overhead**
-(+0.5% against +55.2% on the TOTAL row). It is also why `luaext.hook_count=0` no longer voids the limits:
+So the interpreter patches (`lvm.c` and `ldo.c`) buy roughly a **40× reduction in enforcement overhead**
+(+1.9% against +79.6% on the TOTAL row). It is also why `luaext.hook_count=0` no longer voids the limits:
 the interpreter carries the check itself, so there is no INI setting that can silently
 disarm a security guarantee.
 
@@ -86,29 +95,30 @@ for sampling, and no separate benchmark is needed to state it.
 
 | Workload shape | Cost with the profiler on |
 |---|---:|
-| tight arithmetic loop | 2.75× |
-| function calls | 2.60× |
+| function calls | 2.80× |
+| tight arithmetic loop | 2.76× |
+| recursion (non-tail) | 2.75× |
 | numeric `for` | 2.32× |
-| table writes | 2.01× |
-| tail recursion | 1.91× |
-| string concat | 1.35× |
-| generic `for` | 1.24× |
-| `pcall` churn | 1.08× |
-| **whole suite** | **1.55×** |
+| table writes | 2.09× |
+| tail recursion | 1.96× |
+| string concat | 1.40× |
+| generic `for` | 1.28× |
+| `pcall` churn | 1.10× |
+| **whole suite** | **1.80×** |
 
-> **Sampling costs ~2.6× on dispatch-bound code, up to 2.75× worst case, and ~1.55×
+> **Sampling costs ~2.7× on dispatch-bound code, up to 2.8× worst case, and ~1.8×
 > across a mixed workload.**
 
 The spread is the whole point, and it is not proportional to how much work a script
 does. The cost is per *instruction dispatched*, because a non-zero `hookmask` sets
 `ci->u.l.trap` and a set trap routes `vmfetch` through `luaG_traceexec` on every
 instruction. So a loop doing almost nothing per iteration pays most, and `pcall` churn —
-228 ns of call machinery per iteration — barely notices at 1.08×.
+244 ns of call machinery per iteration — barely notices at 1.10×.
 
 Two consequences worth stating plainly. Lowering the sampling period does **not** reduce
 this: the period throttles the hook *body*, not the per-instruction call that reaches
 it, so a rarely-firing profiler costs nearly what a busy one does. And this is exactly
-why sampling is opt-in rather than always-armed — paying 2.6× on every call to collect a
+why sampling is opt-in rather than always-armed — paying 2.7× on every call to collect a
 profile nobody reads is the trade the shipped design refuses.
 
 ## The configuration matrix

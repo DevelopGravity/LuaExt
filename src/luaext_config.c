@@ -615,14 +615,15 @@ static bool luaext_config_check(zend_object *capabilities, zend_object *limits,
 	}
 
 	/*
-	 * Primary delivery is the interrupt check at the VM's back edges (the
-	 * vendored LUAEXT_VMCHECK, patch 0009), which debug.sethook() cannot
-	 * displace. What it CAN displace is the fallback: on a build whose
-	 * watchdog thread failed to start, the count hook is the only thing that
-	 * turns a raised flag into a stopped script, and there is exactly one
-	 * hook slot per thread. Whether that fallback will be needed is not
-	 * knowable at construction -- the thread starts lazily -- so the pair is
-	 * refused rather than accepted on a promise this build might not keep.
+	 * Primary delivery is the interrupt check at the VM's back edges
+	 * (LUAEXT_VMCHECK, patch 0009) and at Lua call entry (LUAEXT_CHECK in
+	 * luaD_precall, patch 0012), which debug.sethook() cannot displace.
+	 * What it CAN displace is the fallback: on a build whose watchdog thread
+	 * failed to start, the count hook is the only thing that turns a raised
+	 * flag into a stopped script, and there is exactly one hook slot per
+	 * thread. Whether that fallback will be needed is not knowable at
+	 * construction -- the thread starts lazily -- so the pair is refused
+	 * rather than accepted on a promise this build might not keep.
 	 *
 	 * The wall-clock limit is covered too, and that is not an over-reach: on
 	 * the fallback path the same hook delivers both flags.

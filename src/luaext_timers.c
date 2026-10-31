@@ -88,10 +88,11 @@ static bool luaext_timers_hook_armed(void)
 /*
  * Whether ANYTHING can notice a limit breach.
  *
- * The interpreter's own back-edge checks (LUAEXT_VMCHECK in the vendored
- * lvm.c) observe the interrupt flag without a hook, so luaext.hook_count no
- * longer decides on its own whether a limit can be enforced -- what it decides
- * is whether the fallback self-check exists.
+ * The interpreter's own checks (LUAEXT_VMCHECK at the back edges of the
+ * vendored lvm.c, and the call-entry check in ldo.c) observe the interrupt
+ * flag without a hook, so luaext.hook_count no longer decides on its own
+ * whether a limit can be enforced -- what it decides is whether the fallback
+ * self-check exists.
  *
  * Those checks only OBSERVE the flag, though; something still has to SET it.
  * Normally that is the watchdog thread. If the thread could not be started, the
@@ -206,10 +207,11 @@ bool luaext_timers_attach(luaext_sandbox *sandbox)
 	 * The count hook is now a FALLBACK, not the primary mechanism.
 	 *
 	 * The interpreter itself carries the interrupt check at its four back edges
-	 * (see LUAEXT_VMCHECK in the vendored lvm.c), so a runaway script is stopped
+	 * (see LUAEXT_VMCHECK in the vendored lvm.c) and at every Lua function
+	 * call entry (the vendored ldo.c), so a runaway script is stopped
 	 * without a hook at all -- and without the cost of one. Any non-zero
 	 * hookmask forces ci->u.l.trap, which makes vmfetch call luaG_traceexec on
-	 * EVERY instruction; measured at 2.6x on dispatch-bound code, and
+	 * EVERY instruction; measured at ~2.7x on dispatch-bound code, and
 	 * independent of luaext.hook_count, which throttles only the hook body.
 	 *
 	 * What the back-edge checks cannot do is notice a breach while the owner is

@@ -2,7 +2,7 @@
  * luaext — what the vendored patches cost, measured against stock Lua.
  *
  * The point of this harness is that it builds the SAME source twice.
- * third_party/lua-5.5.1/src/ is upstream 5.5.1 plus nine patches, every one of
+ * third_party/lua-5.5.1/src/ is upstream 5.5.1 plus its patches, every one of
  * them guarded by LUAEXT_LUA_HOOKS -- so compiling it with the macro at 0
  * produces stock Lua byte-for-byte, and compiling it at 1 produces ours. Same
  * compiler, same flags, same machine, same run. The difference is the patches
@@ -29,14 +29,22 @@
 #include <time.h>
 
 /*
- * The patched interpreter calls these. In the extension they belong to the
- * timer subsystem; here the flag is never raised, so the raise path is dead
- * code and the hook is never ours.
+ * The patched interpreter calls these. In the extension they live in four
+ * files: luaext_raise_interrupt in src/luaext_interrupt.c; luaext_hook_is_ours
+ * in src/luaext_timers.c; luaext_string_limit, luaext_raise_string_too_long
+ * and luaext_raise_withheld in src/luaext_error.c; and
+ * luaext_withheld_capability in src/luaext_openlibs.c. Here every raise
+ * path is dead code: the interrupt flag is never raised and the hook is never
+ * ours, the string limit is 0 (meaning no limit), and the capability lookup
+ * returns NULL, so none of the raise functions is ever reached.
  *
  * Deliberately NOT stubbed out of the patches with another #if: the point is to
  * measure the code that actually ships, including the branch that tests the
  * flag, so what is timed is the real cost of the check rather than a version of
  * it that the compiler was told to ignore.
+ *
+ * Every extern added to luaext_lua_hooks.h needs a stub here, or this file
+ * stops linking.
  */
 #if LUAEXT_LUA_HOOKS
 void luaext_raise_interrupt(lua_State *L)
@@ -49,6 +57,32 @@ int luaext_hook_is_ours(lua_State *L)
 	(void)L;
 	return 0;
 }
+
+size_t luaext_string_limit(lua_State *L)
+{
+	(void)L;
+	return 0; /* no limit */
+}
+
+void luaext_raise_string_too_long(lua_State *L, size_t len)
+{
+	(void)len;
+	(void)luaL_error(L, "luaext: string too long");
+}
+
+const char *luaext_withheld_capability(lua_State *L, const char *name)
+{
+	(void)L;
+	(void)name;
+	return NULL;
+}
+
+void luaext_raise_withheld(lua_State *L, const char *name, const char *capability)
+{
+	(void)name;
+	(void)capability;
+	(void)luaL_error(L, "luaext: capability withheld");
+}
 #endif
 
 typedef struct {
@@ -57,14 +91,15 @@ typedef struct {
 } benchmark;
 
 /*
- * Chosen so that each one is dominated by a different back edge, because that
- * is where the patches put their cost:
+ * Chosen so that each one is dominated by a different patched site, because
+ * that is where the patches put their cost:
  *
  *   arithmetic / while   backward jump
  *   numeric for          the numeric-'for' back edge
  *   generic for          the generic-'for' back edge
  *   tail recursion       the tail-call check
- *   calls                ordinary calls, which are NOT patched -- a control
+ *   recursion, calls     the call-entry check in luaD_precall; the recursion
+ *                        row is the worst case for it (nothing but calls)
  *   table / string       C-heavy work, mostly outside the VM loop
  */
 static const benchmark benchmarks[] = {
@@ -76,6 +111,8 @@ static const benchmark benchmarks[] = {
 	{"tail recursion", "local function f(n, acc) if n == 0 then return acc end\n"
 					   "return f(n - 1, acc + n) end\n"
 					   "local n = 0 for _ = 1, 8 do n = f(1000000, 0) end return n"},
+	{"recursion (non-tail)", "local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end\n"
+							 "local n = 0 for _ = 1, 3 do n = fib(32) end return n"},
 	{"function calls", "local function add(a, b) return a + b end\n"
 					   "local n = 0 for i = 1, 8000000 do n = add(n, i) end return n"},
 	{"table writes", "local t = {} for r = 1, 40 do for i = 1, 200000 do t[i] = i * r end end\n"

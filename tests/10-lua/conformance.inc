@@ -8,11 +8,12 @@ declare(strict_types=1);
  * WHY THIS DIRECTORY EXISTS. tests/golden/stdlib/ records the 2301 names a
  * script can reach and CI checks that list on every push, so `string.gsub` is
  * proven to EXIST. Nothing proved it returns the right answer. The interpreter
- * here is patched -- interrupt checks at the four back edges of lvm.c,
- * LUAEXT_CHECK inside the pattern matcher and table.move/sort/concat, a replaced
- * tostring, a replaced math.randomseed, a rewritten io and os -- and those
- * patches live in exactly the functions a conformance suite covers. Before this
- * directory, a patch that changed an answer shipped green.
+ * here is patched -- interrupt checks at the four back edges of lvm.c and the
+ * call entry in ldo.c, LUAEXT_CHECK inside the pattern matcher and
+ * table.move/sort/concat, a replaced tostring, a replaced math.randomseed, a
+ * rewritten io and os -- and those patches live in exactly the functions a
+ * conformance suite covers. Before this directory, a patch that changed an
+ * answer shipped green.
  *
  * WHY IT REPORTS VALUES, NOT PASS/FAIL. A row here prints what Lua actually
  * produced. A regression then shows up as the wrong answer rather than as the
