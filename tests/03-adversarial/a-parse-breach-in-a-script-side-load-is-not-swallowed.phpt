@@ -27,18 +27,22 @@ use DevelopGravity\LuaExt\SandboxConfig;
  * The lexer's interrupt check meets the fatal latch. The breach is raised from
  * inside the parser, under a protected boundary the script owns (the load() call
  * is itself protected, and so is every pcall around it). It must stay fatal there:
- * the script must never reach its "swallowed" return. No timing assertion: the
- * harness timeout is the net for a regression that lets the parse finish.
+ * the script must never reach the code after the protected call. The interrupt
+ * flag is sticky, so the end-of-call check would turn a swallowed breach into a
+ * CpuLimitError anyway; the exception alone cannot tell the two apart. Each case
+ * therefore sets the global "reached" after its protected call and the host
+ * asserts it stayed unset. No timing assertion: the harness timeout is the net
+ * for a regression that lets the parse finish.
  */
 
 $source = 'local a = 1 return a' . str_repeat(' and a', 150000);
 
 $cases = [
-	'pcall(load)' => 'local ok, message = pcall(load, source) return "swallowed", ok',
-	'pcall(function)' => 'local ok = pcall(function() return load(source) end) return "swallowed", ok',
-	'xpcall' => 'return "swallowed", xpcall(load, function() return "handled" end, source)',
-	'close handler' => 'local ok = pcall(function() local guard <close> = setmetatable({}, {__close = function() error("REPLACED", 0) end}) load(source) end) return "swallowed", ok',
-	'handler loads' => 'local ok = pcall(function() local guard <close> = setmetatable({}, {__close = function() load(source) end}) end) return "swallowed", ok',
+	'pcall(load)' => 'local ok, message = pcall(load, source) reached = true return "swallowed", ok',
+	'pcall(function)' => 'local ok = pcall(function() return load(source) end) reached = true return "swallowed", ok',
+	'xpcall' => 'local ok = xpcall(load, function() return "handled" end, source) reached = true return "swallowed", ok',
+	'close handler' => 'local ok = pcall(function() local guard <close> = setmetatable({}, {__close = function() error("REPLACED", 0) end}) load(source) end) reached = true return "swallowed", ok',
+	'handler loads' => 'local ok = pcall(function() local guard <close> = setmetatable({}, {__close = function() load(source) end}) end) reached = true return "swallowed", ok',
 ];
 
 foreach ($cases as $label => $code) {
@@ -54,13 +58,20 @@ foreach ($cases as $label => $code) {
 		printf("%-16s => %s\n", $label, substr($error::class, (int) strrpos($error::class, '\\') + 1));
 	}
 
+	printf("%-16s reached: %s\n", $label, json_encode($sandbox->getGlobal('reached')));
+
 	$sandbox->close();
 }
 
 ?>
 --EXPECT--
 pcall(load)      => CpuLimitError
+pcall(load)      reached: null
 pcall(function)  => CpuLimitError
+pcall(function)  reached: null
 xpcall           => CpuLimitError
+xpcall           reached: null
 close handler    => CpuLimitError
+close handler    reached: null
 handler loads    => CpuLimitError
+handler loads    reached: null
