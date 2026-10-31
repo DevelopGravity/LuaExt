@@ -888,6 +888,7 @@ final class Sandbox
      * Read a global by dotted path.
      *
      * @throws Exception\ConversionError if the value has no PHP representation.
+     * @throws Exception\MemoryLimitError if building the PHP value would exceed the sandbox memory limit.
      */
     public function getGlobal(string $path): mixed {}
 

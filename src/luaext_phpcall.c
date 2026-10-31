@@ -810,6 +810,14 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		zval_ptr_dtor(&params[index]);
 	}
 
+	/*
+	 * An exception pending here will pin these arguments through its trace once
+	 * the discharge below hands the budget back: tell the raise what they cost.
+	 * Held in a local and stored only immediately before the exception raise
+	 * below, so no earlier raise (interrupt delivery) can leave it behind.
+	 */
+	size_t failed_argument_bytes = EG(exception) != NULL ? content_bytes : 0;
+
 	/* Unconditional, and separate from params_bytes: a conversion that failed
 	 * part-way still charged for what it built, and argc==0 charges nothing but
 	 * a refused first argument is not argc==0. */
@@ -865,6 +873,8 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	LUAEXT_CHECK(L);
 
 	if (EG(exception) != NULL) {
+		/* Consumed by the raise on the very next statement. */
+		sandbox->failed_call_argument_bytes = failed_argument_bytes;
 		/*
 		 * Retains the object and decides catchable versus fatal from its class.
 		 * Does not return.

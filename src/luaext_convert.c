@@ -46,6 +46,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <Zend/zend_alloc_sizes.h>
 #include <Zend/zend_exceptions.h>
 
 /*
@@ -609,29 +610,34 @@ typedef struct {
 
 	/*
 	 * Whether the PHP-side bytes this conversion allocates are charged against
-	 * the sandbox's memory limit -- and why that is the caller's decision rather
-	 * than a property of converting.
+	 * the sandbox's memory limit.
 	 *
 	 * A Lua string is already billed by lua_Alloc, but the PHP copy made here is
 	 * a SECOND allocation the limit never saw: hand a callback a large string and
 	 * the process holds both, so a sandbox capped at N bytes transiently holds
 	 * appreciably more. Tables are worse than strings, since a PHP array costs
-	 * more per element than a Lua table does.
+	 * more per element than a Lua table does, and a table that shares a
+	 * sub-table is expanded once per reference.
 	 *
-	 * It cannot simply be charged everywhere, because a charge is only honest if
-	 * something discharges it. Of the three callers, exactly one owns the zvals
-	 * it asks for: the callback bridge frees its params array when the call
-	 * returns. The other two -- an eval/call result and a global getter -- hand
-	 * the zval to PHP, whose lifetime we neither know nor control, so charging
-	 * there would burn budget that is never given back and shrink the effective
-	 * limit on every call until the sandbox refused to run.
+	 * A charge is only honest if something discharges it, so the caller that
+	 * owns the lifetime decides how long it is held. The callback bridge holds
+	 * it until the call returns and its params array is freed. The result paths
+	 * (eval/call results and a global getter) bill for the walk and discharge
+	 * the moment it ends, success or failure: from then on the zval is PHP's and
+	 * PHP's own memory_limit governs it, but while it is being built the peak is
+	 * bounded by the sandbox's remaining headroom. Holding that charge past the
+	 * walk would burn budget nothing ever gives back.
 	 *
-	 * So the converter MEASURES (always, into `produced`) and the boundary that
+	 * The converter MEASURES (always, into `produced`) and the boundary that
 	 * owns the lifetime DECIDES (by setting `bill`). Callers that bill must
 	 * discharge `produced` when they release the values.
 	 */
 	bool bill;
 	size_t produced;
+
+	/* Bytes charged ahead of need and not yet spent; see luaext_convert_account.
+	 * Always handed back by luaext_convert_settle before a walk returns. */
+	size_t reserve;
 
 	/* Elements walked, for the strided interrupt check. Counts across the whole
 	 * conversion rather than per table, so a wide tree of small tables is bounded
@@ -642,6 +648,22 @@ typedef struct {
 static bool luaext_convert_value(luaext_convert_to_ctx *ctx, int index, luaext_convert_step *step,
 								 uint32_t depth, zval *out);
 
+/* Size of one advance charge: 256 hash buckets. */
+#define LUAEXT_CONVERT_CHARGE_BLOCK (256 * sizeof(Bucket))
+
+/*
+ * Hand back the unspent part of the advance charge. Must run on every exit of
+ * a walk, so the ledger holds exactly `produced` afterwards.
+ */
+static void luaext_convert_settle(luaext_convert_to_ctx *ctx)
+{
+	if (ctx->bill && ctx->reserve != 0) {
+		luaext_alloc_discharge(ctx->sandbox, ctx->reserve);
+	}
+
+	ctx->reserve = 0;
+}
+
 /*
  * Account for `bytes` of PHP-side allocation, refusing when it does not fit.
  *
@@ -650,23 +672,72 @@ static bool luaext_convert_value(luaext_convert_to_ctx *ctx, int index, luaext_c
  * Always accumulates into `produced` even when not billing, so a caller can see
  * what a conversion cost without having paid for it.
  */
-static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
+static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes, size_t transient,
 								   const luaext_convert_step *step)
 {
-	if (ctx->bill && bytes != 0 && !luaext_alloc_charge(ctx->sandbox, bytes)) {
-		/*
-		 * MemoryLimitError, not ConversionError: the value is perfectly
-		 * convertible and the sandbox simply cannot afford it. Reporting it as a
-		 * conversion problem would send a host looking for a type bug.
-		 */
-		char path[LUAEXT_CONVERT_PATH_MAX];
+	if (ctx->bill && bytes != 0) {
+		bool affordable = true;
 
-		luaext_convert_render_path(ctx->root, step, path, sizeof(path));
-		zend_throw_exception_ex(luaext_ce_memory_limit_error, 0,
-								"Converting %s for the host would need %zu more byte(s) than the "
-								"sandbox's memory limit allows",
-								path, bytes);
-		return false;
+		/*
+		 * The sandbox's ceiling is not the only one. With no memoryBytes (or one
+		 * above PHP's memory_limit) the charge below never refuses, and the walk
+		 * would run into the engine's own limit, which is an uncatchable fatal.
+		 * Asked first and measured against what ZendMM really holds, so a
+		 * refusal here has charged nothing and has nothing to hand back.
+		 */
+		bool covered = bytes <= ctx->reserve;
+
+		/*
+		 * Only a new block charge or a resize (a peak above the charge) can
+		 * move ZendMM toward its limit by more than the margin the last check
+		 * left; an element the held reserve already covers is skipped, because
+		 * the check costs a memory-usage read per element.
+		 */
+		if ((!covered || transient > bytes) &&
+			!luaext_alloc_host_headroom(transient > bytes ? transient : bytes)) {
+			affordable = false;
+		} else if (covered) {
+			/* Already paid for by an earlier block charge. */
+			ctx->reserve -= bytes;
+		} else {
+			/*
+			 * Small items are charged in blocks of 256 buckets: the allocator
+			 * charge is cheap but not free, and a 200000-element result paid it
+			 * 200000 times. The block is still taken BEFORE what it covers is
+			 * built. If it does not fit, fall back to charging exactly what is
+			 * needed, so batching never refuses a conversion that per-item
+			 * charging would have allowed.
+			 */
+			size_t block =
+				bytes < LUAEXT_CONVERT_CHARGE_BLOCK ? LUAEXT_CONVERT_CHARGE_BLOCK : bytes;
+
+			if (luaext_alloc_charge(ctx->sandbox, block)) {
+				ctx->reserve += block - bytes;
+			} else if (luaext_alloc_charge(ctx->sandbox, bytes - ctx->reserve)) {
+				/* Only the shortfall was charged: the held reserve is spent. */
+				ctx->reserve = 0;
+			} else {
+				affordable = false;
+			}
+		}
+
+		if (!affordable) {
+			/*
+			 * MemoryLimitError, not ConversionError: the value is perfectly
+			 * convertible and the sandbox (or the host's memory_limit) simply
+			 * cannot afford it. Reporting it as a conversion problem would send
+			 * a host looking for a type bug.
+			 */
+			char path[LUAEXT_CONVERT_PATH_MAX];
+
+			luaext_convert_render_path(ctx->root, step, path, sizeof(path));
+			zend_throw_exception_ex(
+				luaext_ce_memory_limit_error, 0,
+				"Converting %s for the host would need %zu more byte(s) than the "
+				"sandbox's memory limit allows",
+				path, bytes);
+			return false;
+		}
 	}
 
 	/*
@@ -678,6 +749,45 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
 	ctx->produced += bytes;
 
 	return true;
+}
+
+/*
+ * Grow the interpreter stack by `needed` slots, telling a budget refusal from a
+ * genuine stack-size overflow exactly: growing reallocates the stack through
+ * lua_Alloc, so a failure that moved the allocator's refusal count was the
+ * budget and one that did not was the interpreter's own ceiling. (The stack
+ * height cannot be used for this: lua_gettop is relative to the current frame,
+ * while the ceiling applies to the whole stack, deep recursion included.)
+ *
+ * The advance charge is held against the budget while the walk allocates on
+ * the Lua side, so a refusal with a reserve held is settled and retried once:
+ * batching must never refuse what per-item charging would have allowed.
+ */
+typedef enum {
+	LUAEXT_CONVERT_STACK_OK,
+	LUAEXT_CONVERT_STACK_MEMORY,
+	LUAEXT_CONVERT_STACK_OVERFLOW,
+} luaext_convert_stack_result;
+
+static luaext_convert_stack_result luaext_convert_grow_stack(luaext_convert_to_ctx *ctx, int needed)
+{
+	size_t before = luaext_alloc_refusals(ctx->sandbox);
+
+	if (lua_checkstack(ctx->L, needed)) {
+		return LUAEXT_CONVERT_STACK_OK;
+	}
+
+	if (luaext_alloc_refusals(ctx->sandbox) != before && ctx->bill && ctx->reserve != 0) {
+		luaext_convert_settle(ctx);
+		before = luaext_alloc_refusals(ctx->sandbox);
+
+		if (lua_checkstack(ctx->L, needed)) {
+			return LUAEXT_CONVERT_STACK_OK;
+		}
+	}
+
+	return luaext_alloc_refusals(ctx->sandbox) != before ? LUAEXT_CONVERT_STACK_MEMORY
+														 : LUAEXT_CONVERT_STACK_OVERFLOW;
 }
 
 ZEND_COLD static bool luaext_convert_to_fail(const luaext_convert_to_ctx *ctx,
@@ -729,11 +839,18 @@ static bool luaext_convert_function(luaext_convert_to_ctx *ctx, int index,
 									  "Cannot convert a Lua function without an owning sandbox");
 	}
 
+	/* Every visit makes a handle object, however often the same function recurs. */
+	if (!luaext_convert_account(ctx, sizeof(luaext_function_obj), 0, step)) {
+		return false;
+	}
+
 	/*
 	 * The registry slot is taken before the handle exists. Reserving it can
 	 * raise a Lua memory error, and doing that while holding a live zval would
-	 * longjmp past its release.
+	 * longjmp past its release. The store allocates on the Lua side, so the held
+	 * advance charge is handed back first and does not count against it.
 	 */
+	luaext_convert_settle(ctx);
 	ref = luaext_convert_ref_create(ctx->sandbox, ctx->L, index);
 
 	if (ref < LUAEXT_REF_FIRST) {
@@ -857,6 +974,137 @@ static void luaext_convert_sink_php_key(luaext_convert_sink *sink, const luaext_
 	}
 }
 
+/*
+ * What ZendMM really takes for a request of `size` bytes: the next bin up for a
+ * small block, whole pages above ZEND_MM_MAX_SMALL_SIZE. Larger than a chunk is
+ * left at page granularity, which is the floor of what it takes.
+ *
+ * ZendMM's small bins are 8-byte steps up to 64 and then four bins per doubling
+ * (16-byte steps to 128, 32 to 256, and so on up to 512-byte steps to 3072), so
+ * the bin is a round-up to the step of the range `size` falls in. This runs for
+ * every element of a result, which is why it is not a scan of the bin table.
+ */
+static size_t luaext_convert_mm_block_size(size_t size)
+{
+	size_t step;
+
+	if (size > ZEND_MM_MAX_SMALL_SIZE) {
+		return ZEND_MM_ALIGNED_SIZE_EX(size, ZEND_MM_PAGE_SIZE);
+	}
+
+	if (size <= 64) {
+		step = 8;
+	} else if (size <= 128) {
+		step = 16;
+	} else if (size <= 256) {
+		step = 32;
+	} else if (size <= 512) {
+		step = 64;
+	} else if (size <= 1024) {
+		step = 128;
+	} else if (size <= 2048) {
+		step = 256;
+	} else {
+		step = 512;
+	}
+
+	return size == 0 ? step : ((size + step - 1) / step) * step;
+}
+
+/*
+ * Bytes of PHP memory inserting the entry described by `child` into `target`
+ * will newly allocate, worked out BEFORE the insert from the table's own state
+ * by following zend_hash's rules: the first insert allocates the data block at
+ * the rounded-up table size (packed for a small integer key, otherwise hashed
+ * with its 2*size index), a full table doubles, and a packed table that takes a
+ * string or distant integer key converts to a hash. A string key is a separate
+ * non-interned zend_string on top. Every block is rounded to the size ZendMM
+ * really takes (bin or whole pages) before the difference is taken. `transient`
+ * receives the peak ZendMM demand of the insert, which a resize makes larger
+ * than the charge. Where the exact path is unclear the larger outcome is assumed.
+ */
+static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_convert_step *child,
+										 size_t *transient)
+{
+	size_t cost =
+		child->key_stores_as_index
+			? 0
+			: luaext_convert_mm_block_size(ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(child->key_len)));
+	uint32_t table_size = target->nTableSize;
+	size_t before;
+	size_t after;
+	bool index_key = child->key_stores_as_index;
+	zend_ulong index = index_key ? (zend_ulong)child->key_index : 0;
+
+	/*
+	 * The common element: the table already has room, so nothing but the key
+	 * is allocated. Settled without working out block sizes that cancel out.
+	 */
+	if (!(HT_FLAGS(target) & HASH_FLAG_UNINITIALIZED)) {
+		if (HT_IS_PACKED(target) ? (index_key && index < table_size)
+								 : target->nNumUsed < table_size) {
+			*transient = cost;
+
+			return cost;
+		}
+	}
+
+	if (HT_FLAGS(target) & HASH_FLAG_UNINITIALIZED) {
+		before = 0;
+		after = (index_key && index < table_size)
+					? HT_PACKED_SIZE_EX(table_size, HT_MIN_MASK)
+					: HT_SIZE_EX(table_size, HT_SIZE_TO_MASK(table_size));
+	} else if (HT_IS_PACKED(target)) {
+		before = HT_PACKED_SIZE(target);
+
+		if (index_key && index < table_size) {
+			after = before;
+		} else if (index_key && (index >> 1) < table_size &&
+				   (table_size >> 1) < target->nNumOfElements) {
+			/* Packed growth: the table doubles and stays packed. */
+			after = HT_PACKED_SIZE_EX(table_size * 2, HT_MIN_MASK);
+		} else {
+			/* Converts to a hash, doubling first when it is already full. */
+			uint32_t hashed_size = target->nNumUsed >= table_size ? table_size * 2 : table_size;
+
+			after = HT_SIZE_EX(hashed_size, HT_SIZE_TO_MASK(hashed_size));
+		}
+	} else {
+		before = HT_SIZE(target);
+		after = target->nNumUsed >= table_size
+					? HT_SIZE_EX(table_size * 2, HT_SIZE_TO_MASK(table_size * 2))
+					: before;
+	}
+
+	before = before ? luaext_convert_mm_block_size(before) : 0;
+	after = luaext_convert_mm_block_size(after);
+
+	/*
+	 * A resize does not grow in place: zend_hash allocates the whole new block
+	 * while the old one is still live, so the demand on ZendMM at that moment is
+	 * the new block in full plus the key, not the growth that gets charged.
+	 */
+	*transient = after > before ? cost + after : cost;
+
+	return cost + (after > before ? after - before : 0);
+}
+
+/*
+ * True when inserting the integer-keyed entry `child` allocates nothing: the
+ * table is initialised and has a free slot (a packed table also needs the key
+ * inside its current size). Mirrors the early return of luaext_convert_insert_cost.
+ */
+static inline bool luaext_convert_index_insert_is_free(const HashTable *target,
+													   const luaext_convert_step *child)
+{
+	if (HT_FLAGS(target) & HASH_FLAG_UNINITIALIZED) {
+		return false;
+	}
+
+	return HT_IS_PACKED(target) ? (zend_ulong)child->key_index < target->nTableSize
+								: target->nNumUsed < target->nTableSize;
+}
+
 static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_convert_step *step,
 								 uint32_t depth, zval *out)
 {
@@ -864,6 +1112,7 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 	const luaext_convert_step *ancestor;
 	const void *identity = lua_topointer(L, index);
 	HashTable *target;
+	size_t hint = 0;
 	int top = lua_gettop(L);
 
 	if (depth >= ctx->max_depth) {
@@ -886,7 +1135,21 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 
 	step->container = identity;
 
-	if (!lua_checkstack(L, LUAEXT_CONVERT_SLOTS + 1)) {
+	luaext_convert_stack_result grown = luaext_convert_grow_stack(ctx, LUAEXT_CONVERT_SLOTS + 1);
+
+	if (grown != LUAEXT_CONVERT_STACK_OK) {
+		if (grown == LUAEXT_CONVERT_STACK_MEMORY) {
+			char path[LUAEXT_CONVERT_PATH_MAX];
+
+			luaext_convert_render_path(ctx->root, step, path, sizeof(path));
+			zend_throw_exception_ex(luaext_ce_memory_limit_error, 0,
+									"Converting %s for the host would need more memory than the "
+									"sandbox's memory limit allows",
+									path);
+
+			return false;
+		}
+
 		return luaext_convert_to_fail(
 			ctx, step,
 			"Cannot convert a Lua table to PHP: the interpreter stack cannot grow far enough");
@@ -901,9 +1164,22 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 	{
 		lua_Unsigned sequence = lua_rawlen(L, index);
 
-		array_init_size(out, sequence < LUAEXT_CONVERT_SIZE_HINT_MAX
-								 ? (uint32_t)sequence
-								 : LUAEXT_CONVERT_SIZE_HINT_MAX);
+		hint = sequence < LUAEXT_CONVERT_SIZE_HINT_MAX ? (size_t)sequence
+													   : LUAEXT_CONVERT_SIZE_HINT_MAX;
+
+		/*
+		 * The array header is real PHP memory the moment array_init_size
+		 * returns: an empty table shared 100k times is 100k headers. The slots
+		 * the hint reserves are allocated by the first insert, so they are
+		 * charged there, at the size zend_hash really picks (see
+		 * luaext_convert_insert_cost). Charged now, before anything is built,
+		 * so nothing is released on refusal.
+		 */
+		if (!luaext_convert_account(ctx, sizeof(zend_array), 0, step)) {
+			return false;
+		}
+
+		array_init_size(out, (uint32_t)hint);
 	}
 
 	target = Z_ARRVAL_P(out);
@@ -979,16 +1255,25 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		lua_pop(L, 1);
 
 		/*
-		 * One hash bucket per entry, plus the key when it is a string. Charged
-		 * per element rather than up front because the array was sized from a
-		 * hint that a script can inflate with one sparse assignment (see
-		 * array_init_size above) -- billing that hint would let a table claiming
-		 * a million entries charge for a million it does not have.
+		 * What this insert makes zend_hash allocate: the data block when the
+		 * insert initialises, grows or converts the table, and a separate
+		 * zend_string for a string key. Charged before the insert, from the
+		 * table's own state, so the charge tracks the real allocation however
+		 * the script shaped the table.
 		 */
-		if (!luaext_convert_account(
-				ctx, sizeof(Bucket) + (child.key_stores_as_index ? 0 : child.key_len), step)) {
-			zval_ptr_dtor(&element);
-			goto failed;
+		/*
+		 * An integer key into a table that already has room allocates nothing
+		 * (insert_cost would be 0 and account would add 0), so the packed and
+		 * list-like result, the commonest large one, skips both calls.
+		 */
+		if (!(child.key_stores_as_index && luaext_convert_index_insert_is_free(target, &child))) {
+			size_t transient = 0;
+			size_t insert_cost = luaext_convert_insert_cost(target, &child, &transient);
+
+			if (!luaext_convert_account(ctx, insert_cost, transient, step)) {
+				zval_ptr_dtor(&element);
+				goto failed;
+			}
 		}
 
 		if (child.key_stores_as_index) {
@@ -1033,7 +1318,16 @@ static bool luaext_convert_value(luaext_convert_to_ctx *ctx, int index, luaext_c
 		size_t length;
 		const char *bytes = lua_tolstring(L, index, &length);
 
-		if (!luaext_convert_account(ctx, length + sizeof(zend_string), step)) {
+		/* Lengths 0 and 1 are interned and cost nothing more; anything longer is
+		 * a zend_string block that ZendMM rounds to a bin or whole pages. */
+		size_t string_cost = length + sizeof(zend_string);
+
+		if (length > 1) {
+			string_cost =
+				luaext_convert_mm_block_size(ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(length)));
+		}
+
+		if (!luaext_convert_account(ctx, string_cost, 0, step)) {
 			return false;
 		}
 
@@ -1112,6 +1406,7 @@ static bool luaext_convert_to_zval_inner(luaext_sandbox *sandbox, lua_State *L, 
 	LUAEXT_NO_RAISE_BEGIN(L);
 	converted = luaext_convert_value(&ctx, lua_absindex(L, index), &root, 0, out);
 	LUAEXT_NO_RAISE_END(L);
+	luaext_convert_settle(&ctx);
 
 	/* Reported even on failure: a partial conversion has already charged for
 	 * what it managed to build, and the caller has to give that back. */
@@ -1124,7 +1419,18 @@ static bool luaext_convert_to_zval_inner(luaext_sandbox *sandbox, lua_State *L, 
 
 bool luaext_convert_to_zval(luaext_sandbox *sandbox, lua_State *L, int index, zval *out)
 {
-	return luaext_convert_to_zval_inner(sandbox, L, index, out, false, NULL);
+	size_t produced = 0;
+	bool converted;
+
+	/* Billed for the walk only; see luaext_convert_to_ctx::bill. A NULL sandbox
+	 * has nothing to charge. */
+	converted = luaext_convert_to_zval_inner(sandbox, L, index, out, sandbox != NULL, &produced);
+
+	if (sandbox != NULL) {
+		luaext_alloc_discharge(sandbox, produced);
+	}
+
+	return converted;
 }
 
 bool luaext_convert_to_zval_billed(luaext_sandbox *sandbox, lua_State *L, int index, zval *out,
@@ -1140,6 +1446,9 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	int base;
 	int offset;
 	bool converted = true;
+	luaext_convert_to_ctx ctx = {0};
+	luaext_convert_step root;
+	char label[48];
 
 	if (count <= 0) {
 		array_init(out);
@@ -1158,38 +1467,49 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 		return false;
 	}
 
-	array_init_size(out, (uint32_t)count);
+	/*
+	 * One context for every returned value: the walk is billed as a whole, so a
+	 * string returned four times is four copies against one budget rather than
+	 * four separate budgets. Zeroed, because `bill` and `produced` decide
+	 * whether the memory limit is charged. Billed for the walk only and
+	 * discharged below on every path, since the zvals are PHP's afterwards.
+	 */
+	ctx.sandbox = sandbox;
+	ctx.L = L;
+	ctx.root = label;
+	ctx.max_depth = luaext_convert_depth_limit(sandbox);
+	ctx.bill = sandbox != NULL;
 
 	LUAEXT_NO_RAISE_BEGIN(L);
 
+	/* The outer array is PHP memory too, and is paid for before it exists. */
+	luaext_convert_step_root(&root);
+	snprintf(label, sizeof(label), "return values");
+
+	if (!luaext_convert_account(&ctx, (size_t)count * sizeof(Bucket), 0, &root)) {
+		array_init(out);
+		LUAEXT_NO_RAISE_END(L);
+		luaext_convert_settle(&ctx);
+
+		if (sandbox != NULL) {
+			luaext_alloc_discharge(sandbox, ctx.produced);
+		}
+
+		return false;
+	}
+
+	array_init_size(out, (uint32_t)count);
+
 	for (offset = 0; offset < count && converted; offset++) {
-		/*
-		 * Zeroed, and that is a FIX rather than tidying: this site assigned only
-		 * sandbox/L/root/max_depth and left `bill` and `produced` as stack
-		 * garbage, both of which luaext_convert_account() reads. A non-zero
-		 * `bill` here charges the memory limit for values on the results path --
-		 * the one path the design says must never be charged, because nothing
-		 * ever discharges it. It would have shrunk the effective limit on every
-		 * call until the sandbox refused to run, and only stayed invisible
-		 * because that stack slot happened to be zero.
-		 */
-		luaext_convert_to_ctx ctx = {0};
-		luaext_convert_step root;
-		char label[48];
+		luaext_convert_step element_root;
 		zval element;
 
 		snprintf(label, sizeof(label), "return value %d", offset + 1);
-
-		ctx.sandbox = sandbox;
-		ctx.L = L;
-		ctx.root = label;
-		ctx.max_depth = luaext_convert_depth_limit(sandbox);
-
-		luaext_convert_step_root(&root);
+		luaext_convert_step_root(&element_root);
 
 		ZVAL_UNDEF(&element);
 
-		converted = luaext_convert_value(&ctx, base + offset, &root, 0, &element);
+		converted = luaext_convert_value(&ctx, base + offset, &element_root, 0, &element);
 
 		if (converted) {
 			/* Zero-indexed and in stack order, which is the shape every
@@ -1199,10 +1519,15 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	}
 
 	LUAEXT_NO_RAISE_END(L);
+	luaext_convert_settle(&ctx);
 
 	if (!converted) {
 		zval_ptr_dtor(out);
 		array_init(out);
+	}
+
+	if (sandbox != NULL) {
+		luaext_alloc_discharge(sandbox, ctx.produced);
 	}
 
 	return converted;
@@ -1355,7 +1680,15 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 
 	index = lua_absindex(L, index);
 
+	size_t refusals_before = luaext_alloc_refusals(sandbox);
+
 	if (!lua_checkstack(L, 5)) {
+		if (luaext_alloc_refusals(sandbox) != refusals_before) {
+			zend_throw_exception(luaext_ce_memory_limit_error,
+								 "Cannot reference a Lua value: not enough memory", 0);
+			return -1;
+		}
+
 		zend_throw_exception(luaext_ce_conversion_error,
 							 "Cannot reference a Lua value: the interpreter stack cannot grow", 0);
 		return -1;
@@ -1383,12 +1716,23 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 	lua_pushvalue(L, index);
 	lua_pushinteger(L, (lua_Integer)ref);
 
-	if (luaext_pcall_internal(sandbox, L, 2, 0) != LUA_OK) {
+	int status = luaext_pcall_internal(sandbox, L, 2, 0);
+
+	if (status != LUA_OK) {
 		const char *message = lua_tostring(L, -1);
 
 		/* Nothing was written, so the slot goes straight back rather than being
 		 * stranded between the counter and the freelist. */
 		(void)luaext_convert_freelist_push(sandbox, ref);
+
+		if (status == LUA_ERRMEM) {
+			/* The registry could not grow: a budget refusal, not a type bug. */
+			zend_throw_exception(luaext_ce_memory_limit_error,
+								 "Cannot reference a Lua value: not enough memory", 0);
+			lua_pop(L, 1);
+
+			return -1;
+		}
 
 		zend_throw_exception_ex(luaext_ce_conversion_error, 0, "Cannot reference a Lua value: %s",
 								message != NULL ? message : "the interpreter refused the store");

@@ -43,20 +43,26 @@ void luaext_convert_push_zval(luaext_sandbox *sandbox, lua_State *L, zval *value
  * Functions become LuaFunction handles. Threads and userdata are refused —
  * there is no PHP-side coroutine surface, and handing out a raw userdata
  * would hand out a pointer.
+ *
+ * The PHP-side bytes the walk builds are charged against the sandbox memory
+ * limit while it runs, and discharged when it ends (the result then belongs to
+ * PHP). Besides ConversionError this can therefore throw MemoryLimitError: a
+ * value that is convertible but does not fit the remaining headroom.
  */
 bool luaext_convert_to_zval(luaext_sandbox *sandbox, lua_State *L, int index, zval *out);
 
 /*
- * As above, but bills the PHP-side bytes produced against the memory limit and
- * reports the total through `billed`.
+ * As above, but the charge is held rather than released when the walk ends,
+ * and the total is reported through `billed`.
  *
  * For callers that OWN the resulting zval and will release it at a known point.
  * The bytes a conversion allocates on the PHP side are a second copy the limit
  * would otherwise never see -- lua_Alloc bills the Lua original, nothing bills
- * the duplicate. Charging it is only honest where something discharges it, so
- * this variant exists rather than making every conversion bill: a value handed
- * onward to PHP has a lifetime this extension does not control, and charging
- * for it would shrink the effective limit on every call, permanently.
+ * the duplicate. The plain variants charge only for the duration of the walk,
+ * because a value handed onward to PHP has a lifetime this extension does not
+ * control; this variant keeps the charge for as long as the caller keeps the
+ * value, which is only honest where something discharges it. It can throw
+ * MemoryLimitError as well as ConversionError.
  *
  * The caller MUST pass `*billed` to luaext_alloc_discharge() when it releases
  * the value. `*billed` is meaningful even when the call fails -- a partial
@@ -72,6 +78,10 @@ bool luaext_convert_to_zval_billed(luaext_sandbox *sandbox, lua_State *L, int in
  *
  * Returns false with a thrown exception if any value fails to convert; `out`
  * is left initialised as an empty array in that case.
+ *
+ * Like luaext_convert_to_zval, the walk charges memoryBytes while it runs and
+ * discharges when it ends, so MemoryLimitError is possible besides
+ * ConversionError.
  */
 bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int first, int count,
 								   zval *out);

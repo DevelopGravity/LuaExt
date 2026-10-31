@@ -118,6 +118,13 @@ typedef struct {
 	 * the host unchanged rather than degraded to its message text.
 	 */
 	zval php_exception;
+
+	/*
+	 * What the retained exception was charged against the sandbox's memory
+	 * limit, discharged exactly once when the payload is released. Zero when
+	 * nothing is retained or the retention was uncharged (a fatal exception).
+	 */
+	size_t retained_bytes;
 } luaext_error_ud;
 
 #define LUAEXT_ERROR_MAGIC 0x4C584572u /* "LXEr" */
@@ -395,6 +402,11 @@ typedef struct {
 	size_t peak;
 	size_t gc_last_tune;
 
+	/* Growth requests the allocator has refused, ever. Lets a caller tell a
+	 * budget refusal from a failure that never reached the allocator by
+	 * comparing the count around the call. */
+	size_t refusals;
+
 	/*
 	 * luaext.use_zend_mm, captured at construction so one state allocates and
 	 * frees through a single allocator for its whole life whatever the INI
@@ -467,6 +479,10 @@ typedef struct {
 		zval value;
 		zend_fcall_info_cache fcc;
 	} as;
+
+	/* Bytes charged against the sandbox budget for keeping this item alive.
+	 * Discharged by the drain, once the object is really released. */
+	size_t charge;
 } luaext_defer_item;
 
 typedef struct {
@@ -637,6 +653,14 @@ struct luaext_sandbox {
 	/* Reported by stats(). */
 	uint64_t lua_calls_in;
 	uint64_t php_calls_out;
+
+	/*
+	 * Bytes the last failed host callback's converted arguments were billed,
+	 * recorded just before they are discharged so luaext_error_raise_from_exception()
+	 * can charge them again to the exception whose trace now pins them. Read and
+	 * cleared by that raise; zero everywhere else.
+	 */
+	size_t failed_call_argument_bytes;
 	uint64_t gc_collections;
 	uint64_t modules_loaded;
 	uint64_t cached_chunks;

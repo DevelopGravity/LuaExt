@@ -20,6 +20,7 @@
 
 #include "luaext_error.h"
 
+#include "luaext_alloc.h"
 #include "luaext_defer.h"
 
 #include <lauxlib.h>
@@ -65,6 +66,16 @@
  */
 #define LUAEXT_ERROR_REPORT_HEADROOM ((size_t)256 * 1024)
 #define LUAEXT_ERROR_SCRIPT_MESSAGE_MAX ((size_t)8 * 1024)
+
+/*
+ * The message a host error keeps when the sandbox cannot afford to retain its
+ * exception. Small next to the userdata that carries it, so the uncharged
+ * fallback below stays proportional to the Lua heap that bounds the count.
+ */
+#define LUAEXT_ERROR_DEGRADED_MESSAGE_MAX ((size_t)128)
+
+/* How many exceptions thrown by destructors a dropped host error drains. */
+#define LUAEXT_ERROR_DRAIN_LIMIT 16
 
 /*
  * Where the Lua context lives on a thrown exception: two DECLARED private
@@ -120,13 +131,22 @@ static void luaext_error_release_payload(luaext_sandbox *sandbox, luaext_error_u
 		 * destructor and releasing one cannot run user code.
 		 */
 		if (sandbox != NULL) {
-			luaext_defer_zval(sandbox, &error->php_exception);
+			/* The retention charge travels with the object and is given back
+			 * by the drain, when the object is really released. Discharging
+			 * here would let a script drop, collect and re-keep errors while
+			 * every dropped exception still sat in the queue, uncharged. */
+			luaext_defer_zval_charged(sandbox, &error->php_exception, error->retained_bytes);
 		} else {
 			zval_ptr_dtor(&error->php_exception);
 		}
+	} else if (error->retained_bytes != 0 && sandbox != NULL) {
+		/* No object to wait for: the charge covered only persistent bytes. */
+		luaext_alloc_discharge(sandbox, error->retained_bytes);
 	}
 
 	ZVAL_UNDEF(&error->php_exception);
+
+	error->retained_bytes = 0;
 }
 
 static int luaext_error_gc(lua_State *L)
@@ -276,6 +296,15 @@ static luaext_error_ud *luaext_error_push(lua_State *L, luaext_err_kind kind, bo
 										  const char *message, size_t message_len)
 {
 	luaext_error_ud *error;
+
+	/*
+	 * Only a bounded prefix of the text becomes the script-visible message,
+	 * whatever the host's exception said: the full text stays on the retained
+	 * exception object, which is charged separately.
+	 */
+	if (message_len > LUAEXT_ERROR_SCRIPT_MESSAGE_MAX) {
+		message_len = LUAEXT_ERROR_SCRIPT_MESSAGE_MAX;
+	}
 
 	/*
 	 * Lua guarantees a C function LUA_MINSTACK free slots and keeps a further
@@ -468,14 +497,162 @@ static zend_string *luaext_error_exception_message(zend_object *exception)
 	return copy;
 }
 
+/* Bounds on what the retained-cost estimate inspects. */
+#define LUAEXT_ERROR_RETAINED_BASE ((size_t)1024)
+#define LUAEXT_ERROR_RETAINED_TRACE_FRAMES 64
+#define LUAEXT_ERROR_RETAINED_PREVIOUS_LINKS 8
+#define LUAEXT_ERROR_RETAINED_ARG_ELEMENT ((size_t)16)
+
+static size_t luaext_error_saturating_add(size_t left, size_t right)
+{
+	return left > SIZE_MAX - right ? SIZE_MAX : left + right;
+}
+
+/*
+ * What keeping `exception` alive on an error value costs the host: a fixed
+ * object overhead, the message, the top level of the argument
+ * values in at most LUAEXT_ERROR_RETAINED_TRACE_FRAMES frames (host frames
+ * below the sandbox are not the script's to drive, so they are not walked
+ * deeply), and the messages along getPrevious() for a bounded number of links.
+ *
+ * `argument_bytes` is the exact cost the converter billed for the failed
+ * callback's own arguments, discharged as the call unwinds. It describes the
+ * same values the head trace's first frame (the callback's) holds, so it
+ * replaces that frame's shallow walk when larger rather than adding to it, and
+ * only when that frame really carries an `args` key: under
+ * zend.exception_ignore_args=1 the trace pins nothing and nothing is charged.
+ * An estimate that errs low is acceptable; one a script can drive unbounded
+ * is not, so every walk here has a fixed ceiling and the sums saturate.
+ */
+static size_t luaext_error_retained_cost(zend_object *exception, size_t message_len,
+										 size_t argument_bytes)
+{
+	size_t cost = luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, message_len);
+	zend_object *current = exception;
+
+	for (int link = 0; current != NULL && link <= LUAEXT_ERROR_RETAINED_PREVIOUS_LINKS; link++) {
+		zend_class_entry *scope =
+			instanceof_function(current->ce, zend_ce_error) ? zend_ce_error : zend_ce_exception;
+		zval holder;
+		zval *property;
+		zend_object *next = NULL;
+
+		if (link > 0) {
+			zval message_holder;
+			zval *message;
+
+			ZVAL_UNDEF(&message_holder);
+			message = zend_read_property_ex(scope, current, ZSTR_KNOWN(ZEND_STR_MESSAGE), true,
+											&message_holder);
+
+			if (message != NULL && Z_TYPE_P(message) == IS_STRING) {
+				cost = luaext_error_saturating_add(
+					cost,
+					luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, Z_STRLEN_P(message)));
+			}
+
+			zval_ptr_dtor(&message_holder);
+		}
+
+		/* The trace of the head exception and of each link pins its arguments. */
+		ZVAL_UNDEF(&holder);
+		property = zend_read_property_ex(scope, current, ZSTR_KNOWN(ZEND_STR_TRACE), true, &holder);
+
+		if (property != NULL && Z_TYPE_P(property) == IS_ARRAY) {
+			zval *frame;
+			int frames = 0;
+
+			ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(property), frame)
+			{
+				zval *arguments;
+
+				if (frames++ >= LUAEXT_ERROR_RETAINED_TRACE_FRAMES) {
+					break;
+				}
+
+				if (Z_TYPE_P(frame) != IS_ARRAY) {
+					continue;
+				}
+
+				arguments = zend_hash_str_find(Z_ARRVAL_P(frame), "args", sizeof("args") - 1);
+
+				if (arguments == NULL || Z_TYPE_P(arguments) != IS_ARRAY) {
+					continue;
+				}
+
+				zval *argument;
+				size_t frame_cost = 0;
+
+				ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(arguments), argument)
+				{
+					frame_cost =
+						luaext_error_saturating_add(frame_cost, LUAEXT_ERROR_RETAINED_ARG_ELEMENT);
+
+					if (Z_TYPE_P(argument) == IS_STRING) {
+						frame_cost = luaext_error_saturating_add(frame_cost, Z_STRLEN_P(argument));
+					} else if (Z_TYPE_P(argument) == IS_ARRAY) {
+						frame_cost = luaext_error_saturating_add(
+							frame_cost,
+							(size_t)zend_hash_num_elements(Z_ARRVAL_P(argument)) * sizeof(Bucket));
+					}
+				}
+				ZEND_HASH_FOREACH_END();
+
+				/* The callback's own frame: charge its arguments once. */
+				if (link == 0 && frames == 1 && argument_bytes > frame_cost) {
+					frame_cost = argument_bytes;
+				}
+
+				cost = luaext_error_saturating_add(cost, frame_cost);
+			}
+			ZEND_HASH_FOREACH_END();
+		}
+
+		zval_ptr_dtor(&holder);
+
+		/* Walk to the previous exception, if any. */
+		ZVAL_UNDEF(&holder);
+		property =
+			zend_read_property_ex(scope, current, ZSTR_KNOWN(ZEND_STR_PREVIOUS), true, &holder);
+
+		if (property != NULL && Z_TYPE_P(property) == IS_OBJECT) {
+			next = Z_OBJ_P(property);
+		}
+
+		/* `next` stays valid: the exception being measured owns the reference. */
+		zval_ptr_dtor(&holder);
+		current = next;
+	}
+
+	return cost;
+}
+
 ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 {
 	zend_object *exception = EG(exception);
 	zend_string *message;
 	luaext_error_ud *error;
 	bool fatal;
+	size_t retained_cost;
+	size_t argument_bytes = 0;
 
 	luaext_error_assert_may_raise(L);
+
+	/*
+	 * One-shot on every path: the count belongs to the callback that just
+	 * failed, so it is taken before the exit-sentinel and NULL branches too.
+	 * A graceful exit (a Fiber destroyed inside a callback) leaves the
+	 * sandbox alive, and a count left behind would be billed to the next,
+	 * unrelated raise.
+	 */
+	{
+		luaext_sandbox *failed_owner = LUAEXT_SB(L);
+
+		if (failed_owner != NULL) {
+			argument_bytes = failed_owner->failed_call_argument_bytes;
+			failed_owner->failed_call_argument_bytes = 0;
+		}
+	}
 
 	/*
 	 * exit() IS A PENDING EXCEPTION THAT IS NOT A THROWABLE.
@@ -516,6 +693,14 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	fatal = !instanceof_function(exception->ce, luaext_ce_runtime_error);
 	message = luaext_error_exception_message(exception);
 
+	/*
+	 * The retained cost needs the uncapped message length, so it is computed
+	 * before the message is released. Fatal exceptions are retained uncharged.
+	 */
+	retained_cost = fatal ? 0
+						  : luaext_error_retained_cost(
+								exception, message != NULL ? ZSTR_LEN(message) : 0, argument_bytes);
+
 	error = luaext_error_push(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal,
 							  message != NULL ? ZSTR_VAL(message) : "",
 							  message != NULL ? ZSTR_LEN(message) : 0);
@@ -527,16 +712,109 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	}
 
 	if (error != NULL) {
+		luaext_sandbox *sandbox = LUAEXT_SB(L);
+		bool retain = false;
+
 		/*
 		 * Retain the object, not its text: this is the whole reason the host
 		 * gets its own exception class back on the other side rather than a
 		 * string that used to be one.
+		 *
+		 * The retention is bounded. A catchable exception is charged against
+		 * the sandbox's memory limit (message, trace arguments, previous
+		 * chain), so a script that keeps many errors alive exhausts its own
+		 * budget rather than the host's. When the charge is refused the error
+		 * degrades to a plain error: the capped message on the userdata, no
+		 * object. Fatal exceptions are retained as before.
 		 */
-		ZVAL_OBJ(&error->php_exception, exception);
-		GC_ADDREF(exception);
+		if (!fatal && sandbox != NULL) {
+			/*
+			 * The persistent copy of the message lives outside the Lua heap and
+			 * outside memory_limit, so it is billed with the exception: header
+			 * plus the capped length. Released in luaext_error_release_payload.
+			 */
+			size_t persistent_cost = _ZSTR_STRUCT_SIZE(ZSTR_LEN(error->message));
+			size_t total_cost = luaext_error_saturating_add(retained_cost, persistent_cost);
 
-		/* From here the error travels as a Lua value. */
-		zend_clear_exception();
+			if (luaext_alloc_charge(sandbox, total_cost)) {
+				error->retained_bytes = total_cost;
+				retain = true;
+			} else {
+				/*
+				 * Degrade: no object, and a short message whose persistent
+				 * copy is charged too. If even that is refused the message
+				 * becomes the interned empty string, which costs nothing, so
+				 * no refused error ever pins uncharged malloc memory.
+				 */
+				zend_string *shortened = error->message;
+
+				if (ZSTR_LEN(shortened) > LUAEXT_ERROR_DEGRADED_MESSAGE_MAX) {
+					shortened =
+						zend_string_init(ZSTR_VAL(shortened), LUAEXT_ERROR_DEGRADED_MESSAGE_MAX, 1);
+					zend_string_release(error->message);
+					error->message = shortened;
+				}
+
+				persistent_cost = _ZSTR_STRUCT_SIZE(ZSTR_LEN(error->message));
+
+				if (luaext_alloc_charge(sandbox, persistent_cost)) {
+					error->retained_bytes = persistent_cost;
+				} else {
+					zend_string_release(error->message);
+					error->message = ZSTR_EMPTY_ALLOC();
+				}
+			}
+		} else {
+			retain = true;
+		}
+
+		if (retain) {
+			ZVAL_OBJ(&error->php_exception, exception);
+			GC_ADDREF(exception);
+
+			/* From here the error travels as a Lua value. */
+			zend_clear_exception();
+		} else {
+			/*
+			 * The object is dropped, and released right here so its memory
+			 * (possibly megabytes of message and trace the budget could not
+			 * afford) is never pinned: deferring it would keep that uncharged
+			 * memory alive until the outermost return from Lua, per raise.
+			 *
+			 * Releasing can run user code -- the exception's own __destruct,
+			 * or one on an object it owns through getPrevious() or a
+			 * property. A destructor that throws would leave EG(exception)
+			 * pending while lua_error() raises a catchable error, so the
+			 * script's next host call would be skipped. Drain whatever the
+			 * release left pending; the failure being raised already reports
+			 * this call as failed, so the destructor's exception is dropped
+			 * with the one it outlived. The drain is bounded so destructors
+			 * that keep throwing cannot loop here forever: past
+			 * LUAEXT_ERROR_DRAIN_LIMIT the next exception is left pending and
+			 * surfaces from the call like any other uncleared host exception.
+			 */
+			zend_clear_exception();
+
+			/*
+			 * A destructor that called exit() leaves PHP's unwind sentinel
+			 * pending. Clearing it would cancel the exit, so the drain stops at
+			 * it and leaves it where it is.
+			 */
+			for (int drain = 0;
+				 EG(exception) != NULL && drain < LUAEXT_ERROR_DRAIN_LIMIT &&
+				 !zend_is_unwind_exit(EG(exception)) && !zend_is_graceful_exit(EG(exception));
+				 drain++) {
+				zend_clear_exception();
+			}
+
+			/* Route it as the exit case above does: a fatal abort, so the script
+			 * cannot pcall its way past the exit the host asked for. */
+			if (EG(exception) != NULL &&
+				(zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)))) {
+				luaext_error_raise(L, LUAEXT_ERR_ABORT, true, "%s",
+								   "the host ended the request from inside a callback");
+			}
+		}
 	}
 
 	/*

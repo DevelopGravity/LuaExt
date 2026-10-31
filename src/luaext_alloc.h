@@ -36,11 +36,20 @@ void *luaext_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize);
  */
 bool luaext_alloc_charge(luaext_sandbox *sandbox, size_t bytes);
 
+/* Whether ZendMM can take `demand` more bytes without tripping PHP's own
+ * memory_limit. Lets host-side work refuse cleanly instead of dying on the
+ * fatal an emalloc past the limit raises. */
+bool luaext_alloc_host_headroom(size_t demand);
+
 /* Release bytes previously charged. Never called with more than is charged. */
 void luaext_alloc_discharge(luaext_sandbox *sandbox, size_t bytes);
 
 /* Live bytes: Lua heap plus host-side charges. */
 size_t luaext_alloc_usage(const luaext_sandbox *sandbox);
+
+/* Growth requests refused so far; compare before and after a call to learn
+ * whether the allocator, rather than some other limit, caused its failure. */
+size_t luaext_alloc_refusals(const luaext_sandbox *sandbox);
 
 /* Highest value luaext_alloc_usage() has reached. */
 size_t luaext_alloc_peak(const luaext_sandbox *sandbox);
