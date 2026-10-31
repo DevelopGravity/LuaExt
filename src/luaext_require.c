@@ -446,6 +446,8 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 
 			if (string_limit != 0 && Z_STRLEN(result) > string_limit) {
 				zval_ptr_dtor(&result);
+				/* The path box goes back before the raise: it is the top slot. */
+				luaext_vfs_anchor_release(L, sandbox, -1);
 				luaext_error_raise(L, LUAEXT_ERR_MODULE, false, "%s",
 								   "That module's source exceeds Limits::$maxStringLength");
 				return -1;
@@ -470,17 +472,19 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 			source = lua_tolstring(L, -2, &source_len);
 			chunk_name = lua_tostring(L, -1);
 
+			/* Both boxes are done with: the name and the source are Lua strings
+			 * now, and the load below can raise on a syntax error. */
+			luaext_vfs_anchor_release(L, sandbox, -4);
+			luaext_vfs_anchor_release(L, sandbox, -3);
+
 			loaded = luaext_require_load(L, sandbox, source, source_len, chunk_name, false);
 
 			if (!loaded) {
 				return -1;
 			}
 
-			/* [box, replybox, source, name, chunk] -> [chunk]. Both boxes are
-			 * released first: removing one from the stack only makes it garbage,
-			 * and its charge would stay until a collection ran its __gc. */
-			luaext_vfs_anchor_release(L, sandbox, -5);
-			luaext_vfs_anchor_release(L, sandbox, -4);
+			/* [box, replybox, source, name, chunk] -> [chunk]. Both boxes were
+			 * released before the load. */
 			lua_remove(L, -5);
 			lua_remove(L, -4);
 			lua_remove(L, -3);

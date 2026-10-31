@@ -1064,6 +1064,9 @@ static int luaext_iolib_open_with_path(lua_State *L, luaext_sandbox *sandbox)
 	zend_string *path;
 	zend_string *refusal = NULL;
 
+	/* Raised before the path box is charged: a raise cannot release it. */
+	luaext_vfs_check_open_request(L, sandbox, mode);
+
 	path = luaext_vfs_path_from_lua(L, sandbox, 1);
 
 	if (path == NULL) {

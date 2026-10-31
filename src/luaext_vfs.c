@@ -839,6 +839,34 @@ zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int
 	return box->held;
 }
 
+void luaext_vfs_path_check(lua_State *L, luaext_sandbox *sandbox, int index)
+{
+	const char *raw;
+	size_t raw_len;
+	char *buffer;
+	size_t out_len = 0;
+	luaext_vfs_path_status status;
+
+	raw = luaL_checklstring(L, index, &raw_len);
+
+	if (raw_len > LUAEXT_VFS_PATH_MAX_INPUT) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
+						   "A path of %zu bytes is longer than this sandbox will canonicalise",
+						   raw_len);
+	}
+
+	buffer = emalloc(raw_len + 2);
+	status = luaext_vfs_path_canonical(raw, raw_len, buffer, raw_len + 2, &out_len,
+									   sandbox->policy.vfs_quota.max_path_length,
+									   sandbox->policy.vfs_quota.max_path_depth);
+	efree(buffer);
+
+	if (status != LUAEXT_VFS_PATH_OK) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "This path cannot be used: %s",
+						   luaext_vfs_path_reason(status));
+	}
+}
+
 void luaext_vfs_note_bytes(luaext_sandbox *sandbox, size_t bytes)
 {
 	sandbox->vfs_bytes += (uint64_t)bytes;
@@ -1381,6 +1409,25 @@ static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 	sandbox->vfs_file_count++;
 
 	return true;
+}
+
+void luaext_vfs_check_open_request(lua_State *L, luaext_sandbox *sandbox, const char *mode)
+{
+	bool readable;
+	bool writable;
+	bool append;
+	bool truncate;
+
+	if (!luaext_vfs_parse_mode(mode, &readable, &writable, &append, &truncate)) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
+						   "\"%s\" is not a file mode; use r, w, a, r+, w+ or a+", mode);
+	}
+
+	/* A write the sandbox may not make is a refusal, not this raise. */
+	if (sandbox->vfs_sweeping && !(writable && !luaext_vfs_writable(sandbox))) {
+		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
+						   "files cannot be opened while the call that owns them is closing");
+	}
 }
 
 bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, const char *mode,

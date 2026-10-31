@@ -258,6 +258,22 @@ bool luaext_vfs_handle_close(lua_State *L, luaext_sandbox *sandbox, luaext_vfs_h
 zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int index);
 
 /*
+ * The catchable verdicts of luaext_vfs_path_from_lua() with no box and no charge:
+ * raises for a non-string, an over-long or an unusable path, otherwise returns.
+ * A caller that holds a charged path box calls this for every LATER argument
+ * first, because a raise cannot release a box and an emergency collection never
+ * runs a finaliser.
+ */
+void luaext_vfs_path_check(lua_State *L, luaext_sandbox *sandbox, int index);
+
+/*
+ * The catchable refusals of luaext_vfs_open() that depend on nothing but the
+ * mode string and the sandbox's state -- an unknown mode, and a sweep in
+ * progress -- raised before any path box is charged.
+ */
+void luaext_vfs_check_open_request(lua_State *L, luaext_sandbox *sandbox, const char *mode);
+
+/*
  * Copy `length` bytes into a zend_string Lua's collector owns, for handing to a
  * backend call as an argument.
  *

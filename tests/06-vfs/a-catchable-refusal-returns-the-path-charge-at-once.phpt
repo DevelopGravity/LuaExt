@@ -1,0 +1,118 @@
+--TEST--
+A catchable error raised after a path was canonicalised leaves no charge on the memory ledger
+--EXTENSIONS--
+luaext
+--INI--
+max_execution_time=30
+--FILE--
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/memory-filesystem.inc';
+
+use DevelopGravity\LuaExt\Capabilities;
+use DevelopGravity\LuaExt\Limits;
+use DevelopGravity\LuaExt\Sandbox;
+use DevelopGravity\LuaExt\SandboxConfig;
+use DevelopGravity\LuaExt\VfsQuota;
+
+// A charged path box was left on the stack under a catchable raise, and only the
+// box's own finaliser returns its charge -- which an emergency collection never
+// runs. About 7.7 KB per refused call stayed on the ledger until a full
+// collection. The collector is stopped here so only an explicit release can
+// return the charge; the ledger may grow by the Lua heap (a few hundred bytes a
+// call), never by the path box. (A refused require also builds a chunk name
+// and an error text of path size in the Lua heap, so its allowance is wider.)
+$segment = str_repeat('a', 150);
+$directory = '/' . implode('/', array_fill(0, 40, $segment));
+
+function run(string $name, string $script, array $files, ?int $stringLimit = null): void
+{
+	global $directory;
+
+	$sandbox = new Sandbox(new SandboxConfig(
+		capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true, require: true, gcControl: true),
+		filesystem: new MemoryFileSystem($files),
+		modulePaths: [$directory . '/?.lua'],
+		limits: new Limits(memoryBytes: 2 * 1024 * 1024, cpuSeconds: null, wallClockSeconds: null, maxStringLength: $stringLimit ?? 0),
+		vfsQuota: new VfsQuota(maxOperations: 0, maxPathLength: 8000, maxPathDepth: 64),
+	));
+
+	$sandbox->registerLibrary('h', ['bytes' => static fn (): int => $sandbox->stats()->memoryBytes]);
+
+	try {
+		echo $name, ': ', var_export($sandbox->eval('local directory = "' . $directory . '"' . "\n" . $script)[0], true), "\n";
+	} catch (Throwable $thrown) {
+		echo $name, ': ', get_class($thrown), ' ', $thrown->getMessage(), "\n";
+	}
+
+	$sandbox->close();
+}
+
+run('rename', <<<'LUA'
+	collectgarbage("stop")
+	local path = directory .. "/a"
+	local before = h.bytes()
+	local refused = 0
+	for i = 1, 100 do
+		if not pcall(os.rename, path, "/../x") then refused = refused + 1 end
+	end
+	local growth = h.bytes() - before
+	return refused .. (growth < 100 * 2000 and " flat" or " grew " .. growth)
+LUA, []);
+
+run('rename-bad-type', <<<'LUA'
+	collectgarbage("stop")
+	local path = directory .. "/a"
+	local before = h.bytes()
+	local refused = 0
+	for i = 1, 100 do
+		if not pcall(os.rename, path, {}) then refused = refused + 1 end
+	end
+	local growth = h.bytes() - before
+	return refused .. (growth < 100 * 2000 and " flat" or " grew " .. growth)
+LUA, []);
+
+run('open', <<<'LUA'
+	collectgarbage("stop")
+	local path = directory .. "/a"
+	local before = h.bytes()
+	local refused = 0
+	for i = 1, 100 do
+		if not pcall(io.open, path, "zz") then refused = refused + 1 end
+	end
+	local growth = h.bytes() - before
+	return refused .. (growth < 100 * 2000 and " flat" or " grew " .. growth)
+LUA, []);
+
+run('require-syntax', <<<'LUA'
+	collectgarbage("stop")
+	local path = directory .. "/a"
+	local before = h.bytes()
+	local refused = 0
+	for i = 1, 100 do
+		if not pcall(require, "m") then refused = refused + 1 end
+	end
+	local growth = h.bytes() - before
+	return refused .. (growth < 1300000 and " flat" or " grew " .. growth)
+LUA, [$directory . '/m.lua' => 'this is ( not lua']);
+
+run('require-too-long', <<<'LUA'
+	collectgarbage("stop")
+	local path = directory .. "/a"
+	local before = h.bytes()
+	local refused = 0
+	for i = 1, 100 do
+		if not pcall(require, "m") then refused = refused + 1 end
+	end
+	local growth = h.bytes() - before
+	return refused .. (growth < 100 * 2000 and " flat" or " grew " .. growth)
+LUA, [$directory . '/m.lua' => 'return ' . str_repeat('1', 9000)], 8500);
+?>
+--EXPECT--
+rename: '100 flat'
+rename-bad-type: '100 flat'
+open: '100 flat'
+require-syntax: '100 flat'
+require-too-long: '100 flat'

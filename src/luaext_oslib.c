@@ -673,6 +673,11 @@ static int luaext_oslib_remove_path(lua_State *L, luaext_sandbox *sandbox)
 
 static int luaext_oslib_rename_paths(lua_State *L, luaext_sandbox *sandbox)
 {
+	/* Both verdicts first: the second path's raise would otherwise strand the
+	 * first path's charged box. */
+	luaext_vfs_path_check(L, sandbox, 1);
+	luaext_vfs_path_check(L, sandbox, 2);
+
 	zend_string *from = luaext_vfs_path_from_lua(L, sandbox, 1);
 	zend_string *to;
 	zend_string *refusal = NULL;
