@@ -447,7 +447,13 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 
 	converted = false;
 
-	if (!interrupted && status == LUA_OK) {
+	/*
+	 * Nothing is converted once a fatal was delivered: the call failed, and a
+	 * result that cannot cross the boundary would otherwise throw ConversionError
+	 * over the latched breach -- letting the script choose the class the host
+	 * sees, and making the host walk its result for nothing.
+	 */
+	if (!latched && !interrupted && status == LUA_OK) {
 		/*
 		 * Conversion happens INSIDE the window. Doing it after leave_lua left the
 		 * host walking an arbitrarily large result with the watchdog disarmed and
