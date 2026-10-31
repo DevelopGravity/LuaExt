@@ -70,8 +70,21 @@ build-debug:
 ##   make -f Makefile.dev test TEST_TIMEOUT=60
 TEST_TIMEOUT ?= 10
 
+## CPU seconds any single test PHP may burn before it ends itself.
+##
+## TEST_TIMEOUT alone does not stop a runaway test. run-tests.php starts each
+## test through `sh -c` and, on a timeout, kills only that shell -- the PHP child
+## carrying the test is reparented and keeps spinning, one leaked core per hung
+## test, until someone notices. max_execution_time is enforced inside that child,
+## so the child stops itself (PHP's hard timeout exits it two seconds later even
+## from inside C code). It counts CPU time, which is what a spinning test burns;
+## three times the wall-clock budget leaves every honest test far below it.
+TEST_CPU_CEILING ?= $(shell echo $$(( $(TEST_TIMEOUT) * 3 )))
+
 test: build
-	TEST_TIMEOUT=$(TEST_TIMEOUT) $(MAKE) -f Makefile test
+	TEST_TIMEOUT=$(TEST_TIMEOUT) \
+	TEST_PHP_ARGS="$(strip $(TEST_PHP_ARGS) -d max_execution_time=$(TEST_CPU_CEILING))" \
+	$(MAKE) -f Makefile test
 
 ## -------------------------------------------------------------------------
 ## check — every gate CI runs, and nothing else.
