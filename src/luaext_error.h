@@ -159,6 +159,23 @@ bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int statu
 void luaext_fatal_clear(luaext_sandbox *sandbox);
 
 /*
+ * A latch scope: the fatal latch belongs to ONE protected call. A nested entry
+ * (in_lua > 0 on the way in) is reached through a host callback while an outer
+ * call may already carry a latched breach, for example from a <close> handler
+ * that calls the host. The outer breach is not the inner call's: delivering it
+ * there would let the host's own catch consume it and the outer script carry
+ * on. Enter moves the outer latch aside, leave drops whatever the inner call
+ * left and restores it. Both are no-ops for an outermost entry.
+ */
+typedef struct {
+	bool nested;
+	luaext_fatal_latch outer;
+} luaext_fatal_scope;
+
+void luaext_fatal_scope_enter(luaext_sandbox *sandbox, luaext_fatal_scope *scope);
+void luaext_fatal_scope_leave(luaext_sandbox *sandbox, luaext_fatal_scope *scope);
+
+/*
  * lua_pcall for a host-side helper that turns a refusal into a PHP exception of
  * its own, or swallows it, instead of letting the script's unwind carry it. The
  * memory hook latches every refused allocation while a call is running, and a

@@ -1627,6 +1627,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, unregister)
 	zend_string *name;
 	lua_State *L;
 	int status;
+	luaext_fatal_scope latch_scope;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 	Z_PARAM_STR(name)
@@ -1663,12 +1664,16 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, unregister)
 
 	lua_pushcfunction(L, luaext_sandbox_clear_global);
 	lua_pushlightuserdata(L, (void *)ZSTR_VAL(name));
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	status = lua_pcall(L, 1, 0, 0);
 
 	if (status != LUA_OK) {
 		luaext_error_throw_from_lua(sandbox, L, status);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		RETURN_THROWS();
 	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	/* Committed only now, and release cannot fail: existence held above. */
 	(void)luaext_sandbox_global_release(sandbox, ZSTR_VAL(name), ZSTR_LEN(name));

@@ -1729,6 +1729,7 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 	if (zend_hash_num_elements(record->static_methods) > 0 || record->constructor != NULL) {
 		lua_State *L = luaext_exec_state(sandbox);
 		int status;
+		luaext_fatal_scope latch_scope;
 
 		/* The running state can be a coroutine with no ambient slack; refuse
 		 * like the sibling registrars rather than trust it. */
@@ -1741,16 +1742,20 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 
 		lua_pushcfunction(L, luaext_proxy_plant_table);
 		lua_pushlightuserdata(L, record);
+		luaext_fatal_scope_enter(sandbox, &latch_scope);
 		status = lua_pcall(L, 1, 0, 0);
 
 		if (status != LUA_OK) {
 			luaext_error_throw_from_lua(sandbox, L, status);
+			luaext_fatal_scope_leave(sandbox, &latch_scope);
 			/* The half-built table is garbage, but the anchor was committed
 			 * and pinned the moment it existed; revoke it with the record. */
 			luaext_proxy_anchor_drop(L, record);
 			luaext_proxy_class_free(record);
 			return false;
 		}
+
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 	}
 
 	record->next = sandbox->proxy_classes;

@@ -1351,6 +1351,27 @@ void luaext_fatal_clear(luaext_sandbox *sandbox)
 	memset(&sandbox->fatal, 0, sizeof(sandbox->fatal));
 }
 
+void luaext_fatal_scope_enter(luaext_sandbox *sandbox, luaext_fatal_scope *scope)
+{
+	scope->nested = sandbox->in_lua > 0;
+
+	if (scope->nested) {
+		scope->outer = sandbox->fatal;
+		memset(&sandbox->fatal, 0, sizeof(sandbox->fatal));
+	}
+}
+
+void luaext_fatal_scope_leave(luaext_sandbox *sandbox, luaext_fatal_scope *scope)
+{
+	if (!scope->nested) {
+		return;
+	}
+
+	/* Whatever the inner call latched and did not deliver ends with it. */
+	luaext_fatal_clear(sandbox);
+	sandbox->fatal = scope->outer;
+}
+
 int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_count,
 						  int result_count)
 {

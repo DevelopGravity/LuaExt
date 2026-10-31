@@ -15,23 +15,23 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 $sandbox = new Sandbox(new SandboxConfig(
-    cacheCompiledChunks: true,
-    limits: new Limits(memoryBytes: 1024 * 1024),
+	cacheCompiledChunks: true,
+	limits: new Limits(memoryBytes: 1024 * 1024),
 ));
 
 $log = [];
 
 $sandbox->registerLibrary('host', [
-    'callback' => function () use ($sandbox, &$log): string {
-        try {
-            (void) $sandbox->eval('return 1 -- ' . str_repeat('c', 1040000), '=inner');
-            $log[] = 'inner returned';
-        } catch (MemoryLimitError $error) {
-            $log[] = 'host caught MemoryLimitError';
-        }
+	'callback' => function () use ($sandbox, &$log): string {
+		try {
+			(void) $sandbox->eval('return 1 -- ' . str_repeat('c', 1040000), '=inner');
+			$log[] = 'inner returned';
+		} catch (MemoryLimitError $error) {
+			$log[] = 'host caught MemoryLimitError';
+		}
 
-        return 'ok';
-    },
+		return 'ok';
+	},
 ]);
 
 // The cache key for the oversized chunk does not fit; the host recovers.
