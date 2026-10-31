@@ -72,6 +72,8 @@ typedef struct {
 	zend_class_entry *scope;	/* called scope for fn calls */
 	const char *label;			/* what messages call this target; NULL = anonymous */
 	int first_arg;				/* first Lua stack index converted as an argument */
+	bool
+		is_constructor; /* bound is marked constructor-failed; the call clears it once it completes */
 } luaext_phpcall_target;
 
 /*

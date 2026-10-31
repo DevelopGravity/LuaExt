@@ -500,7 +500,7 @@ static int luaext_proxy_method_call(lua_State *L)
 	const char *name = lua_tostring(L, lua_upvalueindex(3));
 	luaext_proxy_class *cls;
 	luaext_proxy_ud *self = luaext_proxy_test(LUAEXT_SB(L), L, 1);
-	luaext_phpcall_target target;
+	luaext_phpcall_target target = {0};
 
 	/* Before any read of the record: a saved `obj.method` can outlive the
 	 * registration, and once the record is reclaimed a pointer comparison
@@ -540,7 +540,7 @@ static int luaext_proxy_static_call(lua_State *L)
 	zend_function *method = (zend_function *)lua_touserdata(L, lua_upvalueindex(2));
 	const char *name = lua_tostring(L, lua_upvalueindex(3));
 	luaext_proxy_class *cls;
-	luaext_phpcall_target target;
+	luaext_phpcall_target target = {0};
 
 	/* Before any read of the record: retirement revoked the anchor, and the
 	 * record a stale alias would name may already be reclaimed. */
@@ -586,7 +586,7 @@ static int luaext_proxy_new_call(lua_State *L)
 	const char *name = lua_tostring(L, lua_upvalueindex(2));
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	luaext_proxy_class *cls;
-	luaext_phpcall_target target;
+	luaext_phpcall_target target = {0};
 	luaext_proxy_ud *slot;
 	zend_object *object;
 	zval instance;
@@ -636,6 +636,7 @@ static int luaext_proxy_new_call(lua_State *L)
 	if (EG(exception) != NULL) {
 		/* Init SUCCEEDED, so the zval holds a fresh object this raise would
 		 * strand; the defer queue carries it to the next boundary drain. */
+		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
 		luaext_error_raise_from_exception(L);
 	}
@@ -654,12 +655,17 @@ static int luaext_proxy_new_call(lua_State *L)
 	 * so it outlives the record; retirement only clears its magic.
 	 */
 	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
+		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
 						   "%s cannot run: its registration was withdrawn", name);
 	}
 
 	if (sandbox->closed || sandbox->L == NULL) {
+		/* Effectively unreachable from a script: close() is refused while
+		 * the sandbox is inside Lua. Kept as defence, and marked like every
+		 * other abandoned instantiation so no destructor runs on it. */
+		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
 		luaext_error_raise(L, LUAEXT_ERR_ABORT, true, "%s cannot run: its sandbox is gone", name);
 	}
@@ -683,6 +689,14 @@ static int luaext_proxy_new_call(lua_State *L)
 	target.label = ZSTR_VAL(cls->constructor_lua_name);
 	target.first_arg = 2;
 
+	/* The engine marks an object whose constructor did not complete so its
+	 * destructor never runs. Mark first; the invoke clears the mark itself the
+	 * moment the constructor returns without an exception, so a raise that
+	 * comes after that (an interrupt delivered at the boundary) still leaves a
+	 * healthy object. A throw, a gate refusal or a conversion failure raises
+	 * before the constructor completes and leaves the mark in place. */
+	zend_object_store_ctor_failed(object);
+	target.is_constructor = true;
 	(void)luaext_phpcall_invoke_target(L, &target);
 
 	/* Drop the constructor's nil result; the proxy is the value of `.new`. */
@@ -713,7 +727,7 @@ static const char *luaext_proxy_operand_name(luaext_sandbox *sandbox, lua_State 
 static int luaext_proxy_call_binary(lua_State *L, luaext_proxy_ud *left, zend_function *method,
 									const char *label)
 {
-	luaext_phpcall_target target;
+	luaext_phpcall_target target = {0};
 
 	target.fcc = NULL;
 	target.fn = luaext_proxy_resolve_method(left->object, left->cls, method);
@@ -784,7 +798,7 @@ static int luaext_proxy_unop(lua_State *L)
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	luaext_proxy_class *cls;
 	luaext_proxy_ud *self = luaext_proxy_test(sandbox, L, 1);
-	luaext_phpcall_target target;
+	luaext_phpcall_target target = {0};
 
 	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
@@ -864,7 +878,7 @@ static int luaext_proxy_tostring(lua_State *L)
 		(const luaext_proxy_anchor *)lua_touserdata(L, lua_upvalueindex(1));
 	luaext_proxy_class *cls;
 	luaext_proxy_ud *self = luaext_proxy_test(LUAEXT_SB(L), L, 1);
-	luaext_phpcall_target target;
+	luaext_phpcall_target target = {0};
 
 	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,

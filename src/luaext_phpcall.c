@@ -38,6 +38,7 @@
 #include <string.h>
 
 #include <Zend/zend_attributes.h>
+#include <Zend/zend_closures.h>
 #include <Zend/zend_exceptions.h>
 #include <Zend/zend_smart_str.h>
 
@@ -221,7 +222,7 @@ static int luaext_phpcall_push_result(lua_State *L)
 typedef enum {
 	LUAEXT_PHPCALL_ARGS_OK,
 	LUAEXT_PHPCALL_ARGS_MISMATCH,  /* message formatted; raise after cleanup */
-	LUAEXT_PHPCALL_ARGS_EXCEPTION, /* a check ran PHP that threw; EG(exception) rules */
+	LUAEXT_PHPCALL_ARGS_EXCEPTION, /* defensive: exception already pending; never produced here */
 } luaext_phpcall_args_verdict;
 
 /*
@@ -387,11 +388,17 @@ static bool luaext_phpcall_object_matches(const zend_function *fn, const zend_ty
  * converted in place; the result is a non-refcounted double, so a LATER
  * argument refusing strands nothing).
  *
- * `ran_php` reports that zend_is_callable ran — the one branch that can
- * autoload and reach user error handlers; the caller re-checks EG(exception).
+ * The `callable` member of a type admits only a LuaFunction object (the one
+ * callable a script can supply) or, defensively, a Closure -- a script cannot
+ * pass a Closure today, as it fails to convert to Lua. Pure C, no PHP runs
+ * here. A Lua string or table is never resolved as a callable, however PHP
+ * would read it ("shell_exec", {"Class", "method"}): the script must not be
+ * able to name a host function and have it called. A union that also lists
+ * `string` / `array` still takes that text or table through the declared
+ * member, which ZEND_TYPE_CONTAINS_CODE settles in the caller before this
+ * runs -- the host that wrote `string` asked for the data.
  */
-static bool luaext_phpcall_arg_matches(const zend_function *fn, const zend_type *type, zval *arg,
-									   bool *ran_php)
+static bool luaext_phpcall_arg_matches(const zend_function *fn, const zend_type *type, zval *arg)
 {
 	uint32_t mask = ZEND_TYPE_FULL_MASK(*type);
 
@@ -400,24 +407,10 @@ static bool luaext_phpcall_arg_matches(const zend_function *fn, const zend_type 
 			return true;
 		}
 
-		/* IS_CALLABLE_SUPPRESS_DEPRECATIONS because this is a CHECK, not a
-		 * call: the engine's own arg verification suppresses them too, and the
-		 * dispatch that follows will surface any deprecation exactly once. */
-		if ((mask & MAY_BE_CALLABLE) != 0) {
-			*ran_php = true;
-			return zend_is_callable(arg, IS_CALLABLE_SUPPRESS_DEPRECATIONS, NULL);
-		}
-
-		return false;
-	}
-
-	if ((mask & MAY_BE_CALLABLE) != 0 &&
-		(Z_TYPE_P(arg) == IS_STRING || Z_TYPE_P(arg) == IS_ARRAY)) {
-		*ran_php = true;
-
-		if (zend_is_callable(arg, IS_CALLABLE_SUPPRESS_DEPRECATIONS, NULL)) {
-			return true;
-		}
+		/* The Closure branch is defensive: a script cannot supply one. */
+		return (mask & MAY_BE_CALLABLE) != 0 &&
+			   (instanceof_function(Z_OBJCE_P(arg), zend_ce_closure) ||
+				instanceof_function(Z_OBJCE_P(arg), luaext_ce_lua_function));
 	}
 
 	return zend_verify_scalar_type_hint(mask, arg, true, false);
@@ -441,9 +434,8 @@ static const char *luaext_phpcall_arg_name(const zend_function *fn, const zend_a
 /*
  * Arity and per-argument types for the call about to be made. On MISMATCH the
  * refusal is formatted into `message` and raised by the caller once the frame
- * owns nothing; nothing here raises. Runs no user PHP except the callable
- * check, whose thrown exception becomes the EXCEPTION verdict and routes
- * through the boundary's ordinary exception path.
+ * owns nothing; nothing here raises. Pure C: no user PHP runs, and the
+ * EXCEPTION verdict is never returned from here.
  */
 static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcall_target *target,
 															 zval *params, uint32_t argc,
@@ -486,7 +478,6 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 	for (index = 0; index < argc; index++) {
 		/* Surplus args of a variadic callee validate against its slot. */
 		const zend_arg_info *info = &fn->common.arg_info[index < declared ? index : declared];
-		bool ran_php = false;
 
 		/* Only a hard by-ref parameter cannot cross. Prefer-ref (array_multisort's
 		 * arrays, sort's array) accepts a plain value, which is exactly what
@@ -505,12 +496,8 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 			continue;
 		}
 
-		if (luaext_phpcall_arg_matches(fn, &info->type, &params[index], &ran_php)) {
+		if (luaext_phpcall_arg_matches(fn, &info->type, &params[index])) {
 			continue;
-		}
-
-		if (ran_php && EG(exception) != NULL) {
-			return LUAEXT_PHPCALL_ARGS_EXCEPTION;
 		}
 
 		{
@@ -518,9 +505,16 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 			 * names its class the way the engine's own TypeError would. */
 			zend_string *expected = luaext_phpcall_type_string(fn, info->type);
 
-			snprintf(message, message_size, "%s: argument #%u ($%s) must be of type %s, %s given",
+			bool named_callable =
+				(ZEND_TYPE_FULL_MASK(info->type) & MAY_BE_CALLABLE) != 0 &&
+				(Z_TYPE(params[index]) == IS_STRING || Z_TYPE(params[index]) == IS_ARRAY);
+
+			snprintf(message, message_size, "%s: argument #%u ($%s) must be of type %s, %s given%s",
 					 label, (unsigned int)(index + 1), luaext_phpcall_arg_name(fn, info),
-					 ZSTR_VAL(expected), zend_zval_value_name(&params[index]));
+					 ZSTR_VAL(expected), zend_zval_value_name(&params[index]),
+					 named_callable ? " (a Lua string or table never satisfies callable; pass a "
+									  "function)"
+									: "");
 			zend_string_release(expected);
 		}
 
@@ -657,12 +651,10 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		bool gate_paused = false;
 
 		/*
-		 * The gate's callable check is the one branch that can run host PHP —
-		 * an autoloader, an error handler — and that work is the host's, not
-		 * the script's: the same in_php frame and billHostTime pause the
-		 * dispatch below applies. Without this, a slow autoloader fired by the
-		 * check was charged to the script's clocks, on a call that might then
-		 * never even be made.
+		 * The gate runs no host PHP today: the callable check is pure C and
+		 * class-name resolution never autoloads. The in_php frame and
+		 * billHostTime pause are kept only as cheap defence, in case a future
+		 * check does run PHP, and to match the dispatch below.
 		 */
 		sandbox->in_php++;
 
@@ -676,10 +668,10 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		sandbox->in_php--;
 
 		/*
-		 * The check's own PHP can throw and still answer "callable" — a user
-		 * error handler, most easily. The engine refuses to run anything with
-		 * an exception pending, so that crossing will never happen and must
-		 * not be billed as one.
+		 * Defensive: the gate runs no PHP today, so it cannot raise. Should an
+		 * exception ever be pending anyway (a future check that runs PHP), the
+		 * engine refuses to run anything with one pending, so that crossing
+		 * will never happen and must not be billed as one.
 		 */
 		if (verdict == LUAEXT_PHPCALL_ARGS_OK && EG(exception) != NULL) {
 			verdict = LUAEXT_PHPCALL_ARGS_EXCEPTION;
@@ -735,6 +727,14 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		} else {
 			zend_call_known_function(target->fn, target->bound, target->scope, &result,
 									 (uint32_t)argc, params, NULL);
+
+			/* The constructor has completed the moment the engine call returns
+			 * without an exception, so the object is healthy from here: every
+			 * later raise (interrupt delivery, the boundary check) happens to
+			 * a fully built object that must still destruct. */
+			if (target->is_constructor && EG(exception) == NULL) {
+				GC_DEL_FLAGS(target->bound, IS_OBJ_DESTRUCTOR_CALLED);
+			}
 		}
 
 		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
@@ -872,8 +872,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		luaext_error_raise_from_exception(L);
 	}
 
-	/* After the exception routing on purpose: a real exception (including one
-	 * the callable check's autoload threw) outranks the gate's message. */
+	/* After the exception routing on purpose: a real exception outranks the gate's message. */
 	if (verdict == LUAEXT_PHPCALL_ARGS_MISMATCH) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false, "%s", gate_message);
 	}
@@ -901,7 +900,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 static int luaext_phpcall_invoke(lua_State *L)
 {
 	luaext_phpcall_ud *slot = (luaext_phpcall_ud *)lua_touserdata(L, lua_upvalueindex(1));
-	luaext_phpcall_target target;
+	luaext_phpcall_target target = {0};
 
 	/* Only read out of the storage once the storage has been vouched for: a
 	 * userdata that is not ours has no name field to read. */
