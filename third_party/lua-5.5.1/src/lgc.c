@@ -1013,11 +1013,18 @@ static void GCTM (lua_State *L) {
       ** can allocate, and this runs inside the collector. One relaxed load
       ** answers the question with no interpreter involvement at all.
       **
+      ** A latched breach counts too. A finalizer whose error was dropped
+      ** would let the script learn policy from whether the code after the
+      ** sweep ran (a capability probe by finalizer). The latch is read
+      ** through a hook for the same reason the flag is: no stack calls here.
+      **
       ** 'errorJmp' is checked because luaD_throw with no handler aborts the
       ** process. The one path here without a handler is the finalizer sweep
       ** inside lua_close() -- entered with the interrupt flag deliberately
       ** RAISED (see luaext_timers_detach), so this test alone is what keeps
       ** close-time finalizers on upstream's warning path. Never remove it.
+      ** The closed-sandbox test inside luaext_fatal_pending() keeps the
+      ** latch from reaching teardown by the other door.
       **
       ** Note what is NOT restored on this path: g->gcstp and L->allowhook
       ** already were, three lines up. What the throw does abandon is the
@@ -1026,8 +1033,10 @@ static void GCTM (lua_State *L) {
       ** and run in a later step.
       */
       luaext_irq *luaext_q = LUAEXT_IRQ(L);
-      if (luaext_q != NULL && L->errorJmp != NULL &&
-          atomic_load_explicit(&luaext_q->interrupted, memory_order_relaxed)) {
+      if (L->errorJmp != NULL &&
+          ((luaext_q != NULL &&
+            atomic_load_explicit(&luaext_q->interrupted, memory_order_relaxed)) ||
+           luaext_fatal_pending(L))) {
         atomic_thread_fence(memory_order_acquire);
         luaD_throw(L, status);  /* propagate instead of warning */
       }

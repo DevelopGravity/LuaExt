@@ -1,0 +1,99 @@
+Subject: latch a refused allocation and stop a finalizer swallowing a breach
+
+Two hooks, both behind LUAEXT_LUA_HOOKS, so a build without it is
+byte-identical to stock upstream Lua.
+
+'luaD_throw' tells the extension when it is throwing LUA_ERRMEM. Lua
+raises a refused allocation itself, with its own preallocated message,
+and 'luaM_error' is the only place it does so (the shrinking paths
+return NULL without throwing, and the emergency collection runs before
+the throw). Nothing the extension produced is in flight, so there is no
+marker to recognise once a '__close' handler's error has replaced the
+value; the sandbox records the breach instead. The hook allocates
+nothing, calls no Lua API and cannot raise, and it is idempotent, so the
+re-throw onto the main thread is harmless.
+
+'GCTM' extends 0008: a finalizer's error propagates, instead of
+becoming a warning, when a breach is latched as well as when the
+interrupt flag is raised. A finalizer whose breach was dropped would let
+a script learn policy from whether the code after the sweep ran. The
+'errorJmp' test is kept, and the extension's test declines once the
+sandbox is closed, so lua_close() stays on upstream's warning path.
+
+diff --color -Naur a/src/ldo.c b/src/ldo.c
+--- a/src/ldo.c	2026-10-30 19:05:53
++++ b/src/ldo.c	2026-10-30 19:05:53
+@@ -123,6 +123,18 @@
+ 
+ 
+ l_noret luaD_throw (lua_State *L, TStatus errcode) {
++#if LUAEXT_LUA_HOOKS
++  /*
++  ** A refused allocation reaches here as LUA_ERRMEM carrying Lua's own
++  ** preallocated message, never a value the extension produced, so there is
++  ** nothing at a protected boundary to recognise it by once a '__close'
++  ** handler's error has replaced it. Latch it on the sandbox now, for the
++  ** boundaries to read. The hook allocates nothing and cannot raise, and it
++  ** is idempotent, so the re-throw to the main thread below is harmless.
++  */
++  if (errcode == LUA_ERRMEM)
++    luaext_note_memory_error(L);
++#endif
+   if (L->errorJmp) {  /* thread has an error handler? */
+     L->errorJmp->status = errcode;  /* set status */
+     LUAI_THROW(L, L->errorJmp);  /* jump to it */
+diff --color -Naur a/src/lgc.c b/src/lgc.c
+--- a/src/lgc.c	2026-10-30 19:05:53
++++ b/src/lgc.c	2026-10-30 19:05:53
+@@ -1013,11 +1013,18 @@
+       ** can allocate, and this runs inside the collector. One relaxed load
+       ** answers the question with no interpreter involvement at all.
+       **
++      ** A latched breach counts too. A finalizer whose error was dropped
++      ** would let the script learn policy from whether the code after the
++      ** sweep ran (a capability probe by finalizer). The latch is read
++      ** through a hook for the same reason the flag is: no stack calls here.
++      **
+       ** 'errorJmp' is checked because luaD_throw with no handler aborts the
+       ** process. The one path here without a handler is the finalizer sweep
+       ** inside lua_close() -- entered with the interrupt flag deliberately
+       ** RAISED (see luaext_timers_detach), so this test alone is what keeps
+       ** close-time finalizers on upstream's warning path. Never remove it.
++      ** The closed-sandbox test inside luaext_fatal_pending() keeps the
++      ** latch from reaching teardown by the other door.
+       **
+       ** Note what is NOT restored on this path: g->gcstp and L->allowhook
+       ** already were, three lines up. What the throw does abandon is the
+@@ -1026,8 +1033,10 @@
+       ** and run in a later step.
+       */
+       luaext_irq *luaext_q = LUAEXT_IRQ(L);
+-      if (luaext_q != NULL && L->errorJmp != NULL &&
+-          atomic_load_explicit(&luaext_q->interrupted, memory_order_relaxed)) {
++      if (L->errorJmp != NULL &&
++          ((luaext_q != NULL &&
++            atomic_load_explicit(&luaext_q->interrupted, memory_order_relaxed)) ||
++           luaext_fatal_pending(L))) {
+         atomic_thread_fence(memory_order_acquire);
+         luaD_throw(L, status);  /* propagate instead of warning */
+       }
+diff --color -Naur a/src/luaext_lua_hooks.h b/src/luaext_lua_hooks.h
+--- a/src/luaext_lua_hooks.h	2026-10-30 19:05:53
++++ b/src/luaext_lua_hooks.h	2026-10-30 19:05:53
+@@ -41,6 +41,16 @@
+    the Lua heap and any fallback string it pushes is shorter than
+    LUAI_MAXSHORTLEN, so the raise cannot re-enter the gate that called it. */
+ extern void luaext_raise_string_too_long(struct lua_State *L, size_t len);
++/* Latches LUA_ERRMEM on the sandbox as the call's first fatal breach. Defined
++   by the extension (src/luaext_error.c). 'ldo.c' calls it from luaD_throw:
++   Lua raises a refused allocation itself, so this is the only place it can be
++   seen. Allocates nothing, calls no Lua API and never raises. */
++extern void luaext_note_memory_error(struct lua_State *L);
++/* Non-zero when a fatal breach is latched on the sandbox. Defined by the
++   extension (src/luaext_error.c). 'lgc.c' asks in GCTM so that a finalizer's
++   error propagates instead of becoming a warning. Allocates nothing and never
++   raises. */
++extern int luaext_fatal_pending(struct lua_State *L);
+ #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
+ /* The hot-path load is relaxed: it only answers "is anything pending?", and
+    costs nothing when nothing is. Ordering is established on the slow path

@@ -141,10 +141,10 @@ void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int stat
  * breach look like anything else. See luaext_fatal_latch.
  *
  * luaext_fatal_pending() allocates nothing and raises nothing, so it is safe
- * wherever a boundary must decide whether a failure is fatal. The int return is
- * deliberate: the vendored tree's C-only hook header declares it too.
+ * wherever a boundary must decide whether a failure is fatal. It is declared in
+ * the vendored hook header, which this file sees through luaext_types.h, because
+ * the collector asks it too.
  */
-int luaext_fatal_pending(lua_State *L);
 
 /*
  * Throw the latched breach to the host as its original class (the retained

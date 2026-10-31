@@ -1301,6 +1301,34 @@ int luaext_fatal_pending(lua_State *L)
 	return sandbox != NULL && !sandbox->closed && sandbox->fatal.set;
 }
 
+/*
+ * Lua raises LUA_ERRMEM itself, from luaM_error, and nowhere else (the shrink
+ * paths return NULL without throwing, and the emergency collection runs before
+ * the throw), so luaD_throw is the one place a refused allocation can be seen.
+ * The extension never produces that error value, so there is nothing to latch
+ * from: record the kind alone.
+ *
+ * No marker is built here. Building one needs the memory that was just
+ * refused, which is the reason this allocates nothing, calls no Lua API and
+ * cannot raise. Delivery supplies the message. Idempotent, so the re-throw
+ * luaD_throw makes onto the main thread is harmless.
+ */
+void luaext_note_memory_error(lua_State *L)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+	if (sandbox == NULL || sandbox->closed || sandbox->in_lua <= 0 || sandbox->fatal.set) {
+		return;
+	}
+
+	sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
+	sandbox->fatal.error.kind = LUAEXT_ERR_MEMORY;
+	sandbox->fatal.error.fatal = true;
+	sandbox->fatal.error.message = NULL;
+	ZVAL_UNDEF(&sandbox->fatal.error.php_exception);
+	sandbox->fatal.set = true;
+}
+
 void luaext_fatal_clear(luaext_sandbox *sandbox)
 {
 	if (!sandbox->fatal.set) {
