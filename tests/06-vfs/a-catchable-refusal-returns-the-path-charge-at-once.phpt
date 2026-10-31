@@ -112,6 +112,73 @@ run('require-too-long', <<<'LUA'
 	return refused .. (growth < 100 * 2000 and " flat" or " grew " .. growth)
 LUA, [$directory . '/m.lua' => 'return ' . str_repeat('1', 9000)], 8500);
 
+// io.lines checked its format count after the path box was charged.
+run('lines-too-many-formats', <<<'LUA'
+	collectgarbage("stop")
+	local path = directory .. "/a"
+	local formats = {}
+	for i = 1, 300 do formats[i] = "l" end
+	local before = h.bytes()
+	local refused = 0
+	for i = 1, 100 do
+		if not pcall(io.lines, path, table.unpack(formats)) then refused = refused + 1 end
+	end
+	local growth = h.bytes() - before
+	return refused .. (growth < 100 * 2000 and " flat" or " grew " .. growth)
+LUA, [$directory . '/a' => 'x']);
+
+// A backend that throws RuntimeError is catchable by the script, and raised
+// past the wrapper that releases the path boxes.
+final class ThrowingFileSystem implements FileSystem
+{
+	public function read(string $path): string { return ''; }
+
+	public function write(string $path, string $contents): void {}
+
+	/** @return list<string> */
+	public function list(string $path): array { return []; }
+
+	public function exists(string $path): bool
+	{
+		throw new DevelopGravity\LuaExt\Exception\RuntimeError('backend down');
+	}
+
+	public function stat(string $path): ?FileStat
+	{
+		throw new DevelopGravity\LuaExt\Exception\RuntimeError('backend down');
+	}
+
+	public function delete(string $path): void
+	{
+		throw new DevelopGravity\LuaExt\Exception\RuntimeError('backend down');
+	}
+
+	public function rename(string $from, string $to): void
+	{
+		throw new DevelopGravity\LuaExt\Exception\RuntimeError('backend down');
+	}
+}
+
+foreach (['open' => 'io.open(path, "r")', 'remove' => 'os.remove(path)', 'rename' => 'os.rename(path, other)'] as $name => $call) {
+	$sandbox = new Sandbox(new SandboxConfig(
+		capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true, gcControl: true),
+		filesystem: new ThrowingFileSystem(),
+		limits: new Limits(memoryBytes: 2 * 1024 * 1024, cpuSeconds: null, wallClockSeconds: null),
+		vfsQuota: new VfsQuota(maxOperations: 0, maxPathLength: 8000, maxPathDepth: 64),
+	));
+	$sandbox->registerLibrary('h', ['bytes' => static fn (): int => $sandbox->stats()->memoryBytes]);
+	echo 'backend-throws-', $name, ': ', var_export($sandbox->eval('local directory = "' . $directory . '"' . "\n" . <<<LUA
+		collectgarbage("stop")
+		local path = directory .. "/a"
+		local other = directory .. "/b"
+		local before = h.bytes()
+		for i = 1, 100 do pcall(function() return $call end) end
+		local growth = h.bytes() - before
+		return growth < 100 * 2000 and "flat" or "grew " .. growth
+LUA)[0], true), "\n";
+	$sandbox->close();
+}
+
 // io.lines opened its file after canonicalising the path, so the sweep refusal
 // ("files cannot be opened while the call that owns them is closing") skipped
 // the release. The backend's write() re-enters the sandbox during the call-end
@@ -176,4 +243,8 @@ rename-bad-type: '100 flat'
 open: '100 flat'
 require-syntax: '100 flat'
 require-too-long: '100 flat'
+lines-too-many-formats: '100 flat'
+backend-throws-open: 'flat'
+backend-throws-remove: 'flat'
+backend-throws-rename: 'flat'
 lines-during-sweep: '100 flat'

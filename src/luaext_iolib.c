@@ -1058,7 +1058,7 @@ static int luaext_iolib_file_tostring(lua_State *L)
  * io.open, io.lines, io.close
  * ---------------------------------------------------------------------- */
 
-static int luaext_iolib_open_with_path(lua_State *L, luaext_sandbox *sandbox)
+static int luaext_iolib_open_with_path(lua_State *L, luaext_sandbox *sandbox, int box_index)
 {
 	const char *mode = luaL_optstring(L, 2, "r");
 	zend_string *path;
@@ -1080,7 +1080,15 @@ static int luaext_iolib_open_with_path(lua_State *L, luaext_sandbox *sandbox)
 	 * whatever this frame is holding.
 	 */
 	if (!luaext_vfs_open(L, sandbox, path, mode, &refusal)) {
-		return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);
+		if (refusal != NULL) {
+			return luaext_iolib_refused(L, refusal);
+		}
+
+		/* A backend exception is raised, and RuntimeError is catchable: the box
+		 * goes back first, since the wrapper's release is past the longjmp. */
+		luaext_vfs_anchor_release(L, sandbox, box_index);
+
+		return luaext_iolib_failed(L);
 	}
 
 	return 1;
@@ -1091,7 +1099,7 @@ static int luaext_iolib_open(lua_State *L)
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	/* The path box lands directly above the caller's arguments. */
 	int box_index = lua_gettop(L) + 1;
-	int produced = luaext_iolib_open_with_path(L, sandbox);
+	int produced = luaext_iolib_open_with_path(L, sandbox, box_index);
 
 	/* Returned with the box below the results: its charge goes back now, not at
 	 * the next full collection, which an emergency one never is. The handle took
@@ -1249,7 +1257,9 @@ static int luaext_iolib_lines(lua_State *L)
 	 * only identifiable from here. */
 	int last_format = lua_gettop(L);
 
-	/* Every catchable raise happens before the path box exists. */
+	/* Every catchable raise happens before the path box exists, the format count
+	 * included: push_lines_iter's own check would run after the box is charged. */
+	luaL_argcheck(L, last_format - 1 <= LUAEXT_IOLIB_MAX_LINE_FORMATS, 2, "too many formats");
 	luaext_vfs_check_open_request(L, sandbox, "r");
 
 	path = luaext_vfs_path_from_lua(L, sandbox, 1);

@@ -619,7 +619,21 @@ static int luaext_oslib_difftime(lua_State *L)
  * modify the store, and read access must not imply the ability to delete.
  * ---------------------------------------------------------------------- */
 
-static int luaext_oslib_remove_path(lua_State *L, luaext_sandbox *sandbox)
+/* A backend exception raises past the wrappers that release the path boxes, and
+ * RuntimeError is catchable, so the boxes go back before the raise. */
+static int luaext_oslib_fail_releasing(lua_State *L, luaext_sandbox *sandbox, int box_index,
+									   int box_count)
+{
+	int offset;
+
+	for (offset = 0; offset < box_count; offset++) {
+		luaext_vfs_anchor_release(L, sandbox, box_index + offset);
+	}
+
+	return luaext_vfs_failed(L);
+}
+
+static int luaext_oslib_remove_path(lua_State *L, luaext_sandbox *sandbox, int box_index)
 {
 	zend_string *path = luaext_vfs_path_from_lua(L, sandbox, 1);
 	zend_string *refusal = NULL;
@@ -634,7 +648,7 @@ static int luaext_oslib_remove_path(lua_State *L, luaext_sandbox *sandbox)
 	/* Asked first, uncharged: only a delete that removed a file gives a
 	 * maxFiles slot back, and delete() of a missing path may succeed quietly. */
 	if (!luaext_vfs_probe_file(L, sandbox, path, &was_file)) {
-		return luaext_vfs_failed(L);
+		return luaext_oslib_fail_releasing(L, sandbox, box_index, 1);
 	}
 
 	/* Borrowed from a box on the stack, so this frame owns nothing across a call
@@ -644,7 +658,7 @@ static int luaext_oslib_remove_path(lua_State *L, luaext_sandbox *sandbox)
 
 	if (luaext_vfs_call(L, sandbox, "delete", 1, args, &result, &refusal) != LUAEXT_VFS_OK) {
 		if (refusal == NULL) {
-			return luaext_vfs_failed(L);
+			return luaext_oslib_fail_releasing(L, sandbox, box_index, 1);
 		}
 
 		/* Adopted before the push: lua_pushlstring can raise LUA_ERRMEM, and a
@@ -671,7 +685,7 @@ static int luaext_oslib_remove_path(lua_State *L, luaext_sandbox *sandbox)
 	return 1;
 }
 
-static int luaext_oslib_rename_paths(lua_State *L, luaext_sandbox *sandbox)
+static int luaext_oslib_rename_paths(lua_State *L, luaext_sandbox *sandbox, int box_index)
 {
 	/* Both verdicts first: the second path's raise would otherwise strand the
 	 * first path's charged box. */
@@ -703,7 +717,7 @@ static int luaext_oslib_rename_paths(lua_State *L, luaext_sandbox *sandbox)
 	 * source frees none. */
 	if (!luaext_vfs_probe_file(L, sandbox, from, &from_was_file) ||
 		!luaext_vfs_probe_file(L, sandbox, to, &to_was_file)) {
-		return luaext_vfs_failed(L);
+		return luaext_oslib_fail_releasing(L, sandbox, box_index, 2);
 	}
 
 	ZVAL_STR(&args[0], from);
@@ -711,7 +725,7 @@ static int luaext_oslib_rename_paths(lua_State *L, luaext_sandbox *sandbox)
 
 	if (luaext_vfs_call(L, sandbox, "rename", 2, args, &result, &refusal) != LUAEXT_VFS_OK) {
 		if (refusal == NULL) {
-			return luaext_vfs_failed(L);
+			return luaext_oslib_fail_releasing(L, sandbox, box_index, 2);
 		}
 
 		/* Same adoption as os.remove's refusal, for the same longjmp. */
@@ -739,7 +753,7 @@ static int luaext_oslib_rename_paths(lua_State *L, luaext_sandbox *sandbox)
 		bool from_still_there = false;
 
 		if (!luaext_vfs_probe_file(L, sandbox, from, &from_still_there)) {
-			return luaext_vfs_failed(L);
+			return luaext_oslib_fail_releasing(L, sandbox, box_index, 2);
 		}
 
 		if (!from_still_there) {
@@ -759,7 +773,7 @@ static int luaext_oslib_remove(lua_State *L)
 {
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	int box_index = lua_gettop(L) + 1;
-	int produced = luaext_oslib_remove_path(L, sandbox);
+	int produced = luaext_oslib_remove_path(L, sandbox, box_index);
 
 	luaext_vfs_anchor_release(L, sandbox, box_index);
 
@@ -770,7 +784,7 @@ static int luaext_oslib_rename(lua_State *L)
 {
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	int box_index = lua_gettop(L) + 1;
-	int produced = luaext_oslib_rename_paths(L, sandbox);
+	int produced = luaext_oslib_rename_paths(L, sandbox, box_index);
 
 	luaext_vfs_anchor_release(L, sandbox, box_index);
 	luaext_vfs_anchor_release(L, sandbox, box_index + 1);
