@@ -508,20 +508,24 @@ static size_t luaext_error_saturating_add(size_t left, size_t right)
 
 /*
  * What keeping `exception` alive on an error value costs the host: a fixed
- * object overhead, the message, `argument_bytes` (the exact cost the converter
- * billed for the failed callback's own arguments, which the trace pins and
- * which are discharged as the call unwinds), the top level of the argument
+ * object overhead, the message, the top level of the argument
  * values in at most LUAEXT_ERROR_RETAINED_TRACE_FRAMES frames (host frames
  * below the sandbox are not the script's to drive, so they are not walked
  * deeply), and the messages along getPrevious() for a bounded number of links.
+ *
+ * `argument_bytes` is the exact cost the converter billed for the failed
+ * callback's own arguments, discharged as the call unwinds. It describes the
+ * same values the head trace's first frame (the callback's) holds, so it
+ * replaces that frame's shallow walk when larger rather than adding to it, and
+ * only when that frame really carries an `args` key: under
+ * zend.exception_ignore_args=1 the trace pins nothing and nothing is charged.
  * An estimate that errs low is acceptable; one a script can drive unbounded
  * is not, so every walk here has a fixed ceiling and the sums saturate.
  */
 static size_t luaext_error_retained_cost(zend_object *exception, size_t message_len,
 										 size_t argument_bytes)
 {
-	size_t cost = luaext_error_saturating_add(
-		luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, message_len), argument_bytes);
+	size_t cost = luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, message_len);
 	zend_object *current = exception;
 
 	for (int link = 0; current != NULL && link <= LUAEXT_ERROR_RETAINED_PREVIOUS_LINKS; link++) {
@@ -575,20 +579,29 @@ static size_t luaext_error_retained_cost(zend_object *exception, size_t message_
 				}
 
 				zval *argument;
+				size_t frame_cost = 0;
 
 				ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(arguments), argument)
 				{
-					cost = luaext_error_saturating_add(cost, LUAEXT_ERROR_RETAINED_ARG_ELEMENT);
+					frame_cost =
+						luaext_error_saturating_add(frame_cost, LUAEXT_ERROR_RETAINED_ARG_ELEMENT);
 
 					if (Z_TYPE_P(argument) == IS_STRING) {
-						cost = luaext_error_saturating_add(cost, Z_STRLEN_P(argument));
+						frame_cost = luaext_error_saturating_add(frame_cost, Z_STRLEN_P(argument));
 					} else if (Z_TYPE_P(argument) == IS_ARRAY) {
-						cost = luaext_error_saturating_add(
-							cost,
+						frame_cost = luaext_error_saturating_add(
+							frame_cost,
 							(size_t)zend_hash_num_elements(Z_ARRVAL_P(argument)) * sizeof(Bucket));
 					}
 				}
 				ZEND_HASH_FOREACH_END();
+
+				/* The callback's own frame: charge its arguments once. */
+				if (link == 0 && frames == 1 && argument_bytes > frame_cost) {
+					frame_cost = argument_bytes;
+				}
+
+				cost = luaext_error_saturating_add(cost, frame_cost);
 			}
 			ZEND_HASH_FOREACH_END();
 		}
