@@ -676,7 +676,18 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
 								   const luaext_convert_step *step)
 {
 	if (ctx->bill && bytes != 0) {
-		if (bytes <= ctx->reserve) {
+		bool affordable = true;
+
+		/*
+		 * The sandbox's ceiling is not the only one. With no memoryBytes (or one
+		 * above PHP's memory_limit) the charge below never refuses, and the walk
+		 * would run into the engine's own limit, which is an uncatchable fatal.
+		 * Asked first and measured against what ZendMM really holds, so a
+		 * refusal here has charged nothing and has nothing to hand back.
+		 */
+		if (!luaext_alloc_host_headroom(bytes)) {
+			affordable = false;
+		} else if (bytes <= ctx->reserve) {
 			/* Already paid for by an earlier block charge. */
 			ctx->reserve -= bytes;
 		} else {
@@ -697,22 +708,26 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes,
 				/* Only the shortfall was charged: the held reserve is spent. */
 				ctx->reserve = 0;
 			} else {
-				/*
-				 * MemoryLimitError, not ConversionError: the value is perfectly
-				 * convertible and the sandbox simply cannot afford it. Reporting
-				 * it as a conversion problem would send a host looking for a
-				 * type bug.
-				 */
-				char path[LUAEXT_CONVERT_PATH_MAX];
-
-				luaext_convert_render_path(ctx->root, step, path, sizeof(path));
-				zend_throw_exception_ex(
-					luaext_ce_memory_limit_error, 0,
-					"Converting %s for the host would need %zu more byte(s) than the "
-					"sandbox's memory limit allows",
-					path, bytes);
-				return false;
+				affordable = false;
 			}
+		}
+
+		if (!affordable) {
+			/*
+			 * MemoryLimitError, not ConversionError: the value is perfectly
+			 * convertible and the sandbox (or the host's memory_limit) simply
+			 * cannot afford it. Reporting it as a conversion problem would send
+			 * a host looking for a type bug.
+			 */
+			char path[LUAEXT_CONVERT_PATH_MAX];
+
+			luaext_convert_render_path(ctx->root, step, path, sizeof(path));
+			zend_throw_exception_ex(
+				luaext_ce_memory_limit_error, 0,
+				"Converting %s for the host would need %zu more byte(s) than the "
+				"sandbox's memory limit allows",
+				path, bytes);
+			return false;
 		}
 	}
 

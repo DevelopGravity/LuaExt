@@ -210,7 +210,7 @@ static zend_always_inline bool luaext_alloc_fits(size_t live, size_t limit, size
  * the new one is charged in full on top of a usage figure that still counts
  * the old.
  */
-static bool luaext_alloc_zend_mm_headroom(size_t demand)
+bool luaext_alloc_host_headroom(size_t demand)
 {
 	const size_t chunk_margin = (size_t)2 * 1024 * 1024;
 	zend_long limit = PG(memory_limit);
@@ -269,7 +269,7 @@ void *luaext_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 			return NULL;
 		}
 
-		if (alloc->use_zend_mm && !luaext_alloc_zend_mm_headroom(nsize)) {
+		if (alloc->use_zend_mm && !luaext_alloc_host_headroom(nsize)) {
 			alloc->refusals++;
 			return NULL;
 		}
@@ -316,7 +316,7 @@ void *luaext_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 	 * inside lua_Alloc. Keeping the original, larger block is this branch's
 	 * documented fallback anyway, so a refused shrink routes there.
 	 */
-	if (alloc->use_zend_mm && !luaext_alloc_zend_mm_headroom(nsize)) {
+	if (alloc->use_zend_mm && !luaext_alloc_host_headroom(nsize)) {
 		block = ptr;
 	} else {
 		block = alloc->use_zend_mm ? erealloc(ptr, nsize) : realloc(ptr, nsize);
