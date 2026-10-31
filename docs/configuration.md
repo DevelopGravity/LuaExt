@@ -54,6 +54,8 @@ Trust is a single object, `Capabilities`, passed inside `SandboxConfig`. The def
 | `maxCachedChunks` | 64 |
 | `billHostTime` | `false` |
 
+`memoryBytes` also covers PHP-side allocations made on a script's behalf: the copy made while a result is converted for the host (released when conversion ends) and the host exceptions a script retains in error values.
+
 ### Where the timing limits are actually checked
 
 `cpuSeconds` and `wallClockSeconds` are enforced by a watchdog thread that does one thing

@@ -129,6 +129,8 @@ A few conversion rules matter to anyone writing Lua that's meant to interoperate
 - Integer table keys use the full 64-bit range when converting from PHP; a Lua table with both a numeric key and its string form (e.g. `t[1]` and `t["1"]`) is a `ConversionError`, not a silent collision, in either direction.
 - Circular references (a table that contains itself, directly or transitively) are a `ConversionError` that reports the cycle's path, not a hang or a truncated copy. Conversion recursion is capped at depth 64.
 - Lua functions convert to/from `LuaFunction` objects on the PHP side. Lua threads (coroutines) do not convert at all — see above.
+- A result is billed against `memoryBytes` while it is built, **per reference**: a table that shares a sub-table, or a string referenced many times, is charged each time it is expanded, so a result that expands past the headroom is refused with `MemoryLimitError`. The charge is released when conversion ends (PHP's own `memory_limit` governs the value afterwards), and a conversion that would breach `memory_limit` is refused the same way. Empty tables, reserved array slots and `LuaFunction` handles are charged what they allocate.
+- A host exception that a script keeps (`pcall` returning a callback's failure) shows the script at most 8 KiB of its message. The exception object itself is charged to `memoryBytes` and released with the error value; when the sandbox cannot afford to keep it, the error degrades to a short message and the exception is released at once. Any exception its destructors throw is discarded rather than surfacing from the call.
 
 ### Arguments are strictly typed, and arity is exact
 
