@@ -813,6 +813,10 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	/* Unconditional, and separate from params_bytes: a conversion that failed
 	 * part-way still charged for what it built, and argc==0 charges nothing but
 	 * a refused first argument is not argc==0. */
+	/* An exception pending here will pin these arguments through its trace once
+	 * the discharge below hands the budget back: tell the raise what they cost. */
+	sandbox->failed_call_argument_bytes = EG(exception) != NULL ? content_bytes : 0;
+
 	if (content_bytes > 0) {
 		luaext_alloc_discharge(sandbox, content_bytes);
 		content_bytes = 0;

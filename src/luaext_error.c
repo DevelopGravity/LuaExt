@@ -500,7 +500,6 @@ static zend_string *luaext_error_exception_message(zend_object *exception)
 #define LUAEXT_ERROR_RETAINED_TRACE_FRAMES 64
 #define LUAEXT_ERROR_RETAINED_PREVIOUS_LINKS 8
 #define LUAEXT_ERROR_RETAINED_ARG_ELEMENT ((size_t)16)
-#define LUAEXT_ERROR_RETAINED_ARG_NODES 1024
 
 static size_t luaext_error_saturating_add(size_t left, size_t right)
 {
@@ -508,57 +507,21 @@ static size_t luaext_error_saturating_add(size_t left, size_t right)
 }
 
 /*
- * Cost of one trace argument value, walking nested arrays and counting every
- * string at every depth. `node_budget` is shared by the whole estimate; when it
- * runs out the walk is cut off and the value is charged as unaffordable
- * (SIZE_MAX), so a deeply or widely nested argument degrades the error rather
- * than hiding uncharged memory behind the cap.
- */
-static size_t luaext_error_value_cost(zval *value, int *node_budget)
-{
-	size_t cost = LUAEXT_ERROR_RETAINED_ARG_ELEMENT;
-
-	ZVAL_DEREF(value);
-
-	if ((*node_budget)-- <= 0) {
-		return SIZE_MAX;
-	}
-
-	if (Z_TYPE_P(value) == IS_STRING) {
-		return luaext_error_saturating_add(cost, Z_STRLEN_P(value));
-	}
-
-	if (Z_TYPE_P(value) == IS_ARRAY) {
-		zval *element;
-
-		cost = luaext_error_saturating_add(cost, (size_t)zend_hash_num_elements(Z_ARRVAL_P(value)) *
-													 sizeof(Bucket));
-
-		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), element)
-		{
-			cost = luaext_error_saturating_add(cost, luaext_error_value_cost(element, node_budget));
-
-			if (cost == SIZE_MAX) {
-				break;
-			}
-		}
-		ZEND_HASH_FOREACH_END();
-	}
-
-	return cost;
-}
-
-/*
  * What keeping `exception` alive on an error value costs the host: a fixed
- * object overhead, the message, the argument values its trace pins (at most
- * LUAEXT_ERROR_RETAINED_TRACE_FRAMES frames, each args array
- * and nested arrays under a node budget), and the messages along getPrevious() for a bounded number of links.
+ * object overhead, the message, `argument_bytes` (the exact cost the converter
+ * billed for the failed callback's own arguments, which the trace pins and
+ * which are discharged as the call unwinds), the top level of the argument
+ * values in at most LUAEXT_ERROR_RETAINED_TRACE_FRAMES frames (host frames
+ * below the sandbox are not the script's to drive, so they are not walked
+ * deeply), and the messages along getPrevious() for a bounded number of links.
  * An estimate that errs low is acceptable; one a script can drive unbounded
  * is not, so every walk here has a fixed ceiling and the sums saturate.
  */
-static size_t luaext_error_retained_cost(zend_object *exception, size_t message_len)
+static size_t luaext_error_retained_cost(zend_object *exception, size_t message_len,
+										 size_t argument_bytes)
 {
-	size_t cost = luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, message_len);
+	size_t cost = luaext_error_saturating_add(
+		luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, message_len), argument_bytes);
 	zend_object *current = exception;
 
 	for (int link = 0; current != NULL && link <= LUAEXT_ERROR_RETAINED_PREVIOUS_LINKS; link++) {
@@ -592,7 +555,6 @@ static size_t luaext_error_retained_cost(zend_object *exception, size_t message_
 		if (property != NULL && Z_TYPE_P(property) == IS_ARRAY) {
 			zval *frame;
 			int frames = 0;
-			int node_budget = LUAEXT_ERROR_RETAINED_ARG_NODES;
 
 			ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(property), frame)
 			{
@@ -616,8 +578,15 @@ static size_t luaext_error_retained_cost(zend_object *exception, size_t message_
 
 				ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(arguments), argument)
 				{
-					cost = luaext_error_saturating_add(
-						cost, luaext_error_value_cost(argument, &node_budget));
+					cost = luaext_error_saturating_add(cost, LUAEXT_ERROR_RETAINED_ARG_ELEMENT);
+
+					if (Z_TYPE_P(argument) == IS_STRING) {
+						cost = luaext_error_saturating_add(cost, Z_STRLEN_P(argument));
+					} else if (Z_TYPE_P(argument) == IS_ARRAY) {
+						cost = luaext_error_saturating_add(
+							cost,
+							(size_t)zend_hash_num_elements(Z_ARRVAL_P(argument)) * sizeof(Bucket));
+					}
 				}
 				ZEND_HASH_FOREACH_END();
 			}
@@ -696,8 +665,21 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * The retained cost needs the uncapped message length, so it is computed
 	 * before the message is released. Fatal exceptions are retained uncharged.
 	 */
-	retained_cost =
-		fatal ? 0 : luaext_error_retained_cost(exception, message != NULL ? ZSTR_LEN(message) : 0);
+	{
+		luaext_sandbox *owner = LUAEXT_SB(L);
+		size_t argument_bytes = 0;
+
+		/* One-shot: only the raise right after the failed callback may use it. */
+		if (owner != NULL) {
+			argument_bytes = owner->failed_call_argument_bytes;
+			owner->failed_call_argument_bytes = 0;
+		}
+
+		retained_cost =
+			fatal ? 0
+				  : luaext_error_retained_cost(exception, message != NULL ? ZSTR_LEN(message) : 0,
+											   argument_bytes);
+	}
 
 	error = luaext_error_push(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal,
 							  message != NULL ? ZSTR_VAL(message) : "",

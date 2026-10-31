@@ -649,6 +649,14 @@ struct luaext_sandbox {
 	/* Reported by stats(). */
 	uint64_t lua_calls_in;
 	uint64_t php_calls_out;
+
+	/*
+	 * Bytes the last failed host callback's converted arguments were billed,
+	 * recorded just before they are discharged so luaext_error_raise_from_exception()
+	 * can charge them again to the exception whose trace now pins them. Read and
+	 * cleared by that raise; zero everywhere else.
+	 */
+	size_t failed_call_argument_bytes;
 	uint64_t gc_collections;
 	uint64_t modules_loaded;
 	uint64_t cached_chunks;

@@ -42,12 +42,12 @@ foreach (['flat' => 's', 'nested' => '{{s}}', 'deep' => '{{{{{{s}}}}}}'] as $sha
 		$outcome = 'refused';
 	}
 
-	printf("%s: %s, peak growth under 64 MiB: %s\n", $shape, $outcome,
-		var_export(memory_get_peak_usage() - $before < 64 * 1024 * 1024, true));
+	printf("%s: %s, peak growth under 16 MiB: %s\n", $shape, $outcome,
+		var_export(memory_get_peak_usage() - $before < 16 * 1024 * 1024, true));
 }
 
 ?>
 --EXPECT--
-flat: refused, peak growth under 64 MiB: true
-nested: refused, peak growth under 64 MiB: true
-deep: refused, peak growth under 64 MiB: true
+flat: refused, peak growth under 16 MiB: true
+nested: refused, peak growth under 16 MiB: true
+deep: refused, peak growth under 16 MiB: true
