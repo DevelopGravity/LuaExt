@@ -59,8 +59,9 @@ $script = '$marker = ' . var_export($marker, true) . ';' . <<<'PHP'
         public function __destruct() { echo "destructor: calling exit\n"; exit(7); }
     }
 
-    // Sandbox A's proxy releases, while A closes, a destructor that closes B; B
-    // holds the retained exiting error, so B's close bails out inside A's close.
+    // Sandbox A's proxy holds the only reference to B, so A's drain frees B with
+    // no PHP frame on the stack: B's drain bails out, B's close reclaims and
+    // re-bails into A's drain, and A's close reclaims in turn.
     final class Grenade
     {
         public ?Sandbox $target = null;
@@ -68,7 +69,6 @@ $script = '$marker = ' . var_export($marker, true) . ';' . <<<'PHP'
         #[LuaMethod]
         public function ping(): int { return 1; }
 
-        public function __destruct() { $this->target?->close(); }
     }
 
     // An unterminated line stays buffered until the sandbox is closed, so the
@@ -89,6 +89,7 @@ $script = '$marker = ' . var_export($marker, true) . ';' . <<<'PHP'
     $outer->registerClass(Grenade::class);
     $grenade = new Grenade();
     $grenade->target = $inner;
+    unset($inner);
     $outer->setGlobal('g', $grenade);
     unset($grenade);
     PHP;

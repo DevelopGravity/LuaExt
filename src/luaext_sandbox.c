@@ -248,6 +248,9 @@ static void luaext_sandbox_reclaim_after_bailout(luaext_sandbox *sandbox, bool s
 	luaext_defer_discard(sandbox);
 	luaext_proxy_shutdown(sandbox);
 
+	/* Runs no host code and is idempotent; a bailout in output shutdown skips it. */
+	luaext_profiler_shutdown(sandbox);
+
 	if (sandbox->claimed_globals != NULL) {
 		zend_hash_destroy(sandbox->claimed_globals);
 		pefree(sandbox->claimed_globals, 1);
