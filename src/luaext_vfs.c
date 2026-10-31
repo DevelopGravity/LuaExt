@@ -517,9 +517,9 @@ static luaext_vfs_string_ud *luaext_vfs_push_box(lua_State *L, luaext_sandbox *s
 
 /*
  * Try to bill `size` bytes of host memory to the sandbox's ledger for an EMPTY
- * box, recording it on the box; false when it does not fit. Lua's collector sees only the ~40 byte userdata, so
- * without this a script that writes in a loop piles up megabytes of copies the
- * budget never hears about.
+ * box, recording it on the box; false when it does not fit. Lua's collector
+ * sees only the ~40 byte userdata, so without this a script that writes in a
+ * loop piles up megabytes of copies the budget never hears about.
  *
  * A refusal first runs one full collection and retries: boxes left by earlier
  * iterations are garbage, not live memory, and luaext_alloc_charge() never
@@ -1003,8 +1003,9 @@ void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path)
 
 		if (handle != NULL && !handle->closed && handle->path != NULL &&
 			luaext_vfs_path_covers(path, handle->path)) {
+			/* `dirty` stays: flush and close refuse on it, so bytes written before
+			 * the remove or rename are reported lost rather than dropped silently. */
 			handle->orphaned = true;
-			handle->dirty = false;
 			handle->revision++;
 		}
 	}
