@@ -42,7 +42,7 @@ foreach (['flat' => 's', 'nested' => '{{s}}', 'deep' => '{{{{{{s}}}}}}'] as $sha
 		$outcome = 'refused';
 	}
 
-	printf("%s: refused, peak growth under 64 MiB: %s\n", $shape, $outcome,
+	printf("%s: %s, peak growth under 64 MiB: %s\n", $shape, $outcome,
 		var_export(memory_get_peak_usage() - $before < 64 * 1024 * 1024, true));
 }
 
