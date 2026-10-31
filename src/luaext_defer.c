@@ -72,7 +72,7 @@ void luaext_defer_zval_charged(luaext_sandbox *sandbox, zval *value, size_t char
 
 void luaext_defer_drain(luaext_sandbox *sandbox)
 {
-	luaext_defer_item *pending;
+	luaext_defer_item *volatile pending;
 	size_t count;
 	size_t index;
 
@@ -97,28 +97,59 @@ void luaext_defer_drain(luaext_sandbox *sandbox)
 	sandbox->deferred.count = 0;
 	sandbox->deferred.capacity = 0;
 
-	for (index = 0; index < count; index++) {
-		luaext_defer_item *item = &pending[index];
+	/*
+	 * A bailout inside a released destructor longjmps over this frame, which is
+	 * the only owner of the detached array; free it and keep unwinding. The
+	 * values not yet released are request memory, reclaimed by the engine.
+	 */
+	zend_try
+	{
+		for (index = 0; index < count; index++) {
+			luaext_defer_item *item = &pending[index];
 
-		switch (item->kind) {
-		case LUAEXT_DEFER_FCC:
-			if (ZEND_FCC_INITIALIZED(item->as.fcc)) {
-				zend_fcc_dtor(&item->as.fcc);
+			switch (item->kind) {
+			case LUAEXT_DEFER_FCC:
+				if (ZEND_FCC_INITIALIZED(item->as.fcc)) {
+					zend_fcc_dtor(&item->as.fcc);
+				}
+				break;
+
+			case LUAEXT_DEFER_ZVAL:
+				zval_ptr_dtor(&item->as.value);
+				break;
 			}
-			break;
 
-		case LUAEXT_DEFER_ZVAL:
-			zval_ptr_dtor(&item->as.value);
-			break;
-		}
-
-		/* Only now is the memory the charge stood for actually free. */
-		if (item->charge != 0) {
-			luaext_alloc_discharge(sandbox, item->charge);
+			/* Only now is the memory the charge stood for actually free. */
+			if (item->charge != 0) {
+				luaext_alloc_discharge(sandbox, item->charge);
+			}
 		}
 	}
+	zend_catch
+	{
+		pefree(pending, 1);
+		zend_bailout();
+	}
+	zend_end_try();
 
 	pefree(pending, 1);
+}
+
+void luaext_defer_discard(luaext_sandbox *sandbox)
+{
+	if (sandbox == NULL) {
+		return;
+	}
+
+	/* Frees the queue's storage only: the values in it are never released, since
+	 * releasing one can run host code. */
+	if (sandbox->deferred.items != NULL) {
+		pefree(sandbox->deferred.items, 1);
+		sandbox->deferred.items = NULL;
+	}
+
+	sandbox->deferred.count = 0;
+	sandbox->deferred.capacity = 0;
 }
 
 void luaext_defer_shutdown(luaext_sandbox *sandbox)
