@@ -15,8 +15,9 @@ than the names: **whether a Lua script can catch it**.
 That split is enforced in C, not by convention. The extension replaces `pcall`, `xpcall`,
 `coroutine.resume` and `coroutine.wrap` so a fatal is re-raised through every one of them —
 including through a `__gc` finaliser and a `<close>` handler. The guarantee holds even if a
-`<close>` handler or `__tostring` raises during the unwind: the host sees the original class
-and, for callback exceptions, the original object. See
+`<close>` handler or `__tostring` raises during the unwind: the host sees the class of the first
+fatal breach — including one that happens inside that `__tostring` itself — and, for callback
+exceptions, the original object. See
 [SECURITY.md](../SECURITY.md) for the nine escapes that are covered and gating.
 
 ## The hierarchy
