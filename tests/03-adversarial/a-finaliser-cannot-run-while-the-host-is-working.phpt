@@ -11,6 +11,8 @@ if (Sandbox::features()['cpuLimit'] === LimitSupport::Unsupported) {
 	echo "skip this build reports LimitSupport::Unsupported for the CPU limit";
 }
 ?>
+--INI--
+max_execution_time=30
 --FILE--
 <?php
 
