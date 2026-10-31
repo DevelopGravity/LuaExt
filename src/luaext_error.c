@@ -74,6 +74,9 @@
  */
 #define LUAEXT_ERROR_DEGRADED_MESSAGE_MAX ((size_t)128)
 
+/* How many exceptions thrown by destructors a dropped host error drains. */
+#define LUAEXT_ERROR_DRAIN_LIMIT 16
+
 /*
  * Where the Lua context lives on a thrown exception: two DECLARED private
  * properties on LuaException and LuaLogicException, addressed by property
@@ -735,26 +738,25 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 			zend_clear_exception();
 		} else {
 			/*
-			 * The object is dropped. If this is its last reference and its
-			 * class has a destructor, that __destruct must not run
-			 * synchronously inside the raise: a destructor that throws would
-			 * leave EG(exception) pending while lua_error() raises a catchable
-			 * error. Hold a reference, clear, and defer the release like every
-			 * other drop.
+			 * The object is dropped, and released right here so its memory
+			 * (possibly megabytes of message and trace the budget could not
+			 * afford) is never pinned: deferring it would keep that uncharged
+			 * memory alive until the outermost return from Lua, per raise.
 			 *
-			 * Only then, because a deferred object stays alive until the
-			 * outermost return from Lua, and a degraded error is by definition
-			 * one the budget could not afford: deferring every one would pin
-			 * the whole uncharged exception (megabytes of message) per raise.
-			 * Without a destructor, releasing runs no user code.
+			 * Releasing can run user code -- the exception's own __destruct,
+			 * or one on an object it owns through getPrevious() or a
+			 * property. A destructor that throws would leave EG(exception)
+			 * pending while lua_error() raises a catchable error, so the
+			 * script's next host call would be skipped. Drain whatever the
+			 * release left pending; the failure being raised already reports
+			 * this call as failed, so the destructor's exception is dropped
+			 * with the one it outlived. The drain is bounded so destructors
+			 * that keep throwing cannot loop here forever.
 			 */
-			if (exception->ce->destructor != NULL && GC_REFCOUNT(exception) == 1) {
-				zval held;
+			zend_clear_exception();
 
-				ZVAL_OBJ_COPY(&held, exception);
-				zend_clear_exception();
-				luaext_defer_zval(sandbox, &held);
-			} else {
+			for (int drain = 0; EG(exception) != NULL && drain < LUAEXT_ERROR_DRAIN_LIMIT;
+				 drain++) {
 				zend_clear_exception();
 			}
 		}
