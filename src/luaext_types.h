@@ -118,6 +118,13 @@ typedef struct {
 	 * the host unchanged rather than degraded to its message text.
 	 */
 	zval php_exception;
+
+	/*
+	 * What the retained exception was charged against the sandbox's memory
+	 * limit, discharged exactly once when the payload is released. Zero when
+	 * nothing is retained or the retention was uncharged (a fatal exception).
+	 */
+	size_t retained_bytes;
 } luaext_error_ud;
 
 #define LUAEXT_ERROR_MAGIC 0x4C584572u /* "LXEr" */
