@@ -404,8 +404,8 @@ static PHP_RSHUTDOWN_FUNCTION(luaext)
 	 * closed can itself be freed underneath this frame. Neither is reachable
 	 * once the loop only ever looks at the current head and owns what it holds.
 	 *
-	 * luaext_sandbox_close() always unlinks, so the head advances and this
-	 * terminates.
+	 * luaext_sandbox_close() unlinks before it runs anything that can leave, so
+	 * the head advances however a close ends and this terminates.
 	 */
 	while ((sandbox = LUAEXT_G(live_sandboxes)) != NULL) {
 		GC_ADDREF(&sandbox->std);

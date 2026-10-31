@@ -239,6 +239,16 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 	sandbox->closed = true;
 
 	/*
+	 * Off the live list before anything that can run host code. List
+	 * membership means "not yet closed"; a close in progress belongs to the
+	 * frame doing it. A close can be cut short by a bailout no C frame sees (a
+	 * destructor's exit() with no PHP frame on the stack), and the shutdown
+	 * sweep must never be able to meet a closed sandbox it can neither finish
+	 * nor skip.
+	 */
+	luaext_sandbox_unlink(sandbox);
+
+	/*
 	 * Before lua_close(). Detaching deliberately leaves the interrupt RAISED
 	 * -- see luaext_timers_detach for the reasoning -- so a script __gc
 	 * finaliser cannot hang teardown; the vendored patch 0008's L->errorJmp
@@ -329,8 +339,6 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		pefree(sandbox->claimed_globals, 1);
 		sandbox->claimed_globals = NULL;
 	}
-
-	luaext_sandbox_unlink(sandbox);
 
 	zval_ptr_dtor(&sandbox->config_zv);
 	ZVAL_UNDEF(&sandbox->config_zv);
