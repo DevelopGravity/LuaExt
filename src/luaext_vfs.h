@@ -374,7 +374,8 @@ bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *p
 
 /*
  * Marks every live handle whose path equals `path`, or lies beneath it as a
- * directory, orphaned and not dirty. No backend call, no allocation, no raise.
+ * directory, orphaned. `dirty` is left set, so a later flush or close can report
+ * the bytes it will never write. No backend call, no allocation, no raise.
  */
 void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path);
 
