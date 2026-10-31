@@ -54,6 +54,15 @@ void luaext_defer_fcc(luaext_sandbox *sandbox, zend_fcall_info_cache *fcc);
 void luaext_defer_zval(luaext_sandbox *sandbox, zval *value);
 
 /*
+ * As luaext_defer_zval(), for a value whose retention was charged against the
+ * sandbox budget. The `charge` stays held while the value sits in the queue and
+ * is given back by the drain once the value is really released -- discharging
+ * at queue time would let a script recycle the budget while the object (and
+ * everything it pins) is still alive.
+ */
+void luaext_defer_zval_charged(luaext_sandbox *sandbox, zval *value, size_t charge);
+
+/*
  * Release everything queued so far.
  *
  * Re-entrant by construction: the pending items are detached before any of them

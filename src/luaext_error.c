@@ -131,18 +131,20 @@ static void luaext_error_release_payload(luaext_sandbox *sandbox, luaext_error_u
 		 * destructor and releasing one cannot run user code.
 		 */
 		if (sandbox != NULL) {
-			luaext_defer_zval(sandbox, &error->php_exception);
+			/* The retention charge travels with the object and is given back
+			 * by the drain, when the object is really released. Discharging
+			 * here would let a script drop, collect and re-keep errors while
+			 * every dropped exception still sat in the queue, uncharged. */
+			luaext_defer_zval_charged(sandbox, &error->php_exception, error->retained_bytes);
 		} else {
 			zval_ptr_dtor(&error->php_exception);
 		}
+	} else if (error->retained_bytes != 0 && sandbox != NULL) {
+		/* No object to wait for: the charge covered only persistent bytes. */
+		luaext_alloc_discharge(sandbox, error->retained_bytes);
 	}
 
 	ZVAL_UNDEF(&error->php_exception);
-
-	/* Give back what retaining the exception was charged, once. */
-	if (error->retained_bytes != 0 && sandbox != NULL) {
-		luaext_alloc_discharge(sandbox, error->retained_bytes);
-	}
 
 	error->retained_bytes = 0;
 }

@@ -7,6 +7,8 @@
 
 #include "luaext_defer.h"
 
+#include "luaext_alloc.h"
+
 #include <Zend/zend_API.h>
 
 /* Slots the queue starts with, and the factor it grows by. Small on purpose:
@@ -42,6 +44,7 @@ void luaext_defer_fcc(luaext_sandbox *sandbox, zend_fcall_info_cache *fcc)
 
 	item = &sandbox->deferred.items[sandbox->deferred.count++];
 	item->kind = LUAEXT_DEFER_FCC;
+	item->charge = 0;
 	item->as.fcc = *fcc;
 
 	/* The caller no longer owns it, and must not release it too. */
@@ -50,12 +53,18 @@ void luaext_defer_fcc(luaext_sandbox *sandbox, zend_fcall_info_cache *fcc)
 
 void luaext_defer_zval(luaext_sandbox *sandbox, zval *value)
 {
+	luaext_defer_zval_charged(sandbox, value, 0);
+}
+
+void luaext_defer_zval_charged(luaext_sandbox *sandbox, zval *value, size_t charge)
+{
 	luaext_defer_item *item;
 
 	luaext_defer_reserve(&sandbox->deferred);
 
 	item = &sandbox->deferred.items[sandbox->deferred.count++];
 	item->kind = LUAEXT_DEFER_ZVAL;
+	item->charge = charge;
 	ZVAL_COPY_VALUE(&item->as.value, value);
 
 	ZVAL_UNDEF(value);
@@ -101,6 +110,11 @@ void luaext_defer_drain(luaext_sandbox *sandbox)
 		case LUAEXT_DEFER_ZVAL:
 			zval_ptr_dtor(&item->as.value);
 			break;
+		}
+
+		/* Only now is the memory the charge stood for actually free. */
+		if (item->charge != 0) {
+			luaext_alloc_discharge(sandbox, item->charge);
 		}
 	}
 

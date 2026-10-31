@@ -43,7 +43,7 @@ $script = <<<'PHP'
 	echo "AFTER -- the exit was cancelled\n";
 	PHP;
 
-$file = tempnam(sys_get_temp_dir(), 'luaext-degrade-exit-') . '.php';
+$file = tempnam(sys_get_temp_dir(), 'luaext-degrade-exit-');
 file_put_contents($file, "<?php\ndeclare(strict_types=1);\n" . $script);
 
 $command = sprintf(

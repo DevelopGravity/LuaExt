@@ -479,6 +479,10 @@ typedef struct {
 		zval value;
 		zend_fcall_info_cache fcc;
 	} as;
+
+	/* Bytes charged against the sandbox budget for keeping this item alive.
+	 * Discharged by the drain, once the object is really released. */
+	size_t charge;
 } luaext_defer_item;
 
 typedef struct {
