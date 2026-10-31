@@ -68,6 +68,13 @@
 #define LUAEXT_ERROR_SCRIPT_MESSAGE_MAX ((size_t)8 * 1024)
 
 /*
+ * The message a host error keeps when the sandbox cannot afford to retain its
+ * exception. Small next to the userdata that carries it, so the uncharged
+ * fallback below stays proportional to the Lua heap that bounds the count.
+ */
+#define LUAEXT_ERROR_DEGRADED_MESSAGE_MAX ((size_t)128)
+
+/*
  * Where the Lua context lives on a thrown exception: two DECLARED private
  * properties on LuaException and LuaLogicException, addressed by property
  * offset.
@@ -665,6 +672,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 
 	if (error != NULL) {
 		luaext_sandbox *sandbox = LUAEXT_SB(L);
+		bool retain = false;
 
 		/*
 		 * Retain the object, not its text: this is the whole reason the host
@@ -678,18 +686,77 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 		 * degrades to a plain error: the capped message on the userdata, no
 		 * object. Fatal exceptions are retained as before.
 		 */
-		if (!fatal && sandbox != NULL && !luaext_alloc_charge(sandbox, retained_cost)) {
-			zend_clear_exception();
-		} else {
-			if (!fatal && sandbox != NULL) {
-				error->retained_bytes = retained_cost;
-			}
+		if (!fatal && sandbox != NULL) {
+			/*
+			 * The persistent copy of the message lives outside the Lua heap and
+			 * outside memory_limit, so it is billed with the exception: header
+			 * plus the capped length. Released in luaext_error_release_payload.
+			 */
+			size_t persistent_cost = _ZSTR_STRUCT_SIZE(ZSTR_LEN(error->message));
+			size_t total_cost = luaext_error_saturating_add(retained_cost, persistent_cost);
 
+			if (luaext_alloc_charge(sandbox, total_cost)) {
+				error->retained_bytes = total_cost;
+				retain = true;
+			} else {
+				/*
+				 * Degrade: no object, and a short message whose persistent
+				 * copy is charged too. If even that is refused the message
+				 * becomes the interned empty string, which costs nothing, so
+				 * no refused error ever pins uncharged malloc memory.
+				 */
+				zend_string *shortened = error->message;
+
+				if (ZSTR_LEN(shortened) > LUAEXT_ERROR_DEGRADED_MESSAGE_MAX) {
+					shortened =
+						zend_string_init(ZSTR_VAL(shortened), LUAEXT_ERROR_DEGRADED_MESSAGE_MAX, 1);
+					zend_string_release(error->message);
+					error->message = shortened;
+				}
+
+				persistent_cost = _ZSTR_STRUCT_SIZE(ZSTR_LEN(error->message));
+
+				if (luaext_alloc_charge(sandbox, persistent_cost)) {
+					error->retained_bytes = persistent_cost;
+				} else {
+					zend_string_release(error->message);
+					error->message = ZSTR_EMPTY_ALLOC();
+				}
+			}
+		} else {
+			retain = true;
+		}
+
+		if (retain) {
 			ZVAL_OBJ(&error->php_exception, exception);
 			GC_ADDREF(exception);
 
 			/* From here the error travels as a Lua value. */
 			zend_clear_exception();
+		} else {
+			/*
+			 * The object is dropped. If this is its last reference and its
+			 * class has a destructor, that __destruct must not run
+			 * synchronously inside the raise: a destructor that throws would
+			 * leave EG(exception) pending while lua_error() raises a catchable
+			 * error. Hold a reference, clear, and defer the release like every
+			 * other drop.
+			 *
+			 * Only then, because a deferred object stays alive until the
+			 * outermost return from Lua, and a degraded error is by definition
+			 * one the budget could not afford: deferring every one would pin
+			 * the whole uncharged exception (megabytes of message) per raise.
+			 * Without a destructor, releasing runs no user code.
+			 */
+			if (exception->ce->destructor != NULL && GC_REFCOUNT(exception) == 1) {
+				zval held;
+
+				ZVAL_OBJ_COPY(&held, exception);
+				zend_clear_exception();
+				luaext_defer_zval(sandbox, &held);
+			} else {
+				zend_clear_exception();
+			}
 		}
 	}
 
