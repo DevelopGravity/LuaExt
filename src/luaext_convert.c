@@ -1237,7 +1237,16 @@ static bool luaext_convert_value(luaext_convert_to_ctx *ctx, int index, luaext_c
 		size_t length;
 		const char *bytes = lua_tolstring(L, index, &length);
 
-		if (!luaext_convert_account(ctx, length + sizeof(zend_string), step)) {
+		/* Lengths 0 and 1 are interned and cost nothing more; anything longer is
+		 * a zend_string block that ZendMM rounds to a bin or whole pages. */
+		size_t string_cost = length + sizeof(zend_string);
+
+		if (length > 1) {
+			string_cost =
+				luaext_convert_mm_block_size(ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(length)));
+		}
+
+		if (!luaext_convert_account(ctx, string_cost, step)) {
 			return false;
 		}
 

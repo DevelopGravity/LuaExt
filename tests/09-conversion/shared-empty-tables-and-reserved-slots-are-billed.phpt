@@ -71,6 +71,40 @@ try {
 printf("page-rounding: peak growth under 1.25x budget: %s\n",
 	var_export(memory_get_peak_usage() - $before < 10 * 1024 * 1024, true));
 
+// A 4073-byte string is a 4098-byte request that ZendMM serves from two pages
+// (8192 bytes); charging the raw size let this peak at about 1.4x the budget.
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024)));
+memory_reset_peak_usage();
+$before = memory_get_usage();
+
+try {
+	(void) $sandbox->eval('local s = string.rep("x", 4073) local t = {} '
+		. 'for i = 1, 200000 do t[i] = s end return t', '=string-page-boundary');
+	echo "string-page-boundary: NOT REFUSED\n";
+} catch (MemoryLimitError) {
+	echo "string-page-boundary: refused\n";
+}
+
+printf("string-page-boundary: peak growth under 1.25x budget: %s\n",
+	var_export(memory_get_peak_usage() - $before < 10 * 1024 * 1024, true));
+
+// Every visit to a function makes a handle object, however often the same
+// function recurs; uncharged, this converted at about 1.14x the budget.
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 32 * 1024 * 1024)));
+memory_reset_peak_usage();
+$before = memory_get_usage();
+
+try {
+	(void) $sandbox->eval('local f = function() end local t = {} '
+		. 'for i = 1, 400000 do t[i] = f end return t', '=function-handles');
+	echo "function-handles: NOT REFUSED\n";
+} catch (MemoryLimitError) {
+	echo "function-handles: refused\n";
+}
+
+printf("function-handles: peak growth under budget: %s\n",
+	var_export(memory_get_peak_usage() - $before < 32 * 1024 * 1024, true));
+
 ?>
 --EXPECT--
 empty: refused
@@ -87,3 +121,7 @@ small-hash-refs: refused
 small-hash-refs: peak growth under 24 MiB: true
 page-rounding: refused
 page-rounding: peak growth under 1.25x budget: true
+string-page-boundary: refused
+string-page-boundary: peak growth under 1.25x budget: true
+function-handles: refused
+function-handles: peak growth under budget: true
