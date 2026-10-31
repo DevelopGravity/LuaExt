@@ -815,7 +815,9 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	 * a refused first argument is not argc==0. */
 	/* An exception pending here will pin these arguments through its trace once
 	 * the discharge below hands the budget back: tell the raise what they cost. */
-	sandbox->failed_call_argument_bytes = EG(exception) != NULL ? content_bytes : 0;
+	/* Held in a local and stored only immediately before the exception raise
+	 * below, so no earlier raise (interrupt delivery) can leave it behind. */
+	size_t failed_argument_bytes = EG(exception) != NULL ? content_bytes : 0;
 
 	if (content_bytes > 0) {
 		luaext_alloc_discharge(sandbox, content_bytes);
@@ -862,8 +864,6 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 
 		if (now >= call_started_ns && now - call_started_ns >= LUAEXT_PHPCALL_SAMPLE_AFTER_NS &&
 			luaext_timers_final_check(sandbox)) {
-			/* Raising without consuming the count: do not leave it for a later raise. */
-			sandbox->failed_call_argument_bytes = 0;
 			luaext_raise_interrupt(L);
 		}
 	}
@@ -871,6 +871,8 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	LUAEXT_CHECK(L);
 
 	if (EG(exception) != NULL) {
+		/* Consumed by the raise on the very next statement. */
+		sandbox->failed_call_argument_bytes = failed_argument_bytes;
 		/*
 		 * Retains the object and decides catchable versus fatal from its class.
 		 * Does not return.
