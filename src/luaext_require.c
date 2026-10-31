@@ -888,8 +888,6 @@ static int luaext_require_preload_store(lua_State *L)
 bool luaext_require_preload(lua_State *L, luaext_sandbox *sandbox, const char *name,
 							size_t name_len)
 {
-	(void)sandbox;
-
 	if (!luaext_require_name_ok(name, name_len)) {
 		lua_pop(L, 1);
 		zend_throw_exception_ex(luaext_ce_configuration_error, 0,
@@ -923,7 +921,7 @@ bool luaext_require_preload(lua_State *L, luaext_sandbox *sandbox, const char *n
 	lua_insert(L, -2); /* [store, loader] */
 	lua_pushlstring(L, name, name_len);
 
-	if (lua_pcall(L, 2, 0, 0) != LUA_OK) {
+	if (luaext_pcall_internal(sandbox, L, 2, 0) != LUA_OK) {
 		const char *message = lua_tostring(L, -1);
 
 		zend_throw_exception_ex(luaext_ce_memory_limit_error, 0, "Cannot preload \"%s\": %s", name,

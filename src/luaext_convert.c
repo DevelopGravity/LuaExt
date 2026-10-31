@@ -1383,7 +1383,7 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 	lua_pushvalue(L, index);
 	lua_pushinteger(L, (lua_Integer)ref);
 
-	if (lua_pcall(L, 2, 0, 0) != LUA_OK) {
+	if (luaext_pcall_internal(sandbox, L, 2, 0) != LUA_OK) {
 		const char *message = lua_tostring(L, -1);
 
 		/* Nothing was written, so the slot goes straight back rather than being

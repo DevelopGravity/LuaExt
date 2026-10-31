@@ -1284,7 +1284,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 		lua_pushlightuserdata(L, (void *)(uintptr_t)resolved_name);
 		lua_pushlightuserdata(L, (void *)code);
 
-		if (lua_pcall(L, 2, 2, 0) != LUA_OK) {
+		if (luaext_pcall_internal(sandbox, L, 2, 2) != LUA_OK) {
 			lua_pop(L, 1);
 			zend_throw_exception(luaext_ce_memory_limit_error,
 								 "Cannot evaluate a chunk: its cache key does not fit in the "
@@ -1337,7 +1337,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 					lua_pushvalue(L, -4); /* key   */
 					lua_pushvalue(L, -4); /* chunk */
 
-					if (lua_pcall(L, 3, 0, 0) == LUA_OK) {
+					if (luaext_pcall_internal(sandbox, L, 3, 0) == LUA_OK) {
 						sandbox->cached_chunks++;
 					}
 				}

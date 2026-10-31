@@ -159,6 +159,17 @@ bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int statu
 void luaext_fatal_clear(luaext_sandbox *sandbox);
 
 /*
+ * lua_pcall for a host-side helper that turns a refusal into a PHP exception of
+ * its own, or swallows it, instead of letting the script's unwind carry it. The
+ * memory hook latches every refused allocation while a call is running, and a
+ * refusal the host recovers from is not the script's breach: this drops a
+ * latch the call itself raised, so the surrounding script call is not failed
+ * for it. A latch that was already set, or any other kind of failure, stays.
+ */
+int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_count,
+						  int result_count);
+
+/*
  * Give the exception currently in flight the chunk name and line a compile
  * failure knows but cannot carry: the chunk never ran, so there is no stack to
  * capture and getLuaLine()/getChunkName() would both answer null.

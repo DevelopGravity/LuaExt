@@ -1351,6 +1351,20 @@ void luaext_fatal_clear(luaext_sandbox *sandbox)
 	memset(&sandbox->fatal, 0, sizeof(sandbox->fatal));
 }
 
+int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_count,
+						  int result_count)
+{
+	bool latched_before = sandbox->fatal.set;
+	int status = lua_pcall(L, argument_count, result_count, 0);
+
+	if (status == LUA_ERRMEM && !latched_before && sandbox->fatal.set &&
+		sandbox->fatal.error.kind == LUAEXT_ERR_MEMORY) {
+		luaext_fatal_clear(sandbox);
+	}
+
+	return status;
+}
+
 bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int status)
 {
 	luaext_error_ud *error = &sandbox->fatal.error;
