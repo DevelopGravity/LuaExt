@@ -685,9 +685,18 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes, siz
 		 * Asked first and measured against what ZendMM really holds, so a
 		 * refusal here has charged nothing and has nothing to hand back.
 		 */
-		if (!luaext_alloc_host_headroom(transient > bytes ? transient : bytes)) {
+		bool covered = bytes <= ctx->reserve;
+
+		/*
+		 * Only a new block charge or a resize (a peak above the charge) can
+		 * move ZendMM toward its limit by more than the margin the last check
+		 * left; an element the held reserve already covers is skipped, because
+		 * the check costs a memory-usage read per element.
+		 */
+		if ((!covered || transient > bytes) &&
+			!luaext_alloc_host_headroom(transient > bytes ? transient : bytes)) {
 			affordable = false;
-		} else if (bytes <= ctx->reserve) {
+		} else if (covered) {
 			/* Already paid for by an earlier block charge. */
 			ctx->reserve -= bytes;
 		} else {
@@ -838,10 +847,9 @@ static bool luaext_convert_function(luaext_convert_to_ctx *ctx, int index,
 	/*
 	 * The registry slot is taken before the handle exists. Reserving it can
 	 * raise a Lua memory error, and doing that while holding a live zval would
-	 * longjmp past its release.
+	 * longjmp past its release. The store allocates on the Lua side, so the held
+	 * advance charge is handed back first and does not count against it.
 	 */
-	/* The registry store allocates on the Lua side: hand back the held advance
-	 * charge first so it does not count against that allocation. */
 	luaext_convert_settle(ctx);
 	ref = luaext_convert_ref_create(ctx->sandbox, ctx->L, index);
 
@@ -966,31 +974,41 @@ static void luaext_convert_sink_php_key(luaext_convert_sink *sink, const luaext_
 	}
 }
 
-/* ZendMM's small-bin sizes, smallest first. */
-#define LUAEXT_MM_BIN_SIZE(bin_number, size, elements, pages, x, y) size,
-static const uint32_t luaext_convert_mm_bin_sizes[] = {ZEND_MM_BINS_INFO(LUAEXT_MM_BIN_SIZE, x, y)};
-#undef LUAEXT_MM_BIN_SIZE
-
-/* What ZendMM really takes for a request of `size` bytes: the next bin up for a
+/*
+ * What ZendMM really takes for a request of `size` bytes: the next bin up for a
  * small block, whole pages above ZEND_MM_MAX_SMALL_SIZE. Larger than a chunk is
- * left at page granularity, which is the floor of what it takes. */
+ * left at page granularity, which is the floor of what it takes.
+ *
+ * ZendMM's small bins are 8-byte steps up to 64 and then four bins per doubling
+ * (16-byte steps to 128, 32 to 256, and so on up to 512-byte steps to 3072), so
+ * the bin is a round-up to the step of the range `size` falls in. This runs for
+ * every element of a result, which is why it is not a scan of the bin table.
+ */
 static size_t luaext_convert_mm_block_size(size_t size)
 {
-	size_t bin;
+	size_t step;
 
 	if (size > ZEND_MM_MAX_SMALL_SIZE) {
 		return ZEND_MM_ALIGNED_SIZE_EX(size, ZEND_MM_PAGE_SIZE);
 	}
 
-	for (bin = 0;
-		 bin < sizeof(luaext_convert_mm_bin_sizes) / sizeof(luaext_convert_mm_bin_sizes[0]);
-		 bin++) {
-		if (size <= luaext_convert_mm_bin_sizes[bin]) {
-			return luaext_convert_mm_bin_sizes[bin];
-		}
+	if (size <= 64) {
+		step = 8;
+	} else if (size <= 128) {
+		step = 16;
+	} else if (size <= 256) {
+		step = 32;
+	} else if (size <= 512) {
+		step = 64;
+	} else if (size <= 1024) {
+		step = 128;
+	} else if (size <= 2048) {
+		step = 256;
+	} else {
+		step = 512;
 	}
 
-	return size;
+	return size == 0 ? step : ((size + step - 1) / step) * step;
 }
 
 /*
@@ -1003,8 +1021,7 @@ static size_t luaext_convert_mm_block_size(size_t size)
  * non-interned zend_string on top. Every block is rounded to the size ZendMM
  * really takes (bin or whole pages) before the difference is taken. `transient`
  * receives the peak ZendMM demand of the insert, which a resize makes larger
- * than the charge. Where the
- * exact path is unclear the larger outcome is assumed.
+ * than the charge. Where the exact path is unclear the larger outcome is assumed.
  */
 static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_convert_step *child,
 										 size_t *transient)
@@ -1018,6 +1035,19 @@ static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_c
 	size_t after;
 	bool index_key = child->key_stores_as_index;
 	zend_ulong index = index_key ? (zend_ulong)child->key_index : 0;
+
+	/*
+	 * The common element: the table already has room, so nothing but the key
+	 * is allocated. Settled without working out block sizes that cancel out.
+	 */
+	if (!(HT_FLAGS(target) & HASH_FLAG_UNINITIALIZED)) {
+		if (HT_IS_PACKED(target) ? (index_key && index < table_size)
+								 : target->nNumUsed < table_size) {
+			*transient = cost;
+
+			return cost;
+		}
+	}
 
 	if (HT_FLAGS(target) & HASH_FLAG_UNINITIALIZED) {
 		before = 0;

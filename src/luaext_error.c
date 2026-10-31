@@ -695,12 +695,9 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * The retained cost needs the uncapped message length, so it is computed
 	 * before the message is released. Fatal exceptions are retained uncharged.
 	 */
-	{
-		retained_cost =
-			fatal ? 0
-				  : luaext_error_retained_cost(exception, message != NULL ? ZSTR_LEN(message) : 0,
-											   argument_bytes);
-	}
+	retained_cost = fatal ? 0
+						  : luaext_error_retained_cost(
+								exception, message != NULL ? ZSTR_LEN(message) : 0, argument_bytes);
 
 	error = luaext_error_push(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal,
 							  message != NULL ? ZSTR_VAL(message) : "",
@@ -790,7 +787,9 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 			 * release left pending; the failure being raised already reports
 			 * this call as failed, so the destructor's exception is dropped
 			 * with the one it outlived. The drain is bounded so destructors
-			 * that keep throwing cannot loop here forever.
+			 * that keep throwing cannot loop here forever: past
+			 * LUAEXT_ERROR_DRAIN_LIMIT the next exception is left pending and
+			 * surfaces from the call like any other uncleared host exception.
 			 */
 			zend_clear_exception();
 
