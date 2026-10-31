@@ -632,8 +632,25 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	luaext_error_ud *error;
 	bool fatal;
 	size_t retained_cost;
+	size_t argument_bytes = 0;
 
 	luaext_error_assert_may_raise(L);
+
+	/*
+	 * One-shot on every path: the count belongs to the callback that just
+	 * failed, so it is taken before the exit-sentinel and NULL branches too.
+	 * A graceful exit (a Fiber destroyed inside a callback) leaves the
+	 * sandbox alive, and a count left behind would be billed to the next,
+	 * unrelated raise.
+	 */
+	{
+		luaext_sandbox *failed_owner = LUAEXT_SB(L);
+
+		if (failed_owner != NULL) {
+			argument_bytes = failed_owner->failed_call_argument_bytes;
+			failed_owner->failed_call_argument_bytes = 0;
+		}
+	}
 
 	/*
 	 * exit() IS A PENDING EXCEPTION THAT IS NOT A THROWABLE.
@@ -679,15 +696,6 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * before the message is released. Fatal exceptions are retained uncharged.
 	 */
 	{
-		luaext_sandbox *owner = LUAEXT_SB(L);
-		size_t argument_bytes = 0;
-
-		/* One-shot: only the raise right after the failed callback may use it. */
-		if (owner != NULL) {
-			argument_bytes = owner->failed_call_argument_bytes;
-			owner->failed_call_argument_bytes = 0;
-		}
-
 		retained_cost =
 			fatal ? 0
 				  : luaext_error_retained_cost(exception, message != NULL ? ZSTR_LEN(message) : 0,
