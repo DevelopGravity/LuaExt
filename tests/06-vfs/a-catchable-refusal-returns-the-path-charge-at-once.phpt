@@ -4,6 +4,7 @@ A catchable error raised after a path was canonicalised leaves no charge on the 
 luaext
 --INI--
 max_execution_time=30
+zend.exception_ignore_args=1
 --FILE--
 <?php
 
@@ -128,7 +129,11 @@ run('lines-too-many-formats', <<<'LUA'
 LUA, [$directory . '/a' => 'x']);
 
 // A backend that throws RuntimeError is catchable by the script, and raised
-// past the wrapper that releases the path boxes.
+// past the wrapper that releases the path boxes. The error value retains the
+// host exception and is billed for it, trace arguments included, until the
+// script's garbage is collected; zend.exception_ignore_args keeps the path out
+// of that retained cost so only a leaked path box can push the ledger over the
+// bound (about 1 KB a call of retained exception remains, a path box is 7.7 KB).
 final class ThrowingFileSystem implements FileSystem
 {
 	public function read(string $path): string { return ''; }
