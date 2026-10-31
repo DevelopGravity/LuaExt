@@ -1248,11 +1248,10 @@ static int luaext_iolib_lines(lua_State *L)
 		 * clause, where a nil is not a value the loop can act on -- upstream
 		 * raises here for the same reason.
 		 *
-		 * The message reads `path` AFTER the release that used to sit above it,
-		 * which was a use-after-free on every refusal this branch exists to
-		 * report. It is safe now for the same reason nothing is released here at
-		 * all: the string belongs to a box on the stack, and the box outlives
-		 * both this message and the unwind that carries it.
+		 * The message is built into a Lua string BEFORE the anchor release below
+		 * frees the box that holds `path`, and the raise reads that Lua string.
+		 * `path` must not be read after luaext_vfs_anchor_release(): passing
+		 * ZSTR_VAL(path) to the raise would be a use-after-free.
 		 */
 		if (refusal != NULL) {
 			zend_string_release(refusal);
