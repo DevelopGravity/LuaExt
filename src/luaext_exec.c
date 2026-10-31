@@ -474,8 +474,16 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		 * A conversion the strided check aborted, or one that finished just as the
 		 * budget ran out, is a breach: the host sees the limit error, with any
 		 * ConversionError left as its previous exception, and nothing half built.
+		 *
+		 * The exception is a refusal for memory only when the converter itself
+		 * threw MemoryLimitError, which the strided abort never does (it throws
+		 * ConversionError). That refusal is the first breach detected, so it is the
+		 * report: the interrupt check would otherwise throw the CPU error over it
+		 * and chain it as previous, naming the breach that came second.
 		 */
-		if (luaext_timers_throw_if_interrupted(sandbox)) {
+		if (!(!converted && EG(exception) != NULL &&
+			  instanceof_function(EG(exception)->ce, luaext_ce_memory_limit_error)) &&
+			luaext_timers_throw_if_interrupted(sandbox)) {
 			if (converted) {
 				zval_ptr_dtor(return_value);
 				ZVAL_UNDEF(return_value);
