@@ -1063,7 +1063,7 @@ bool luaext_phpcall_push(luaext_sandbox *sandbox, lua_State *L, zval *callable, 
 	lua_pushcfunction(L, luaext_phpcall_build_closure);
 	lua_pushlightuserdata(L, &build);
 
-	if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
+	if (luaext_pcall_internal(sandbox, L, 1, 1) != LUA_OK) {
 		luaext_phpcall_throw_lua_failure(L, "expose a PHP callable to Lua as", name);
 		return false;
 	}
@@ -1219,7 +1219,7 @@ bool luaext_phpcall_register_table(luaext_sandbox *sandbox, const char *name, si
 	lua_pushcfunction(L, luaext_phpcall_build_table);
 	lua_pushlightuserdata(L, &build);
 
-	if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+	if (luaext_pcall_internal(sandbox, L, 1, 0) != LUA_OK) {
 		luaext_phpcall_throw_lua_failure(L, "register the Lua library", name);
 		return false;
 	}

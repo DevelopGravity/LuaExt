@@ -136,6 +136,57 @@ void luaext_error_strip(luaext_sandbox *sandbox, lua_State *L, int index);
 void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int status);
 
 /*
+ * The fatal latch: the first fatal breach of a call, recorded when it is raised
+ * so that Lua's own unwind replacing or dropping the error value cannot make a
+ * breach look like anything else. See luaext_fatal_latch.
+ *
+ * luaext_fatal_pending() allocates nothing and raises nothing, so it is safe
+ * wherever a boundary must decide whether a failure is fatal. It is declared in
+ * the vendored hook header, which this file sees through luaext_types.h, because
+ * the collector asks it too.
+ */
+
+/*
+ * Throw the latched breach to the host as its original class (the retained
+ * exception object itself, when a callback threw one) and clear the latch.
+ * Returns false when nothing is latched. Does not pop the stack: the caller
+ * owns whatever value is in flight. `status` classifies only a latched memory
+ * breach and is otherwise unused.
+ */
+bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int status);
+
+/* Release the latch's message and any retained exception, and reset it. */
+void luaext_fatal_clear(luaext_sandbox *sandbox);
+
+/*
+ * A latch scope: the fatal latch belongs to ONE protected call. A nested entry
+ * (in_lua > 0 on the way in) is reached through a host callback while an outer
+ * call may already carry a latched breach, for example from a <close> handler
+ * that calls the host. The outer breach is not the inner call's: delivering it
+ * there would let the host's own catch consume it and the outer script carry
+ * on. Enter moves the outer latch aside, leave drops whatever the inner call
+ * left and restores it. Both are no-ops for an outermost entry.
+ */
+typedef struct {
+	bool nested;
+	luaext_fatal_latch outer;
+} luaext_fatal_scope;
+
+void luaext_fatal_scope_enter(luaext_sandbox *sandbox, luaext_fatal_scope *scope);
+void luaext_fatal_scope_leave(luaext_sandbox *sandbox, luaext_fatal_scope *scope);
+
+/*
+ * lua_pcall for a host-side helper that turns a refusal into a PHP exception of
+ * its own, or swallows it, instead of letting the script's unwind carry it. The
+ * memory hook latches every refused allocation while a call is running, and a
+ * refusal the host recovers from is not the script's breach: this drops a
+ * latch the call itself raised, so the surrounding script call is not failed
+ * for it. A latch that was already set, or any other kind of failure, stays.
+ */
+int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_count,
+						  int result_count);
+
+/*
  * Give the exception currently in flight the chunk name and line a compile
  * failure knows but cannot carry: the chunk never ran, so there is no stack to
  * capture and getLuaLine()/getChunkName() would both answer null.

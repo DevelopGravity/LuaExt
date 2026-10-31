@@ -251,6 +251,9 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 	luaext_require_shutdown(sandbox);
 	luaext_profiler_shutdown(sandbox);
 
+	/* Deferred with the rest, so a retained exception is drained rather than leaked. */
+	luaext_fatal_clear(sandbox);
+
 	L = sandbox->L;
 	sandbox->L = NULL;
 	sandbox->running_L = NULL;
@@ -1281,7 +1284,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 		lua_pushlightuserdata(L, (void *)(uintptr_t)resolved_name);
 		lua_pushlightuserdata(L, (void *)code);
 
-		if (lua_pcall(L, 2, 2, 0) != LUA_OK) {
+		if (luaext_pcall_internal(sandbox, L, 2, 2) != LUA_OK) {
 			lua_pop(L, 1);
 			zend_throw_exception(luaext_ce_memory_limit_error,
 								 "Cannot evaluate a chunk: its cache key does not fit in the "
@@ -1334,7 +1337,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 					lua_pushvalue(L, -4); /* key   */
 					lua_pushvalue(L, -4); /* chunk */
 
-					if (lua_pcall(L, 3, 0, 0) == LUA_OK) {
+					if (luaext_pcall_internal(sandbox, L, 3, 0) == LUA_OK) {
 						sandbox->cached_chunks++;
 					}
 				}
@@ -1624,6 +1627,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, unregister)
 	zend_string *name;
 	lua_State *L;
 	int status;
+	luaext_fatal_scope latch_scope;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 	Z_PARAM_STR(name)
@@ -1660,12 +1664,16 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, unregister)
 
 	lua_pushcfunction(L, luaext_sandbox_clear_global);
 	lua_pushlightuserdata(L, (void *)ZSTR_VAL(name));
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	status = lua_pcall(L, 1, 0, 0);
 
 	if (status != LUA_OK) {
 		luaext_error_throw_from_lua(sandbox, L, status);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		RETURN_THROWS();
 	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	/* Committed only now, and release cannot fail: existence held above. */
 	(void)luaext_sandbox_global_release(sandbox, ZSTR_VAL(name), ZSTR_LEN(name));

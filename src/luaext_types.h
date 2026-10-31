@@ -122,6 +122,22 @@ typedef struct {
 
 #define LUAEXT_ERROR_MAGIC 0x4C584572u /* "LXEr" */
 
+/*
+ * The first fatal breach of a call, recorded on the sandbox when it is raised.
+ *
+ * A fatal's status otherwise travels only as the error VALUE, and Lua's own
+ * unwind (a __close handler's error replacing it, a finaliser's error turned
+ * into a warning) can replace or drop the value. The latch is the truth the
+ * protected boundaries and the host boundary consult instead. It reuses the
+ * error struct so classification is unchanged: `message` is a shared reference
+ * to the userdata's persistent string and `php_exception` an owned reference to
+ * the retained host exception.
+ */
+typedef struct {
+	bool set;
+	luaext_error_ud error;
+} luaext_fatal_latch;
+
 /* -------------------------------------------------------------------------
  * Capabilities
  *
@@ -500,6 +516,9 @@ struct luaext_sandbox {
 	 * raising.
 	 */
 	int no_raise_depth;
+
+	/* The first fatal breach of the current call; see luaext_fatal_latch. */
+	luaext_fatal_latch fatal;
 
 	uint32_t co_live;
 	uint32_t co_depth;

@@ -123,6 +123,18 @@ void luaD_seterrorobj (lua_State *L, TStatus errcode, StkId oldtop) {
 
 
 l_noret luaD_throw (lua_State *L, TStatus errcode) {
+#if LUAEXT_LUA_HOOKS
+  /*
+  ** A refused allocation reaches here as LUA_ERRMEM carrying Lua's own
+  ** preallocated message, never a value the extension produced, so there is
+  ** nothing at a protected boundary to recognise it by once a '__close'
+  ** handler's error has replaced it. Latch it on the sandbox now, for the
+  ** boundaries to read. The hook allocates nothing and cannot raise, and it
+  ** is idempotent, so the re-throw to the main thread below is harmless.
+  */
+  if (errcode == LUA_ERRMEM)
+    luaext_note_memory_error(L);
+#endif
   if (L->errorJmp) {  /* thread has an error handler? */
     L->errorJmp->status = errcode;  /* set status */
     LUAI_THROW(L, L->errorJmp);  /* jump to it */

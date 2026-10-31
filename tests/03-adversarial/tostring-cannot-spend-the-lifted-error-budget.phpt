@@ -44,10 +44,9 @@ $run = static function (string $script) {
 // must not cover it, and the peak must stay near the ceiling rather than
 // wherever the script decided to stop.
 //
-// The class that comes back is the ORIGINAL error, not a memory one: the
-// allocation is refused inside the handler's own protected call, which treats a
-// secondary failure as noise and reports what the script actually raised. The
-// budget assertion beside it is the part that matters.
+// The refused allocation inside the handler is a memory breach, and a breach
+// keeps its class wherever it happens, so the host sees MemoryLimitError. The
+// budget assertion beside it is what bounds the headroom.
 [$outcome, $peak] = $run(<<<'LUA'
 	error(setmetatable({}, {
 		__tostring = function() return ("x"):rep(64 * 1024 * 1024) end,
@@ -104,7 +103,7 @@ printf("genuine exhaustion => %s\n", $outcome);
 
 ?>
 --EXPECT--
-greedy __tostring => RuntimeError, peak within budget: yes
+greedy __tostring => MemoryLimitError, peak within budget: yes
 100 attempts      => peak within budget: yes
 long message      => clamped: yes
 genuine exhaustion => MemoryLimitError

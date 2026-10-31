@@ -19,7 +19,7 @@ LuaExt's entire purpose is running Lua code you do not trust. This document is t
 
 A cross-thread `lua_sethook` "accelerator" appeared in earlier drafts of this design and was **removed as a data race**: `lua_sethook` writes `L->hook`/`hookmask` non-atomically and then walks the `CallInfo` chain writing `ci->u.l.trap`, while the owning thread pushes and pops `CallInfo`s on every call. Upstream's "safe from a signal handler" note means *same-thread* safety, not cross-thread.
 
-The flag is deliberately **sticky** — nothing clears it on raise. That is what stops a `__gc` finaliser continuing after a breach, since Lua's own `GCTM` runs finalisers under a protected call and downgrades any error to a warning.
+The flag is deliberately **sticky** — nothing clears it on raise. That is what stops a `__gc` finaliser continuing after a breach, since Lua's own `GCTM` runs finalisers under a protected call and downgrades any error to a warning. Fatal *status* is latched the same way when it is raised, and `GCTM` also stops on it, so neither a `<close>` handler nor a finaliser can replace the error in flight and have the call carry on.
 
 Finalisers are called only where the limits are live. A patch to the vendored collector (0015) defers them while the host is working outside a call into Lua (construction, argument pushes, `setGlobal()`, result handling) and while a host callback has paused the clocks, and releases them on entry into Lua after the limits are armed. The collector keeps running throughout, so host garbage is still reclaimed with no memory ceiling set. A looping `__gc` therefore cannot hang the process from host-side work, including host PHP running under `billHostTime: false`; deferred finalisers stay queued, as in the emergency collection Lua runs at the memory ceiling, and run in the next timed window.
 
@@ -37,7 +37,7 @@ Finalisers are called only where the limits are live. A patch to the vendored co
 
 One case in that family deserves naming, because passing it does not follow from passing the others. Every fatal LuaExt raises travels as an unforgeable userdata **except** a refused allocation: Lua raises `LUA_ERRMEM` carrying its own preallocated string, since building our marker would itself need to allocate. A wrapper that inspected the error *value* would therefore stop a CPU, wall-clock or output breach and still let a script move its allocation into a coroutine and resume past `memoryBytes`. The check keys on the **status** from `lua_resume`, with `LUA_ERRMEM` named explicitly, and the status is converted back into the fatal marker rather than re-raised as a string — re-raising would leave the enclosing protected call seeing `LUA_ERRRUN`, so a nested `pcall` would catch what the resume refused.
 
-Nine reachable escapes are covered and gating: `pcall`, nested `pcall`, `xpcall`, `__gc`, `<close>`, and — for both the CPU and the memory case — `resume`, `wrap`, nested `resume`, and `resume` inside `xpcall`.
+Nine reachable escapes are covered and gating: `pcall`, nested `pcall`, `xpcall`, `__gc` (including probing withheld features by whether later code ran), `<close>` (including a handler replacing an in-flight fatal), and — for both the CPU and the memory case — `resume`, `wrap`, nested `resume`, and `resume` inside `xpcall`.
 
 ## What this does not defend against
 

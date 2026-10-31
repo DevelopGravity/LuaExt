@@ -233,6 +233,7 @@ static bool luaext_exec_push_values(luaext_sandbox *sandbox, zval *values, uint3
 	int top;
 	int handler;
 	int status;
+	luaext_fatal_scope latch_scope;
 
 	if (!luaext_exec_ready(sandbox)) {
 		return false;
@@ -257,13 +258,17 @@ static bool luaext_exec_push_values(luaext_sandbox *sandbox, zval *values, uint3
 	lua_pushcfunction(L, luaext_exec_push_trampoline);
 	lua_pushlightuserdata(L, &request);
 
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	status = lua_pcall(L, 1, (int)count, handler);
 
 	if (status != LUA_OK) {
 		luaext_error_throw_from_lua(sandbox, L, status);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		lua_settop(L, top);
 		return false;
 	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	/* Leaves only the converted values where the caller expects them. */
 	lua_remove(L, handler);
@@ -291,6 +296,8 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	int outer_no_raise_depth;
 	bool converted;
 	bool interrupted;
+	bool latched;
+	luaext_fatal_scope latch_scope;
 
 	if (!luaext_exec_ready(sandbox)) {
 		return false;
@@ -340,6 +347,9 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	}
 
 	sandbox->lua_calls_in++;
+
+	/* The latch is this call's own; see luaext_fatal_scope. */
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 
 	/*
 	 * VfsQuota::$maxOperations is a budget PER SANDBOX CALL, so it resets here.
@@ -426,11 +436,24 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		luaext_vfs_sweep(sandbox);
 	}
 
-	interrupted = status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
+	/*
+	 * A breach the unwind swallowed: a finaliser or a swept coroutine's <close>
+	 * handler can raise a fatal that no status reports, so the call returns
+	 * LUA_OK. The latch still knows. It outranks the interrupt, being the first
+	 * breach.
+	 */
+	latched = status == LUA_OK && luaext_fatal_throw_latched(sandbox, L, LUA_OK);
+	interrupted = !latched && status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
 
 	converted = false;
 
-	if (!interrupted && status == LUA_OK) {
+	/*
+	 * Nothing is converted once a fatal was delivered: the call failed, and a
+	 * result that cannot cross the boundary would otherwise throw ConversionError
+	 * over the latched breach -- letting the script choose the class the host
+	 * sees, and making the host walk its result for nothing.
+	 */
+	if (!latched && !interrupted && status == LUA_OK) {
 		/*
 		 * Conversion happens INSIDE the window. Doing it after leave_lua left the
 		 * host walking an arbitrarily large result with the watchdog disarmed and
@@ -464,7 +487,7 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 
 	luaext_timers_leave_lua(sandbox, &frame);
 
-	if (interrupted) {
+	if (latched || interrupted) {
 		lua_settop(L, base);
 		converted = false;
 	} else if (status != LUA_OK) {
@@ -479,6 +502,17 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		converted = false;
 	} else {
 		lua_settop(L, base);
+	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
+
+	/*
+	 * The latch's end of life, mirroring luaext_timers_leave_lua() clearing the
+	 * interrupt flag: whatever C code converted a failed status to an exception
+	 * without delivering the latch, it does not survive the outermost call.
+	 */
+	if (sandbox->in_lua == 0) {
+		luaext_fatal_clear(sandbox);
 	}
 
 	/*
@@ -624,6 +658,7 @@ bool luaext_exec_push_path(luaext_sandbox *sandbox, const char *path, size_t pat
 	int top;
 	int handler;
 	int status;
+	luaext_fatal_scope latch_scope;
 
 	if (!luaext_exec_ready(sandbox) || !luaext_exec_path_valid(path, path_len)) {
 		return false;
@@ -647,13 +682,17 @@ bool luaext_exec_push_path(luaext_sandbox *sandbox, const char *path, size_t pat
 	lua_pushcfunction(L, luaext_exec_path_reader);
 	lua_pushlightuserdata(L, &request);
 
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	status = lua_pcall(L, 1, 1, handler);
 
 	if (status != LUA_OK) {
 		luaext_error_throw_from_lua(sandbox, L, status);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		lua_settop(L, top);
 		return false;
 	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	lua_remove(L, handler);
 
@@ -720,6 +759,7 @@ bool luaext_exec_assign_path(luaext_sandbox *sandbox, const char *path, size_t p
 	int base;
 	int handler;
 	int status;
+	luaext_fatal_scope latch_scope;
 
 	if (!luaext_exec_ready(sandbox)) {
 		return false;
@@ -753,13 +793,17 @@ bool luaext_exec_assign_path(luaext_sandbox *sandbox, const char *path, size_t p
 	lua_pushlightuserdata(L, &request);
 	lua_pushvalue(L, value_index);
 
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	status = lua_pcall(L, 2, 0, handler);
 
 	if (status != LUA_OK) {
 		luaext_error_throw_from_lua(sandbox, L, status);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		lua_settop(L, base);
 		return false;
 	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	lua_settop(L, base);
 

@@ -41,6 +41,16 @@ extern size_t luaext_string_limit(struct lua_State *L);
    the Lua heap and any fallback string it pushes is shorter than
    LUAI_MAXSHORTLEN, so the raise cannot re-enter the gate that called it. */
 extern void luaext_raise_string_too_long(struct lua_State *L, size_t len);
+/* Latches LUA_ERRMEM on the sandbox as the call's first fatal breach. Defined
+   by the extension (src/luaext_error.c). 'ldo.c' calls it from luaD_throw:
+   Lua raises a refused allocation itself, so this is the only place it can be
+   seen. Allocates nothing, calls no Lua API and never raises. */
+extern void luaext_note_memory_error(struct lua_State *L);
+/* Non-zero when a fatal breach is latched on the sandbox. Defined by the
+   extension (src/luaext_error.c). 'lgc.c' asks in GCTM so that a finalizer's
+   error propagates instead of becoming a warning. Allocates nothing and never
+   raises. */
+extern int luaext_fatal_pending(struct lua_State *L);
 /* Non-zero while the host is working outside a timed window (or inside a
    host callback that paused the clocks). Defined by the extension
    (src/luaext_timers.c). 'lgc.c' asks before calling a __gc finalizer: the
