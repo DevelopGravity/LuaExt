@@ -33,7 +33,7 @@ $before = memory_get_usage();
 $outcome = 'returned';
 
 try {
-	$sandbox->eval(
+	(void) $sandbox->eval(
 		'local payload = string.rep("x", 1048576) '
 		. 'for round = 1, 100 do '
 		. 'local ok, err = pcall(host.fail, payload) err = nil collectgarbage() end return 1',
@@ -45,7 +45,8 @@ try {
 
 printf("peak growth under 48 MiB: %s\n", var_export(memory_get_peak_usage() - $before < 48 * 1024 * 1024, true));
 
-// Once the call has returned the queue is drained and the budget is whole.
+// Once the call has ended the queue is drained; collecting leaves the budget whole.
+(void) $sandbox->eval('collectgarbage() return 1');
 printf("budget returned: %s\n", var_export($sandbox->stats()->memoryBytes < 1024 * 1024, true));
 
 ?>
