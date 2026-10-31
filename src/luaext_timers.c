@@ -407,8 +407,33 @@ bool luaext_timers_set_wall_limit(luaext_sandbox *sandbox, uint64_t ns)
  * The bracket around every entry into the interpreter
  * ---------------------------------------------------------------------- */
 
+void luaext_timers_gc_park(luaext_sandbox *sandbox)
+{
+	sandbox->gc_parked = true;
+}
+
+void luaext_timers_gc_unpark(luaext_sandbox *sandbox)
+{
+	sandbox->gc_parked = false;
+}
+
+/*
+ * The question the patched collector asks before it calls a finaliser (vendored
+ * patch 0015). Parking does not stop the collector: it keeps reclaiming host
+ * garbage, which is what keeps a host loop bounded when there is no memory
+ * ceiling to force an emergency collection. It only defers the finalisers,
+ * which are script code, to the next window.
+ */
+int luaext_finalizers_deferred(lua_State *L)
+{
+	const luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+	return sandbox != NULL && sandbox->gc_parked;
+}
+
 void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 {
+	frame->gc_was_parked = sandbox->gc_parked;
 	frame->prev_allow_pause = (uint8_t)(sandbox->allow_pause ? 1 : 0);
 	frame->was_paused = luaext_watchdog_pause_mask(sandbox->slot);
 
@@ -419,6 +444,12 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 		 * could reset its own budget by bouncing through PHP.
 		 */
 		luaext_watchdog_arm(sandbox->slot);
+
+		/*
+		 * After the arm, so the first collector step, and any finaliser it
+		 * runs, happens with the limits live.
+		 */
+		luaext_timers_gc_unpark(sandbox);
 		sandbox->allow_pause = true;
 	} else {
 		/*
@@ -440,6 +471,9 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 
 		if (frame->was_paused != 0) {
 			(void)luaext_watchdog_resume(sandbox->slot, frame->was_paused);
+
+			/* The clocks are live again, so finalisers may run; leave_lua puts it back. */
+			luaext_timers_gc_unpark(sandbox);
 		}
 	}
 
@@ -466,6 +500,12 @@ void luaext_timers_leave_lua(luaext_sandbox *sandbox, const luaext_watch_frame *
 		atomic_store_explicit(&sandbox->irq.interrupted, (unsigned char)0, memory_order_relaxed);
 		atomic_store_explicit(&sandbox->irq.reason, (unsigned char)LUAEXT_IRQ_NONE,
 							  memory_order_relaxed);
+
+		/*
+		 * Only the outermost exit parks. A nested exit is still inside an
+		 * enclosing window, and lua_gc() answers -1 while a finaliser runs.
+		 */
+		luaext_timers_gc_park(sandbox);
 	} else {
 		uint8_t live = luaext_watchdog_pause_mask(sandbox->slot);
 		uint8_t restore = (uint8_t)(frame->was_paused & ~live);
@@ -484,6 +524,9 @@ void luaext_timers_leave_lua(luaext_sandbox *sandbox, const luaext_watch_frame *
 		if (restore != 0) {
 			luaext_watchdog_pause(sandbox->slot, restore);
 		}
+
+		/* Finalisers are deferred again exactly where this frame found them. */
+		sandbox->gc_parked = frame->gc_was_parked;
 	}
 
 	sandbox->allow_pause = frame->prev_allow_pause != 0;
@@ -506,6 +549,14 @@ bool luaext_timers_pause(luaext_sandbox *sandbox, uint8_t mask)
 
 	luaext_watchdog_pause(sandbox->slot, mask);
 
+	/*
+	 * With the clocks stopped nothing can bound a finaliser, and the host
+	 * code running now may well allocate in this very sandbox (a callback that
+	 * calls setGlobal, getGlobal, wrapCallable ...), which is a collector step.
+	 * Finalisers wait until the clocks reopen.
+	 */
+	luaext_timers_gc_park(sandbox);
+
 	return true;
 }
 
@@ -525,6 +576,11 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask)
 	 * longjmp has nothing to unwind to.
 	 */
 	(void)luaext_watchdog_resume(sandbox->slot, mask);
+
+	/* Only inside a window, and only once nothing is paused any more. */
+	if (sandbox->in_lua > 0 && luaext_watchdog_pause_mask(sandbox->slot) == 0) {
+		luaext_timers_gc_unpark(sandbox);
+	}
 }
 
 void luaext_timers_php_returned(luaext_sandbox *sandbox)

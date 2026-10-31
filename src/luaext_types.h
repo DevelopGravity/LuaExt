@@ -271,8 +271,9 @@ typedef struct {
 	size_t max_string_length;
 
 	/*
-	 * The parser runs before any interrupt hook can fire, so pathological
-	 * sources are bounded by length rather than by the CPU limit.
+	 * The byte ceiling bounds the memory a hostile source can make the parser
+	 * build; the CPU and wall-clock limits bound its time, because the parse
+	 * runs inside the armed window.
 	 */
 	size_t max_source_bytes;
 
@@ -483,6 +484,14 @@ struct luaext_sandbox {
 	lua_State *running_L;
 
 	int in_lua; /* nesting depth of calls into Lua */
+
+	/*
+	 * Finalisers are deferred (the collector itself keeps running, vendored
+	 * patch 0015) whenever in_lua is zero and whenever a host callback has
+	 * paused the clocks, so a script finaliser can only run where the limits
+	 * can stop it.
+	 */
+	bool gc_parked;
 	int in_php; /* nesting depth of callbacks out to PHP */
 
 	/*

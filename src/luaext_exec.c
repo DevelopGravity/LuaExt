@@ -106,6 +106,9 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	lua_State *L;
 	size_t max_source;
 	int status;
+	int outer_no_raise_depth;
+	bool interrupted;
+	luaext_watch_frame frame;
 
 	if (!luaext_exec_ready(sandbox)) {
 		return false;
@@ -115,12 +118,11 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	max_source = sandbox->policy.limits.max_source_bytes;
 
 	/*
-	 * Before the parser sees a byte of it. Parsing is the one phase no
-	 * interrupt can land in -- the hook that stops a runaway script only runs
-	 * between instructions of a chunk that already compiled -- so a
-	 * pathological source is bounded by its length or not at all. Truncating to
-	 * fit would compile something the caller did not write, which is worse than
-	 * refusing.
+	 * Before the parser sees a byte of it. The parser is bounded twice: by this
+	 * byte ceiling, which caps the memory a hostile source can make it build,
+	 * and by the armed window below, inside which the lexer observes the
+	 * interrupt flag once per token. Truncating to fit would compile something
+	 * the caller did not write, which is worse than refusing.
 	 */
 	if (max_source != 0 && code_len > max_source) {
 		/* SourceLimitError, not SyntaxError: the parser never saw this chunk, so
@@ -142,6 +144,12 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 		return false;
 	}
 
+	/* Timed like every other way into the interpreter: a parse is a loop no
+	 * script instruction ever reaches, so without a window nothing could stop
+	 * it. A breach inside it surfaces as the fatal userdata (status != OK); one
+	 * that lands as the parse finishes is reported here instead. */
+	luaext_timers_enter_lua(sandbox, &frame);
+
 	/*
 	 * The security boundary of the whole extension sits in this one argument.
 	 * Lua has no bytecode verifier and has never claimed one: a crafted binary
@@ -149,7 +157,22 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	 * unreachable from a string an untrusted caller supplied; "bt" is only
 	 * reached once the caller has checked the loadBytecode capability.
 	 */
+	/* A raise inside the parser unwinds only as far as luaD_protectedparser, so
+	 * a no-raise bracket held by an outer frame (a resolver or an autoloader
+	 * that re-entered compile()) is not at risk. Set its depth aside exactly as
+	 * luaext_exec_pcall does, or the debug assertion reports a violation that
+	 * is not one. */
+	outer_no_raise_depth = sandbox->no_raise_depth;
+	sandbox->no_raise_depth = 0;
 	status = luaL_loadbufferx(L, code, code_len, chunk_name, allow_binary ? "bt" : "t");
+	sandbox->no_raise_depth = outer_no_raise_depth;
+	interrupted = status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
+	luaext_timers_leave_lua(sandbox, &frame);
+
+	if (interrupted) {
+		lua_pop(L, 1);
+		return false;
+	}
 
 	if (status != LUA_OK) {
 		/* Pops the message the loader pushed, so the stack is as we found it. */
@@ -405,6 +428,40 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 
 	interrupted = status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
 
+	converted = false;
+
+	if (!interrupted && status == LUA_OK) {
+		/*
+		 * Conversion happens INSIDE the window. Doing it after leave_lua left the
+		 * host walking an arbitrarily large result with the watchdog disarmed and
+		 * the clocks stopped: the time was unbilled, and the strided interrupt
+		 * check in the converter polled a flag that leave_lua had just cleared.
+		 *
+		 * The collector is parked first (idempotent) because the window is still
+		 * armed, and a finaliser must not run script code in the middle of a
+		 * conversion -- the allocations the walk makes would otherwise reach
+		 * luaC_checkGC.
+		 */
+		luaext_timers_gc_park(sandbox);
+
+		converted = luaext_convert_stack_to_array(sandbox, L, handler + 1, lua_gettop(L) - handler,
+												  return_value);
+
+		/*
+		 * A conversion the strided check aborted, or one that finished just as the
+		 * budget ran out, is a breach: the host sees the limit error, with any
+		 * ConversionError left as its previous exception, and nothing half built.
+		 */
+		if (luaext_timers_throw_if_interrupted(sandbox)) {
+			if (converted) {
+				zval_ptr_dtor(return_value);
+				ZVAL_UNDEF(return_value);
+			}
+			converted = false;
+			interrupted = true;
+		}
+	}
+
 	luaext_timers_leave_lua(sandbox, &frame);
 
 	if (interrupted) {
@@ -421,8 +478,6 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		lua_settop(L, base);
 		converted = false;
 	} else {
-		converted = luaext_convert_stack_to_array(sandbox, L, handler + 1, lua_gettop(L) - handler,
-												  return_value);
 		lua_settop(L, base);
 	}
 
@@ -455,11 +510,13 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
  * bracket, and that is a decision rather than an omission. Both run inside a
  * lua_pcall trampoline, so they do execute interpreter code -- but every lookup
  * is raw, no metamethod can run, and the work is bounded by the length of the
- * path. No timing limit can fire usefully inside one. Arming them would put a
- * lock acquisition and a clock read on every getGlobal() and setGlobal() to
- * bound something that cannot run away. The rawness is what makes that safe: if
- * a future change ever lets a metamethod run here, the bracket has to come back
- * with it.
+ * path. They also run with finalisers deferred (see luaext_timers_gc_park, which
+ * covers a call from inside a callback that paused the clocks too), so no
+ * finaliser can run either. Arming them would put a lock acquisition and
+ * a clock read on every getGlobal() and setGlobal() to bound something that
+ * cannot run away. The rawness and the deferred finalisers are what make that
+ * safe: if a future change ever lets a metamethod run here, the bracket has to
+ * come back with it.
  * ---------------------------------------------------------------------- */
 
 typedef struct {

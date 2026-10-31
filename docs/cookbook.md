@@ -529,9 +529,12 @@ Three things make it fit that job rather than `compile()` in a `try`/`catch`:
   delete something cannot do so by being validated.
 - **The sandbox's limits apply**, because it is an instance method. `maxSourceBytes` above
   refuses an oversized submission before the parser sees it — and reports `valid: false`
-  with a `line` of `null`, since a size refusal has no position in the file.
-- **Only a parse failure is data.** A closed sandbox or a cross-thread call still throws:
-  those say something went wrong on the *host*, and reporting them as "your Lua is
+  with a `line` of `null`, since a size refusal has no position in the file. The CPU and
+  wall-clock limits bound the parse too: a breach throws `CpuLimitError`,
+  `WallClockLimitError` or `HostAbortError` rather than returning `valid: false`, and a reused sandbox whose
+  lifetime budget is already spent refuses to validate at all.
+- **Only a parse failure is data.** A closed sandbox, a cross-thread call or a limit breach
+  still throws: those say something went wrong on the *host*, and reporting them as "your Lua is
   invalid" would send the author looking at code that is fine.
 
 `ValidationResult` is `JsonSerializable`, so it can go straight back to a form or an API:

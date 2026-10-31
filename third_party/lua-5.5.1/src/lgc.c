@@ -1040,6 +1040,18 @@ static void GCTM (lua_State *L) {
 
 
 /*
+** luaext: true while finalizers must not run, i.e. while the host works
+** outside a timed window. Same effect as an emergency collection, which
+** is what makes it safe: the cycle completes and the finalizers stay queued.
+*/
+#if LUAEXT_LUA_HOOKS
+#define deferfinalizers(L)	luaext_finalizers_deferred(L)
+#else
+#define deferfinalizers(L)	0
+#endif
+
+
+/*
 ** call all pending finalizers
 */
 static void callallpendingfinalizers (lua_State *L) {
@@ -1339,7 +1351,8 @@ static void finishgencycle (lua_State *L, global_State *g) {
   correctgraylists(g);
   checkSizes(L, g);
   g->gcstate = GCSpropagate;  /* skip restart */
-  if (g->tobefnz != NULL && !g->gcemergency && luaD_checkminstack(L))
+  if (g->tobefnz != NULL && !g->gcemergency && !deferfinalizers(L) &&
+      luaD_checkminstack(L))
     callallpendingfinalizers(L);
 }
 
@@ -1713,7 +1726,8 @@ static l_mem singlestep (lua_State *L, int fast) {
       break;
     }
     case GCScallfin: {  /* call finalizers */
-      if (g->tobefnz && !g->gcemergency && luaD_checkminstack(L)) {
+      if (g->tobefnz && !g->gcemergency && !deferfinalizers(L) &&
+          luaD_checkminstack(L)) {
         g->gcstopem = 0;  /* ok collections during finalizers */
         GCTM(L);  /* call one finalizer */
         stepresult = CWUFIN;

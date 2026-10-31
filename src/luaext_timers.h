@@ -131,6 +131,7 @@ void luaext_timers_install_fallback_hook(luaext_sandbox *sandbox);
 typedef struct {
 	uint8_t was_paused;
 	uint8_t prev_allow_pause;
+	bool gc_was_parked;
 } luaext_watch_frame;
 
 /*
@@ -144,6 +145,17 @@ typedef struct {
  */
 void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame);
 void luaext_timers_leave_lua(luaext_sandbox *sandbox, const luaext_watch_frame *frame);
+
+/*
+ * Defer finalisers while the host is working, and release them on the outermost
+ * entry into Lua. A finaliser is script code, so it must only ever run where the
+ * limits are armed. The collector itself is NOT stopped: it keeps reclaiming
+ * host garbage (patch 0015 only holds back the finaliser calls), so a host loop
+ * stays bounded with no memory ceiling set. Parking also covers a host callback
+ * that has paused the clocks, which is host PHP with nothing timing it.
+ */
+void luaext_timers_gc_park(luaext_sandbox *sandbox);
+void luaext_timers_gc_unpark(luaext_sandbox *sandbox);
 
 /* -------------------------------------------------------------------------
  * Pausing, for the PHP-callback boundary and the VFS bracket

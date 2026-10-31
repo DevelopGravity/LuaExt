@@ -1,0 +1,79 @@
+Subject: let the host defer finalizers without stopping the collector
+
+A __gc finalizer is script code. Stopping the collector while the host works
+(lua_gc(LUA_GCSTOP)) keeps finalizers out of host-side work, but it also
+stops the collector reclaiming anything there, so a host that only calls
+setGlobal/getGlobal grows without bound when no memory ceiling exists. The
+only other reclaimer is the emergency collection, which needs an allocation
+failure.
+
+'luaext_finalizers_deferred' is asked at the two places that call finalizers
+from a cycle. While it answers non-zero the cycle runs and frees everything
+it can, and the queued finalizers wait for the next collection, as in an
+emergency collection (which already skips them for the same reason). Close
+and an explicit collectgarbage("collect") from a script are unaffected: the
+extension answers zero inside a timed window, and lua_close() calls the
+finalizers directly.
+
+Behind LUAEXT_LUA_HOOKS, so a build without it is byte-identical to
+stock upstream Lua.
+
+diff --color -Naur a/src/lgc.c b/src/lgc.c
+--- a/src/lgc.c	2026-10-30 18:50:30
++++ b/src/lgc.c	2026-10-30 18:50:38
+@@ -1040,6 +1040,18 @@
+ 
+ 
+ /*
++** luaext: true while finalizers must not run, i.e. while the host works
++** outside a timed window. Same effect as an emergency collection, which
++** is what makes it safe: the cycle completes and the finalizers stay queued.
++*/
++#if LUAEXT_LUA_HOOKS
++#define deferfinalizers(L)	luaext_finalizers_deferred(L)
++#else
++#define deferfinalizers(L)	0
++#endif
++
++
++/*
+ ** call all pending finalizers
+ */
+ static void callallpendingfinalizers (lua_State *L) {
+@@ -1339,7 +1351,8 @@
+   correctgraylists(g);
+   checkSizes(L, g);
+   g->gcstate = GCSpropagate;  /* skip restart */
+-  if (g->tobefnz != NULL && !g->gcemergency && luaD_checkminstack(L))
++  if (g->tobefnz != NULL && !g->gcemergency && !deferfinalizers(L) &&
++      luaD_checkminstack(L))
+     callallpendingfinalizers(L);
+ }
+ 
+@@ -1713,7 +1726,8 @@
+       break;
+     }
+     case GCScallfin: {  /* call finalizers */
+-      if (g->tobefnz && !g->gcemergency && luaD_checkminstack(L)) {
++      if (g->tobefnz && !g->gcemergency && !deferfinalizers(L) &&
++          luaD_checkminstack(L)) {
+         g->gcstopem = 0;  /* ok collections during finalizers */
+         GCTM(L);  /* call one finalizer */
+         stepresult = CWUFIN;
+diff --color -Naur a/src/luaext_lua_hooks.h b/src/luaext_lua_hooks.h
+--- a/src/luaext_lua_hooks.h	2026-10-30 18:50:30
++++ b/src/luaext_lua_hooks.h	2026-10-30 18:50:38
+@@ -41,6 +41,13 @@
+    the Lua heap and any fallback string it pushes is shorter than
+    LUAI_MAXSHORTLEN, so the raise cannot re-enter the gate that called it. */
+ extern void luaext_raise_string_too_long(struct lua_State *L, size_t len);
++/* Non-zero while the host is working outside a timed window (or inside a
++   host callback that paused the clocks). Defined by the extension
++   (src/luaext_timers.c). 'lgc.c' asks before calling a __gc finalizer: the
++   collector keeps running and reclaiming, but a finalizer is script code and
++   must only ever run where the limits can stop it. Deferred finalizers stay
++   queued, exactly as in an emergency collection, and run at the next window. */
++extern int luaext_finalizers_deferred(struct lua_State *L);
+ #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
+ /* The hot-path load is relaxed: it only answers "is anything pending?", and
+    costs nothing when nothing is. Ordering is established on the slow path

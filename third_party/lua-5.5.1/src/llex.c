@@ -586,6 +586,12 @@ static int llex (LexState *ls, SemInfo *seminfo) {
 
 
 void luaX_next (LexState *ls) {
+#if LUAEXT_LUA_HOOKS
+  /* luaext: the parser is a C loop no hook or VM back edge can reach. One
+  ** relaxed load per token keeps a hostile source interruptible; the walk
+  ** a single token can trigger (luaK_concat) is bounded by maxSourceBytes. */
+  LUAEXT_CHECK(ls->L);
+#endif
   ls->lastline = ls->linenumber;
   if (ls->lookahead.token != TK_EOS) {  /* is there a look-ahead token? */
     ls->t = ls->lookahead;  /* use this one */

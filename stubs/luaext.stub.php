@@ -374,8 +374,9 @@ final readonly class Limits
     public int $maxStringLength;
 
     /**
-     * Longest chunk that may be compiled. The parser runs before any interrupt
-     * can fire, so pathological sources are bounded by length rather than CPU.
+     * Longest chunk that may be compiled. The byte ceiling bounds the memory a
+     * hostile source can make the parser build; the CPU and wall-clock limits
+     * bound the time it can spend, because the parse runs inside the armed window.
      */
     public int $maxSourceBytes;
 
@@ -811,6 +812,8 @@ final class Sandbox
      *
      * @throws Exception\SyntaxError if the chunk does not parse.
      * @throws Exception\ClosedSandboxError if the sandbox is closed.
+     * @throws Exception\CpuLimitError|Exception\WallClockLimitError|Exception\HostAbortError
+     *         if a limit is breached, or interrupt() lands, while parsing.
      */
     public function compile(string $code, string $chunkName = '=(load)'): LuaFunction {}
 
@@ -830,7 +833,9 @@ final class Sandbox
      * Only a refusal about the SCRIPT comes back as a result -- it does not
      * parse, or it is bigger than this sandbox accepts. A closed sandbox, a
      * cross-thread call, or an interpreter that cannot grow its stack are host
-     * problems rather than statements about the script, and still throw.
+     * problems rather than statements about the script, and still throw. So
+     * does a breach of the CPU or wall-clock limit while parsing (or an
+     * interrupt() that lands there): it propagates and is not reported as invalid.
      *
      * Unlike compile() and eval(), a chunk name carrying neither '=' nor '@' is
      * normalised to '@name'. Lua would otherwise treat it as source text and
@@ -839,6 +844,8 @@ final class Sandbox
      *
      * @throws Exception\ClosedSandboxError if the sandbox is closed.
      * @throws Exception\ThreadAffinityError if called from another thread.
+     * @throws Exception\CpuLimitError|Exception\WallClockLimitError|Exception\HostAbortError
+     *         if a limit is breached, or interrupt() lands, while parsing.
      */
     #[\NoDiscard]
     public function validate(string $code, string $chunkName = '=(load)'): ValidationResult {}
@@ -851,6 +858,8 @@ final class Sandbox
      *
      * @throws Exception\CapabilityError if the capability is not enabled.
      * @throws Exception\SyntaxError if the blob is not a valid chunk.
+     * @throws Exception\CpuLimitError|Exception\WallClockLimitError|Exception\HostAbortError
+     *         if a limit is breached, or interrupt() lands, while loading.
      */
     public function compileBinary(string $bytecode, string $chunkName = '=(binary)'): LuaFunction {}
 

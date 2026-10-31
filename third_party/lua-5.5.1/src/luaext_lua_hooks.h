@@ -41,6 +41,13 @@ extern size_t luaext_string_limit(struct lua_State *L);
    the Lua heap and any fallback string it pushes is shorter than
    LUAI_MAXSHORTLEN, so the raise cannot re-enter the gate that called it. */
 extern void luaext_raise_string_too_long(struct lua_State *L, size_t len);
+/* Non-zero while the host is working outside a timed window (or inside a
+   host callback that paused the clocks). Defined by the extension
+   (src/luaext_timers.c). 'lgc.c' asks before calling a __gc finalizer: the
+   collector keeps running and reclaiming, but a finalizer is script code and
+   must only ever run where the limits can stop it. Deferred finalizers stay
+   queued, exactly as in an emergency collection, and run at the next window. */
+extern int luaext_finalizers_deferred(struct lua_State *L);
 #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
 /* The hot-path load is relaxed: it only answers "is anything pending?", and
    costs nothing when nothing is. Ordering is established on the slow path
