@@ -409,7 +409,23 @@ static PHP_RSHUTDOWN_FUNCTION(luaext)
 	 */
 	while ((sandbox = LUAEXT_G(live_sandboxes)) != NULL) {
 		GC_ADDREF(&sandbox->std);
-		luaext_sandbox_close(sandbox);
+
+		/*
+		 * A close can bail out (a destructor's exit()); the close has already
+		 * freed what it owned. Mirror shutdown_destructors' own catch -- no
+		 * destructor may run after a bailout -- and keep walking, so the
+		 * sandboxes behind this one are still closed.
+		 */
+		zend_try
+		{
+			luaext_sandbox_close(sandbox);
+		}
+		zend_catch
+		{
+			zend_objects_store_mark_destructed(&EG(objects_store));
+		}
+		zend_end_try();
+
 		OBJ_RELEASE(&sandbox->std);
 	}
 

@@ -75,4 +75,11 @@ void luaext_defer_drain(luaext_sandbox *sandbox);
 /* Release the queue's own storage. Drains first. */
 void luaext_defer_shutdown(luaext_sandbox *sandbox);
 
+/*
+ * Free the queue's storage after a bailout WITHOUT releasing what it holds: no
+ * host code may run once a bailout is unwinding. The queued host values are
+ * request memory the engine reclaims wholesale.
+ */
+void luaext_defer_discard(luaext_sandbox *sandbox);
+
 #endif /* LUAEXT_DEFER_H */

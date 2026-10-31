@@ -228,9 +228,39 @@ static unsigned int luaext_sandbox_seed(const luaext_policy *policy)
 	return seed;
 }
 
+/*
+ * What a close cut short by a bailout still owns, freed without running any
+ * host code. A bailout means exit() or a fatal is unwinding the request: a
+ * destructor run from here would execute user code after that was requested
+ * (PHP itself marks every object destructed in this situation), so only
+ * persistent structures are touched. The host values still queued are request
+ * memory the engine reclaims wholesale.
+ *
+ * state_closed says whether lua_close() had returned. If it had not, the heap
+ * is abandoned exactly as the in_lua/panicked branch of luaext_sandbox_close
+ * abandons it -- its finalisers never run and nothing reads it again, which
+ * is also what makes freeing the records that heap pointed at safe.
+ */
+static void luaext_sandbox_reclaim_after_bailout(luaext_sandbox *sandbox, bool state_closed)
+{
+	(void)state_closed;
+
+	luaext_defer_discard(sandbox);
+	luaext_proxy_shutdown(sandbox);
+
+	if (sandbox->claimed_globals != NULL) {
+		zend_hash_destroy(sandbox->claimed_globals);
+		pefree(sandbox->claimed_globals, 1);
+		sandbox->claimed_globals = NULL;
+	}
+
+	ZVAL_UNDEF(&sandbox->config_zv);
+}
+
 void luaext_sandbox_close(luaext_sandbox *sandbox)
 {
-	lua_State *L;
+	lua_State *volatile L = NULL;
+	volatile bool lua_closed = false;
 
 	if (sandbox->closed) {
 		return;
@@ -249,99 +279,117 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 	luaext_sandbox_unlink(sandbox);
 
 	/*
-	 * Before lua_close(). Detaching deliberately leaves the interrupt RAISED
-	 * -- see luaext_timers_detach for the reasoning -- so a script __gc
-	 * finaliser cannot hang teardown; the vendored patch 0008's L->errorJmp
-	 * check is what keeps its cut-short error on the warning path instead of
-	 * aborting the close.
+	 * Everything past this point can run host code, and a bailout (a destructor's
+	 * exit(), a fatal) longjmps over this frame. This catch is NOT the forbidden
+	 * one in luaext_phpcall.c: that comment bans restoring the in_lua/in_php
+	 * counters, which is the evidence close uses to tell a call was abandoned.
+	 * This one restores nothing -- it frees persistent memory only, then keeps
+	 * propagating -- and in_lua was read before it, so the evidence is intact.
 	 */
-	luaext_timers_detach(sandbox);
-	luaext_output_shutdown(sandbox);
-	luaext_vfs_shutdown(sandbox);
-	luaext_require_shutdown(sandbox);
-	luaext_profiler_shutdown(sandbox);
-
-	/* Deferred with the rest, so a retained exception is drained rather than leaked. */
-	luaext_fatal_clear(sandbox);
-
-	L = sandbox->L;
-	sandbox->L = NULL;
-	sandbox->running_L = NULL;
-
-	/*
-	 * A STATE THAT IS STILL EXECUTING IS NOT CLOSED. It is abandoned.
-	 *
-	 * in_lua counts entries into the interpreter and is decremented by the
-	 * bracket that incremented it -- so reaching here with it above zero means
-	 * that bracket never ran, which means something longjmp'd straight over it.
-	 * PHP does exactly that: a fatal error, PHP's own memory_limit, and
-	 * max_execution_time all zend_bailout, and a bailout runs no C cleanup, so
-	 * it leaves the Lua VM frames on the C stack and this sandbox's bookkeeping
-	 * describing a call that is still notionally in progress.
-	 *
-	 * lua_close() on such a state walks a CallInfo chain whose C frames are gone
-	 * and runs every pending __gc finaliser -- which is untrusted Lua -- against
-	 * it. That is undefined behaviour reachable from ordinary host code, and no
-	 * amount of it happening to work on a simple case makes it defined.
-	 *
-	 * So the heap is deliberately leaked, for exactly the reason the panic path
-	 * above leaks it: it is malloc'd rather than emalloc'd, so PHP's allocator
-	 * will not reclaim it, and the process pays for the life of the request.
-	 * (Under luaext.use_zend_mm the blocks are request memory and the arena
-	 * reclaims them at shutdown -- the abandonment is the same, only the
-	 * bill's lifetime differs.) That is the price of a condition that should
-	 * not occur, and it is a much better price than a use-after-free. A debug
-	 * build WILL report this as a leak in that case; that report is correct
-	 * and must not be "fixed".
-	 *
-	 * A state that panicked is abandoned for the same reason and on the same
-	 * terms. The panic handler above bails out past this function entirely, so
-	 * the sweep that eventually arrives here is the FIRST look anything takes
-	 * at that interpreter -- and it is one whose error was raised with no
-	 * handler to take it, which is not a state to run finalisers on. Honouring
-	 * the flag is what makes the promise recorded up there true; closing such
-	 * a state instead would be reclaiming a heap the panic path has already
-	 * accounted for as lost.
-	 *
-	 * The ordinary paths are unaffected: by the time a destructor or the
-	 * RSHUTDOWN sweep runs normally, no call is in progress, in_lua is zero
-	 * and nothing has panicked.
-	 */
-	if (L != NULL && sandbox->in_lua == 0 && !sandbox->panicked) {
-		lua_close(L);
-	} else if (L != NULL) {
+	zend_try
+	{
 		/*
-		 * The abandoned state's finalisers will never run, so the PHP
-		 * references its proxies hold would leak with the heap. The heap's
-		 * loss is the price documented above; the objects need not be —
-		 * the live-proxy list knows each one, and the leaked heap is
-		 * precisely what keeps those payloads valid to read.
+		 * Before lua_close(). Detaching deliberately leaves the interrupt RAISED
+		 * -- see luaext_timers_detach for the reasoning -- so a script __gc
+		 * finaliser cannot hang teardown; the vendored patch 0008's L->errorJmp
+		 * check is what keeps its cut-short error on the warning path instead of
+		 * aborting the close.
 		 */
-		luaext_proxy_release_abandoned(sandbox);
+		luaext_timers_detach(sandbox);
+		luaext_output_shutdown(sandbox);
+		luaext_vfs_shutdown(sandbox);
+		luaext_require_shutdown(sandbox);
+		luaext_profiler_shutdown(sandbox);
+
+		/* Deferred with the rest, so a retained exception is drained rather than leaked. */
+		luaext_fatal_clear(sandbox);
+
+		L = sandbox->L;
+		sandbox->L = NULL;
+		sandbox->running_L = NULL;
+
+		/*
+		 * A STATE THAT IS STILL EXECUTING IS NOT CLOSED. It is abandoned.
+		 *
+		 * in_lua counts entries into the interpreter and is decremented by the
+		 * bracket that incremented it -- so reaching here with it above zero means
+		 * that bracket never ran, which means something longjmp'd straight over it.
+		 * PHP does exactly that: a fatal error, PHP's own memory_limit, and
+		 * max_execution_time all zend_bailout, and a bailout runs no C cleanup, so
+		 * it leaves the Lua VM frames on the C stack and this sandbox's bookkeeping
+		 * describing a call that is still notionally in progress.
+		 *
+		 * lua_close() on such a state walks a CallInfo chain whose C frames are gone
+		 * and runs every pending __gc finaliser -- which is untrusted Lua -- against
+		 * it. That is undefined behaviour reachable from ordinary host code, and no
+		 * amount of it happening to work on a simple case makes it defined.
+		 *
+		 * So the heap is deliberately leaked, for exactly the reason the panic path
+		 * above leaks it: it is malloc'd rather than emalloc'd, so PHP's allocator
+		 * will not reclaim it, and the process pays for the life of the request.
+		 * (Under luaext.use_zend_mm the blocks are request memory and the arena
+		 * reclaims them at shutdown -- the abandonment is the same, only the
+		 * bill's lifetime differs.) That is the price of a condition that should
+		 * not occur, and it is a much better price than a use-after-free. A debug
+		 * build WILL report this as a leak in that case; that report is correct
+		 * and must not be "fixed".
+		 *
+		 * A state that panicked is abandoned for the same reason and on the same
+		 * terms. The panic handler above bails out past this function entirely, so
+		 * the sweep that eventually arrives here is the FIRST look anything takes
+		 * at that interpreter -- and it is one whose error was raised with no
+		 * handler to take it, which is not a state to run finalisers on. Honouring
+		 * the flag is what makes the promise recorded up there true; closing such
+		 * a state instead would be reclaiming a heap the panic path has already
+		 * accounted for as lost.
+		 *
+		 * The ordinary paths are unaffected: by the time a destructor or the
+		 * RSHUTDOWN sweep runs normally, no call is in progress, in_lua is zero
+		 * and nothing has panicked.
+		 */
+		if (L != NULL && sandbox->in_lua == 0 && !sandbox->panicked) {
+			lua_close(L);
+			lua_closed = true;
+		} else if (L != NULL) {
+			/*
+			 * The abandoned state's finalisers will never run, so the PHP
+			 * references its proxies hold would leak with the heap. The heap's
+			 * loss is the price documented above; the objects need not be —
+			 * the live-proxy list knows each one, and the leaked heap is
+			 * precisely what keeps those payloads valid to read.
+			 */
+			luaext_proxy_release_abandoned(sandbox);
+		}
+
+		/*
+		 * After lua_close(), which is the whole point: closing runs every pending
+		 * finaliser, and those hand their PHP references here rather than releasing
+		 * them mid-sweep. By this line the state does not exist, so a __destruct
+		 * released below cannot re-enter it -- the sandbox is already marked closed,
+		 * so one that touches it gets a ClosedSandboxError rather than undefined
+		 * behaviour.
+		 */
+		luaext_defer_shutdown(sandbox);
+
+		/* After the drain: registry records are never read by finalisers, and the
+		 * proxy GC list they anchor is gone with the state. */
+		luaext_proxy_shutdown(sandbox);
+
+		if (sandbox->claimed_globals != NULL) {
+			zend_hash_destroy(sandbox->claimed_globals);
+			pefree(sandbox->claimed_globals, 1);
+			sandbox->claimed_globals = NULL;
+		}
+
+		zval_ptr_dtor(&sandbox->config_zv);
+		ZVAL_UNDEF(&sandbox->config_zv);
 	}
-
-	/*
-	 * After lua_close(), which is the whole point: closing runs every pending
-	 * finaliser, and those hand their PHP references here rather than releasing
-	 * them mid-sweep. By this line the state does not exist, so a __destruct
-	 * released below cannot re-enter it -- the sandbox is already marked closed,
-	 * so one that touches it gets a ClosedSandboxError rather than undefined
-	 * behaviour.
-	 */
-	luaext_defer_shutdown(sandbox);
-
-	/* After the drain: registry records are never read by finalisers, and the
-	 * proxy GC list they anchor is gone with the state. */
-	luaext_proxy_shutdown(sandbox);
-
-	if (sandbox->claimed_globals != NULL) {
-		zend_hash_destroy(sandbox->claimed_globals);
-		pefree(sandbox->claimed_globals, 1);
-		sandbox->claimed_globals = NULL;
+	zend_catch
+	{
+		luaext_sandbox_reclaim_after_bailout(sandbox, lua_closed);
+		zend_bailout();
 	}
-
-	zval_ptr_dtor(&sandbox->config_zv);
-	ZVAL_UNDEF(&sandbox->config_zv);
+	zend_end_try();
 }
 
 /* -------------------------------------------------------------------------
