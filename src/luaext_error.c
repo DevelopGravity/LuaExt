@@ -786,9 +786,24 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 			 */
 			zend_clear_exception();
 
-			for (int drain = 0; EG(exception) != NULL && drain < LUAEXT_ERROR_DRAIN_LIMIT;
+			/*
+			 * A destructor that called exit() leaves PHP's unwind sentinel
+			 * pending. Clearing it would cancel the exit, so the drain stops at
+			 * it and leaves it where it is.
+			 */
+			for (int drain = 0;
+				 EG(exception) != NULL && drain < LUAEXT_ERROR_DRAIN_LIMIT &&
+				 !zend_is_unwind_exit(EG(exception)) && !zend_is_graceful_exit(EG(exception));
 				 drain++) {
 				zend_clear_exception();
+			}
+
+			/* Route it as the exit case above does: a fatal abort, so the script
+			 * cannot pcall its way past the exit the host asked for. */
+			if (EG(exception) != NULL &&
+				(zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)))) {
+				luaext_error_raise(L, LUAEXT_ERR_ABORT, true, "%s",
+								   "the host ended the request from inside a callback");
 			}
 		}
 	}

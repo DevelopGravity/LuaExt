@@ -862,6 +862,8 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 
 		if (now >= call_started_ns && now - call_started_ns >= LUAEXT_PHPCALL_SAMPLE_AFTER_NS &&
 			luaext_timers_final_check(sandbox)) {
+			/* Raising without consuming the count: do not leave it for a later raise. */
+			sandbox->failed_call_argument_bytes = 0;
 			luaext_raise_interrupt(L);
 		}
 	}
