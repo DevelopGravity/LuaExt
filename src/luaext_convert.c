@@ -1089,6 +1089,22 @@ static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_c
 	return cost + (after > before ? after - before : 0);
 }
 
+/*
+ * True when inserting the integer-keyed entry `child` allocates nothing: the
+ * table is initialised and has a free slot (a packed table also needs the key
+ * inside its current size). Mirrors the early return of luaext_convert_insert_cost.
+ */
+static inline bool luaext_convert_index_insert_is_free(const HashTable *target,
+													   const luaext_convert_step *child)
+{
+	if (HT_FLAGS(target) & HASH_FLAG_UNINITIALIZED) {
+		return false;
+	}
+
+	return HT_IS_PACKED(target) ? (zend_ulong)child->key_index < target->nTableSize
+								: target->nNumUsed < target->nTableSize;
+}
+
 static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_convert_step *step,
 								 uint32_t depth, zval *out)
 {
@@ -1245,12 +1261,19 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		 * table's own state, so the charge tracks the real allocation however
 		 * the script shaped the table.
 		 */
-		size_t transient = 0;
-		size_t insert_cost = luaext_convert_insert_cost(target, &child, &transient);
+		/*
+		 * An integer key into a table that already has room allocates nothing
+		 * (insert_cost would be 0 and account would add 0), so the packed and
+		 * list-like result, the commonest large one, skips both calls.
+		 */
+		if (!(child.key_stores_as_index && luaext_convert_index_insert_is_free(target, &child))) {
+			size_t transient = 0;
+			size_t insert_cost = luaext_convert_insert_cost(target, &child, &transient);
 
-		if (!luaext_convert_account(ctx, insert_cost, transient, step)) {
-			zval_ptr_dtor(&element);
-			goto failed;
+			if (!luaext_convert_account(ctx, insert_cost, transient, step)) {
+				zval_ptr_dtor(&element);
+				goto failed;
+			}
 		}
 
 		if (child.key_stores_as_index) {
