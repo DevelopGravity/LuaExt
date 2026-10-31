@@ -19,7 +19,10 @@
  * what makes a stale entry harmless rather than a source of early trips.
  *
  * Lock order is watchdog.lock -> slot.lock, never reversed. The pool lock is a
- * leaf: nothing else is ever taken while it is held. luaext_watchdog_release()
+ * leaf: nothing else is ever taken while it is held -- except in the fork
+ * prepare handler, which takes it first and every other lock under it. That
+ * cannot cycle, because no path holds a slot or watchdog lock while waiting for
+ * the pool. luaext_watchdog_release()
  * deliberately takes NEITHER the watchdog lock nor the pool lock in the same
  * breath as a slot lock, because it runs on every sandbox teardown and making
  * that path contend for a process-wide lock would be a real bottleneck under a
@@ -88,6 +91,13 @@ struct luaext_watch_slot {
 	 * into a validity problem -- and a validity problem is one a counter solves.
 	 */
 	uint64_t generation;
+
+	/*
+	 * Which thread built this slot. Written under the slot lock in acquire and
+	 * read only by the fork handlers, which use it to find the slots whose CPU
+	 * clock names the forking thread.
+	 */
+	uintptr_t owner;
 
 	/*
 	 * The interrupt flags of the sandbox that owns this slot, and NOTHING else
@@ -724,6 +734,163 @@ void luaext_watchdog_prime(void)
 }
 
 /* -------------------------------------------------------------------------
+ * fork()
+ *
+ * The watchdog is a thread and fork() copies only the calling one. Without
+ * these handlers a child inherits "the thread is running", a once-flag that says
+ * it never needs starting, a heap nobody services, and possibly a lock the
+ * vanished thread held. Prepare quiesces everything the watchdog owns; the
+ * parent just lets go; the child discards the dead thread and lets the existing
+ * lazy start (ensure_thread, on the next arm) bring a fresh one back.
+ * ---------------------------------------------------------------------- */
+
+/* Defined with the segment helpers further down. */
+static void luaext_watch_open(luaext_watch_slot *slot, uint8_t mask);
+static void luaext_watch_close(luaext_watch_slot *slot, uint8_t mask);
+
+static struct {
+	bool registered; /* handlers cannot be unregistered, so only ever once */
+	bool held;		 /* prepare took the locks and nobody has released them */
+} luaext_watch_fork;
+
+/* Child only. The slot's clock handle names the parent's thread; take the
+ * forking thread's own and rebase an open CPU segment on it (prepare folded the
+ * pre-fork spend into cpu_used). A recapture that fails while idle leaves the
+ * slot exactly as a failed capture at acquire() does (clock_ok false); one that
+ * fails mid-segment fails closed like the rest of the file: unmeasurable must
+ * mean stopped, and cpu_open_failed makes evaluate() raise CPU. */
+static void luaext_watch_fork_rebase_clock(luaext_watch_slot *slot)
+{
+	luaext_clock_release(&slot->clock);
+	slot->clock_ok = luaext_clock_capture_self(&slot->clock);
+
+	if ((slot->open & LUAEXT_WATCH_CPU) != 0) {
+		uint64_t now = 0;
+
+		if (slot->clock_ok && luaext_clock_read(&slot->clock, &now)) {
+			slot->cpu_base = now;
+		} else {
+			slot->open = (uint8_t)(slot->open & ~LUAEXT_WATCH_CPU);
+			slot->cpu_open_failed = true;
+		}
+	}
+}
+
+static void luaext_watch_fork_unlock_slots(bool child)
+{
+	luaext_watch_block *block;
+	uintptr_t self = luaext_thread_self();
+
+	for (block = luaext_watch_pool.blocks; block != NULL; block = block->next) {
+		size_t index;
+
+		for (index = 0; index < LUAEXT_WATCH_BLOCK_SLOTS; index++) {
+			luaext_watch_slot *slot = &block->slots[index];
+
+			if (child) {
+				slot->queued = false;
+
+				if (slot->irq != NULL && slot->owner == self) {
+					luaext_watch_fork_rebase_clock(slot);
+				}
+			}
+
+			luaext_mutex_unlock(&slot->lock);
+		}
+	}
+}
+
+static void luaext_watch_fork_prepare(void)
+{
+	luaext_watch_block *block;
+	uintptr_t self;
+
+	if (!luaext_watch.ready || !luaext_watch_pool.ready) {
+		luaext_watch_fork.held = false;
+		return;
+	}
+
+	/* Pool first: with it held no block can be added, so the walk below sees
+	 * exactly the slots the parent and child handlers will walk. */
+	luaext_mutex_lock(&luaext_watch_pool.lock);
+	luaext_mutex_lock(&luaext_watch.lock);
+
+	self = luaext_thread_self();
+
+	for (block = luaext_watch_pool.blocks; block != NULL; block = block->next) {
+		size_t index;
+
+		for (index = 0; index < LUAEXT_WATCH_BLOCK_SLOTS; index++) {
+			luaext_watch_slot *slot = &block->slots[index];
+
+			luaext_mutex_lock(&slot->lock);
+
+			/* Fold the forking thread's open CPU segments into cpu_used, so the
+			 * child inherits the pre-fork spend instead of a segment whose base is
+			 * on a clock it cannot read. Harmless in the parent: close bills the
+			 * segment and open rebases it on the same clock. */
+			if (slot->irq != NULL && slot->owner == self && (slot->open & LUAEXT_WATCH_CPU) != 0) {
+				luaext_watch_close(slot, LUAEXT_WATCH_CPU);
+				luaext_watch_open(slot, LUAEXT_WATCH_CPU);
+			}
+		}
+	}
+
+	luaext_watch_fork.held = true;
+}
+
+static void luaext_watch_fork_parent(void)
+{
+	if (!luaext_watch_fork.held) {
+		return;
+	}
+
+	luaext_watch_fork_unlock_slots(false);
+	luaext_mutex_unlock(&luaext_watch.lock);
+	/* Cleared while the pool lock is still held: once it drops, another
+	 * thread's prepare may set the flag for its own fork. */
+	luaext_watch_fork.held = false;
+	luaext_mutex_unlock(&luaext_watch_pool.lock);
+}
+
+static void luaext_watch_fork_child(void)
+{
+	if (!luaext_watch_fork.held) {
+		return;
+	}
+
+	/* The thread does not exist here; shutdown at child exit must not join it. */
+	luaext_watch.running = false;
+	luaext_watch.thread.started = false;
+	luaext_watch.stop = false;
+	luaext_watch.heap_count = 0;
+
+	{
+		luaext_once fresh = LUAEXT_ONCE_INIT;
+
+		luaext_watch.once = fresh;
+	}
+
+	/* Re-initialised in place and never destroyed: the dead thread may still
+	 * be recorded as a waiter, and destroying a condvar with a waiter blocks. If
+	 * it fails, `ready` drops so thread_failed() reports it and enforcement
+	 * degrades loudly instead of silently. */
+	if (!luaext_cond_init(&luaext_watch.cond)) {
+		luaext_watch.ready = false;
+	}
+
+	/* Slots owned by other (ZTS) threads are orphaned: not in the heap, never
+	 * serviced, reclaimed with the process. Every slot starts owing the empty
+	 * heap nothing, or covered() would suppress every republish. */
+	luaext_watch_fork_unlock_slots(true);
+	luaext_mutex_unlock(&luaext_watch.lock);
+	/* Cleared while the pool lock is still held: once it drops, another
+	 * thread's prepare may set the flag for its own fork. */
+	luaext_watch_fork.held = false;
+	luaext_mutex_unlock(&luaext_watch_pool.lock);
+}
+
+/* -------------------------------------------------------------------------
  * Module lifecycle
  * ---------------------------------------------------------------------- */
 
@@ -765,6 +932,14 @@ void luaext_watchdog_startup(void)
 	}
 
 	luaext_watch.ready = true;
+
+	/* Handlers cannot be unregistered, so a second MINIT must not add a second
+	 * set. A failed registration (ENOMEM only) leaves the old behaviour and is
+	 * not worth degrading features() over. */
+	if (!luaext_watch_fork.registered) {
+		luaext_watch_fork.registered = luaext_atfork_register(
+			luaext_watch_fork_prepare, luaext_watch_fork_parent, luaext_watch_fork_child);
+	}
 }
 
 void luaext_watchdog_shutdown(void)
@@ -888,6 +1063,7 @@ luaext_watch_slot *luaext_watchdog_acquire(luaext_irq *irq)
 	luaext_mutex_lock(&slot->lock);
 
 	slot->generation++;
+	slot->owner = luaext_thread_self();
 	slot->irq = irq;
 	slot->cpu_limit = 0;
 	slot->wall_limit = 0;

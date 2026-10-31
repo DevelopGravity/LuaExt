@@ -17,12 +17,17 @@
  *            wakeup -- harmless, because every caller re-tests its predicate.
  */
 
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* dladdr() on glibc */
+#endif
+
 #include "luaext_thread.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 #if !defined(_WIN32)
+#include <dlfcn.h>
 #include <time.h>
 #endif
 
@@ -294,6 +299,39 @@ void luaext_thread_join(luaext_thread *thread)
 	thread->handle = NULL;
 #else
 	(void)pthread_join(thread->handle, NULL);
+#endif
+}
+
+bool luaext_atfork_register(void (*prepare)(void), void (*parent)(void), void (*child)(void))
+{
+#if defined(_WIN32)
+	/* Windows has no fork(), so there is nothing to run handlers around. */
+	(void)prepare;
+	(void)parent;
+	(void)child;
+
+	return true;
+#else
+	if (pthread_atfork(prepare, parent, child) != 0) {
+		return false;
+	}
+
+	/*
+	 * pthread_atfork has no inverse, and PHP dlcloses extensions at MSHUTDOWN.
+	 * glibc drops the handlers with the image; macOS keeps them (musl never
+	 * unmaps), so a later fork() would call into unmapped memory. Pin the image
+	 * (already loaded, so NOLOAD just bumps it) so it can never be unmapped.
+	 * Best effort: a failure here leaves the previous behaviour.
+	 */
+#if defined(RTLD_NOLOAD) && defined(RTLD_NODELETE)
+	Dl_info image;
+
+	if (prepare != NULL && dladdr((void *)prepare, &image) != 0 && image.dli_fname != NULL) {
+		(void)dlopen(image.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+	}
+#endif
+
+	return true;
 #endif
 }
 

@@ -2,7 +2,7 @@
 
 CPU-limit enforcement is portable in the sense that it never silently does nothing — but
 its *precision* is platform-dependent, and `Sandbox::features()` reports the honest number
-rather than a boolean. This is the direct answer to `luasandbox`'s silent no-op problem.
+rather than a boolean. This is the direct answer to `luasandbox`'s silent no-op problem. The limit guarantees hold in a `pcntl_fork()` child as well (see Forking below).
 
 | Platform | Arch | Install | CPU clock source | Typical resolution | `features()['cpuLimit']` |
 |---|---|---|---|---|---|
@@ -14,5 +14,7 @@ rather than a boolean. This is the direct answer to `luasandbox`'s silent no-op 
 The Linux and macOS rows are measured — CI asserts them on every push. **The Windows build compiles and is a required, gating CI check** (`windows-build.yml`, reused by both `ci.yml` and `release.yml`), but it runs only the language-conformance subset (`tests/10-lua/`) so far; the limit-enforcement suites have not executed there, and the ~15.6 ms figure is `GetThreadTimes`' documented granularity rather than a measurement from those tests.
 
 That scheduler-tick resolution means short CPU limits can't be measured precisely on Windows. The rule is platform-neutral: whenever `cpuSeconds` amounts to fewer than 20 ticks of the platform's CPU clock (`cpuSeconds < 20 × cpuResolutionSeconds`), the sandbox arms a companion wall-clock deadline equal to the CPU limit itself and reports `LimitSupport::Degraded` — on Linux and macOS the threshold is microseconds or less, so in practice only Windows trips it. A spinning script always dies on every platform; only timing *precision* degrades. Call `Sandbox::features()` at runtime rather than assuming a platform's behavior — it returns `cpuLimit`, `wallClockLimit`, `cpuResolutionSeconds`, `threadSafe`, `platform`, and `capabilities`.
+
+**Forking.** On Linux and macOS the watchdog is a thread, and `fork()` copies only the calling thread. LuaExt registers `pthread_atfork` handlers so a `pcntl_fork()` child gets its own watchdog (started lazily, on the first limit the child arms), its sandboxes' CPU clocks re-read from the child's thread, and CPU already spent before the fork stays spent. One edge is stated rather than hidden: a fork taken *inside* a running limited call (from a host callback) leaves that call running unwatched in the child until it returns, because the child does not start a thread from inside the fork handler; the child's next limited call is watched normally. A process that forks with `fork()` and `exec`s straight away (`proc_open`, `popen`) pays one lock sweep and starts nothing. Windows has no `fork()`; nothing applies there. In a ZTS build, sandboxes owned by *other* PHP threads do not survive a fork into the child; use the child from the forking thread only.
 
 Native Windows arm64 (rather than x64-under-emulation) and further calibration work (e.g. `QueryThreadCycleTime`) are open items, not committed features — see the project plan's risk list.

@@ -45,7 +45,7 @@ jobs:
         with:
           php-version: ${{ inputs.php-version }}
           tools: none
-          extensions: none
+          extensions: pcntl
         env:
           phpts: ${{ matrix.ts == 'zts' && 'ts' || 'nts' }}
           debug: ${{ matrix.build_type == 'debug' && 'true' || 'false' }}
