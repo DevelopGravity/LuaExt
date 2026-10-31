@@ -59,15 +59,16 @@ $script = '$marker = ' . var_export($marker, true) . ';' . <<<'PHP'
         public function __destruct() { echo "destructor: calling exit\n"; exit(7); }
     }
 
-    // A script's last output is only handed over when its sandbox is closed, so a
-    // marker written from the callback proves the close really ran.
+    // An unterminated line stays buffered until the sandbox is closed (a completed
+    // line is handed to the callback straight away), so a marker written from the
+    // callback proves the close really ran.
     $survivor = new Sandbox(new SandboxConfig(
         outputMode: OutputMode::Callback,
         outputCallback: static function (string $chunk) use ($marker): void {
             file_put_contents($marker, "survivor torn down: " . $chunk . "\n", FILE_APPEND);
         },
     ));
-    (void) $survivor->eval('print("flushed at close")');
+    (void) $survivor->eval('io.write("flushed at close")');
 
     $exiter = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024)));
     $exiter->registerLibrary('h', ['fail' => static function (): never { throw new ExitingError('small'); }]);
