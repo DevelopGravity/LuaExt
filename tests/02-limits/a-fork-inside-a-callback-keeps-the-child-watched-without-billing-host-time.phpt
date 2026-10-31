@@ -1,5 +1,5 @@
 --TEST--
-A fork inside a callback with billHostTime off leaves the child's sandbox watched, on the same sandbox and on a fresh one
+A fork inside a callback with billHostTime off leaves the child's sandbox watched, with or without a fresh sandbox built first
 --EXTENSIONS--
 luaext
 pcntl
@@ -61,17 +61,16 @@ function scenario(bool $freshSandboxFirst): void
 	[$pid] = $sandbox->eval('return host.fork()');
 
 	if ($isChild) {
-		$target = $sandbox;
-
+		// Building a fresh sandbox first must not help the forking one.
 		if ($freshSandboxFirst) {
-			$target = new Sandbox(new SandboxConfig(limits: $limits));
-			(void) $target->eval('return 1');
+			$fresh = new Sandbox(new SandboxConfig(limits: $limits));
+			(void) $fresh->eval('return 1');
 		}
 
 		$started = hrtime(true);
 
 		try {
-			(void) $target->eval('local n = 0 while true do n = n + 1 end');
+			(void) $sandbox->eval('local n = 0 while true do n = n + 1 end');
 			$outcome = 'completed';
 		} catch (Throwable $error) {
 			$outcome = $error::class;
@@ -88,7 +87,7 @@ function scenario(bool $freshSandboxFirst): void
 
 	printf(
 		"%s: exit %d, %s, bounded: %s\n",
-		$freshSandboxFirst ? 'fresh sandbox' : 'same sandbox',
+		$freshSandboxFirst ? 'fresh built first' : 'same sandbox',
 		pcntl_wexitstatus($status),
 		$short,
 		$seconds < BOUND_SECONDS ? 'yes' : "no ($seconds)",
@@ -101,4 +100,4 @@ scenario(true);
 ?>
 --EXPECT--
 same sandbox: exit 0, CpuLimitError, bounded: yes
-fresh sandbox: exit 0, CpuLimitError, bounded: yes
+fresh built first: exit 0, CpuLimitError, bounded: yes

@@ -18,8 +18,8 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // far fewer elements than the strided interrupt check counts) until the sandbox's
 // memory limit refuses one. The script stops spinning 5 ms before its 0.2 s CPU
 // budget, so the budget always runs out DURING the conversion, and the end-of-call
-// check finds it expired right after the refusal. The refusal came first, so it is
-// the class the host must see, with nothing chained.
+// check finds it expired right after the refusal. The refusal is the first breach
+// detected, so it is the class the host must see, with nothing chained.
 $script = 'local start = os.clock()
 	local text = string.rep("x", 32 << 20)
 	local result = {}

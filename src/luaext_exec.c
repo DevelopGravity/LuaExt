@@ -477,7 +477,7 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		 *
 		 * The exception is a refusal for memory only when the converter itself
 		 * threw MemoryLimitError, which the strided abort never does (it throws
-		 * ConversionError). That refusal is the first fatal breach, so it is the
+		 * ConversionError). That refusal is the first breach detected, so it is the
 		 * report: the interrupt check would otherwise throw the CPU error over it
 		 * and chain it as previous, naming the breach that came second.
 		 */
