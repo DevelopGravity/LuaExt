@@ -604,6 +604,11 @@ void luaext_timers_php_returned(luaext_sandbox *sandbox)
 	luaext_watchdog_host_returned(sandbox->slot);
 }
 
+void luaext_timers_host_returned(luaext_sandbox *sandbox)
+{
+	luaext_watchdog_host_returned(sandbox->slot);
+}
+
 /* -------------------------------------------------------------------------
  * Timing a host crossing, for stats
  * ---------------------------------------------------------------------- */

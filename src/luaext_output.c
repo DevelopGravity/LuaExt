@@ -292,6 +292,9 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
 		luaext_timers_resume(sandbox, paused);
 	}
 
+	/* With billHostTime nothing paused, so a fork in the callback is noticed here. */
+	luaext_timers_host_returned(sandbox);
+
 	sandbox->in_php--;
 
 	zval_ptr_dtor(&args[0]);

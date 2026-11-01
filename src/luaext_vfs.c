@@ -226,6 +226,8 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 		luaext_timers_resume(sandbox, paused);
 	}
 
+	luaext_timers_host_returned(sandbox);
+
 	if (!EG(exception)) {
 		return LUAEXT_VFS_OK;
 	}
