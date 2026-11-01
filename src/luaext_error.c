@@ -875,12 +875,14 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 
 	latched = luaext_fatal_latch_top(L);
 
-	if (retention == LUAEXT_RETENTION_VIA_LATCH && error != NULL &&
+	if (retention == LUAEXT_RETENTION_VIA_LATCH && latched && error != NULL &&
 		Z_TYPE(error->php_exception) == IS_OBJECT) {
 		/* The latch took its own reference above; this one only pins the object
 		 * (and everything its trace holds) for as long as the script keeps the value.
-		 * Dropping it cannot run a destructor, because the latch still owns one. */
-		ZEND_ASSERT(latched && GC_REFCOUNT(Z_OBJ(error->php_exception)) > 1);
+		 * Dropping it cannot run a destructor, because the latch still owns one.
+		 * Only done when the latch really took the object: otherwise this userdata
+		 * holds the sole reference and keeps it. */
+		LUAEXT_ASSERT(GC_REFCOUNT(Z_OBJ(error->php_exception)) > 1);
 		GC_DELREF(Z_OBJ(error->php_exception));
 		ZVAL_UNDEF(&error->php_exception);
 	}
