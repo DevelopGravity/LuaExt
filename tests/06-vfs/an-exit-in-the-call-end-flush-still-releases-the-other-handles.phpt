@@ -77,9 +77,13 @@ function run_child(string $script, int $deadlineSeconds = 15): array
 	));
 
 	register_shutdown_function(static function () use ($sandbox): void {
-		// The handles the sweep released gave their slots back: both opens succeed.
+		// Both handles left open by the aborted sweep must be closed: a write through
+		// each fails. Looking at the handles directly matters, because the sweep
+		// resets the open-handle counter whether or not it released them.
 		echo "shutdown: ", json_encode($sandbox->eval(
-			'local a = io.open("/c", "w") local b = io.open("/d", "w") return a ~= nil and b ~= nil'
+			'local first, firstMessage = pcall(f1.write, f1, "z") '
+			. 'local second, secondMessage = pcall(f2.write, f2, "z") '
+			. 'return tostring(first) .. ":" .. tostring(firstMessage) .. "|" .. tostring(second) .. ":" .. tostring(secondMessage)'
 		)), "\n";
 	});
 
@@ -91,4 +95,4 @@ function run_child(string $script, int $deadlineSeconds = 15): array
 printf("output: %s | status: %s\n", $output, $status);
 ?>
 --EXPECT--
-output: backend write | shutdown: backend write | backend write | [true] | status: 5
+output: backend write | shutdown: ["false:attempt to use a closed file|false:attempt to use a closed file"] | status: 5
