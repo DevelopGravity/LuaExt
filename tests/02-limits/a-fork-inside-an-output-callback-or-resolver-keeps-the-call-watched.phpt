@@ -20,12 +20,15 @@ max_execution_time=30
 declare(strict_types=1);
 
 use DevelopGravity\LuaExt\Capabilities;
+use DevelopGravity\LuaExt\FileStat;
+use DevelopGravity\LuaExt\FileSystem;
 use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\ModuleResolver;
 use DevelopGravity\LuaExt\ModuleSource;
 use DevelopGravity\LuaExt\OutputMode;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
+use DevelopGravity\LuaExt\VfsQuota;
 
 /*
  * The output callback and the module resolver are host crossings that
@@ -35,7 +38,7 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 const BOUND_SECONDS = 3.0;
 
-function scenario(string $label, bool $viaOutput): void
+function scenario(string $label, string $via): void
 {
 	[$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
 	$isChild = false;
@@ -55,7 +58,7 @@ function scenario(string $label, bool $viaOutput): void
 		}
 	};
 
-	if ($viaOutput) {
+	if ($via === 'output') {
 		$sandbox = new Sandbox(new SandboxConfig(
 			limits: $limits,
 			outputMode: OutputMode::Callback,
@@ -65,6 +68,36 @@ function scenario(string $label, bool $viaOutput): void
 			outputChunkBytes: 1,
 		));
 		$code = 'print(string.rep("x", 100)) local n = 0 while true do n = n + 1 end';
+	} elseif ($via === 'filesystem') {
+		$filesystem = new class($forker) implements FileSystem {
+			public function __construct(private \Closure $forker) {}
+
+			public function exists(string $path): bool
+			{
+				($this->forker)();
+
+				return false;
+			}
+
+			public function stat(string $path): ?FileStat { return null; }
+
+			public function read(string $path): string { return ''; }
+
+			public function write(string $path, string $contents): void {}
+
+			public function delete(string $path): void {}
+
+			public function rename(string $from, string $to): void {}
+
+			public function list(string $path): array { return []; }
+		};
+		$sandbox = new Sandbox(new SandboxConfig(
+			capabilities: new Capabilities(vfs: true),
+			filesystem: $filesystem,
+			vfsQuota: new VfsQuota(billWallTime: true),
+			limits: $limits,
+		));
+		$code = 'io.open("/f", "r") local n = 0 while true do n = n + 1 end';
 	} else {
 		$sandbox = new Sandbox(new SandboxConfig(
 			capabilities: new Capabilities(require: true),
@@ -105,10 +138,12 @@ function scenario(string $label, bool $viaOutput): void
 		$seconds < BOUND_SECONDS ? 'yes' : "no ($seconds)");
 }
 
-scenario('output callback', true);
-scenario('module resolver', false);
+scenario('output callback', 'output');
+scenario('module resolver', 'resolver');
+scenario('filesystem call', 'filesystem');
 
 ?>
 --EXPECT--
 output callback: CpuLimitError, bounded: yes
 module resolver: CpuLimitError, bounded: yes
+filesystem call: CpuLimitError, bounded: yes
