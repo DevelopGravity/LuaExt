@@ -56,7 +56,7 @@ $prelude = <<<'PHP'
 
 	final class Backend implements FileSystem
 	{
-		public function __construct(private bool $exits) {}
+		public function __construct(private bool $exits, private bool $suspends = false) {}
 		public function exists(string $path): bool { return false; }
 		public function stat(string $path): ?FileStat { return null; }
 		public function read(string $path): string { return ''; }
@@ -64,17 +64,18 @@ $prelude = <<<'PHP'
 		{
 			echo "backend write ", $path, "\n";
 			if ($this->exits) { exit(5); }
+			if ($this->suspends) { Fiber::suspend(); }
 		}
 		public function delete(string $path): void {}
 		public function rename(string $from, string $to): void {}
 		public function list(string $path): array { return []; }
 	}
 
-	function sandbox(bool $exits): Sandbox
+	function sandbox(bool $exits, bool $suspends = false): Sandbox
 	{
 		return new Sandbox(new SandboxConfig(
 			capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true),
-			filesystem: new Backend($exits),
+			filesystem: new Backend($exits, $suspends),
 		));
 	}
 	PHP;
@@ -106,6 +107,26 @@ printf("exit in flush via call -> output: %s | status: %s\n", $output, $status);
 	PHP);
 printf("exit in flush, unconvertible result -> output: %s | status: %s\n", $output, $status);
 
+// The graceful form: the flush's write() suspends its fiber and the fiber is
+// destroyed. The unconvertible result must not replace the pending exit, and the
+// force-closed fiber must not run anything after eval().
+[$output, $status] = run_child($prelude . <<<'PHP'
+
+	$fiber = new Fiber(function (): void {
+		try {
+			(void) sandbox(false, true)->eval('local file = io.open("/t", "w") file:write("hello") local cycle = {} cycle[1] = cycle return cycle');
+			echo "eval returned in the destroyed fiber\n";
+		} catch (\Throwable $caught) {
+			echo "caught in the destroyed fiber: ", get_class($caught), "\n";
+		}
+		echo "FIBER KEEPS RUNNING after destruction\n";
+	});
+	$fiber->start();
+	unset($fiber);
+	echo "main done\n";
+	PHP);
+printf("fiber destroyed in flush, unconvertible result -> output: %s | status: %s\n", $output, $status);
+
 // Control: a backend that does not exit leaves the request running.
 [$output, $status] = run_child($prelude . <<<'PHP'
 
@@ -118,4 +139,5 @@ printf("no exit -> output: %s | status: %s\n", $output, $status);
 exit in flush -> output: backend write /t | status: 5
 exit in flush via call -> output: backend write /t | status: 5
 exit in flush, unconvertible result -> output: backend write /t | status: 5
+fiber destroyed in flush, unconvertible result -> output: backend write /t | main done | status: 0
 no exit -> output: backend write /t | no exit: ["left open"] | status: 0

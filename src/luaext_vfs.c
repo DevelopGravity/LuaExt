@@ -1828,7 +1828,8 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 				 * no script is left to hear it. What must NOT happen is a PHP
 				 * exception THE FLUSH ITSELF raised escaping into the caller's
 				 * teardown, so it is cleared -- the flush was best-effort by
-				 * the time we reached the sweep. Nothing was pending on entry
+				 * the time we reached the sweep. The one exception is an exit
+				 * (unwind or graceful), which stays pending; see the branch below. Nothing was pending on entry
 				 * (that took the release-only path above), so whatever is
 				 * pending now is the flush's own.
 				 *
@@ -1846,8 +1847,8 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 
 				if (EG(exception)) {
 					/*
-					 * The flush's write() called exit(): the exception is the
-					 * unwind sentinel, and clearing it would cancel the exit
+					 * The flush's write() called exit() (the unwind sentinel) or
+					 * its fiber was destroyed (the graceful-exit sentinel): and clearing it would cancel the exit
 					 * (the error subsystem guards the same way). It stays
 					 * pending, and the rest of the walk is release-only: no
 					 * backend call runs after exit(), but every remaining

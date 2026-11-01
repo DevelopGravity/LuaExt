@@ -455,6 +455,17 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	 * breach.
 	 */
 	latched = status == LUA_OK && luaext_fatal_throw_latched(sandbox, L, LUA_OK);
+
+	/*
+	 * An exit the sweep left pending (a flush's write() called exit(), or the
+	 * fiber running it was destroyed) ends the request, and nothing may throw
+	 * over it. PHP keeps an unwind exit when a second exception is thrown, but a
+	 * graceful exit is REPLACED by the new exception, so the interrupt check and
+	 * the conversion are skipped the same way a latched breach skips them.
+	 */
+	latched =
+		latched || (status == LUA_OK && EG(exception) != NULL &&
+					(zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception))));
 	interrupted = !latched && status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
 
 	converted = false;
