@@ -798,7 +798,8 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 		 * keeps only its charged message. A fatal arriving while one is already
 		 * latched can never be delivered and is dropped. A fatal outside a call
 		 * has no latch: the userdata is the sole carrier, so it is billed like a
-		 * catchable one rather than trusted.
+		 * catchable one rather than trusted; no test entry point reaches that case
+		 * today.
 		 */
 		if (sandbox == NULL) {
 			retain = true;
