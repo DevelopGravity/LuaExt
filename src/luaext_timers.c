@@ -591,12 +591,17 @@ void luaext_timers_php_returned(luaext_sandbox *sandbox)
 	 * from Lua, and Lua time always counts, so there is no earlier pause state
 	 * worth preserving here. The nesting cases where there IS one are handled by
 	 * leave_lua, which knows what its own frame found.
+	 *
+	 * With billHostTime: true nothing was paused, and a callback that forked is
+	 * the one place the child learns it has no watchdog thread.
 	 */
 	uint8_t paused = luaext_watchdog_pause_mask(sandbox->slot);
 
 	if (paused != 0) {
 		luaext_timers_resume(sandbox, paused);
 	}
+
+	luaext_watchdog_host_returned(sandbox->slot);
 }
 
 /* -------------------------------------------------------------------------

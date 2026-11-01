@@ -137,6 +137,14 @@ void luaext_watchdog_disarm(luaext_watch_slot *slot);
 void luaext_watchdog_pause(luaext_watch_slot *slot, uint8_t mask);
 bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask);
 
+/*
+ * A host callback has returned with nothing paused. If a fork has happened since
+ * this slot last looked, restart the watchdog thread if the process has none and
+ * republish the slot's current deadline. Owner thread only. Costs one relaxed
+ * atomic load when no fork has happened.
+ */
+void luaext_watchdog_host_returned(luaext_watch_slot *slot);
+
 uint8_t luaext_watchdog_pause_mask(const luaext_watch_slot *slot);
 
 uint64_t luaext_watchdog_cpu_ns(const luaext_watch_slot *slot);
