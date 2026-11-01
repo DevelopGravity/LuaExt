@@ -97,6 +97,15 @@ printf("exit in flush -> output: %s | status: %s\n", $output, $status);
 	PHP);
 printf("exit in flush via call -> output: %s | status: %s\n", $output, $status);
 
+// A result that cannot cross the boundary must not turn into an exception
+// thrown over the pending exit.
+[$output, $status] = run_child($prelude . <<<'PHP'
+
+	$result = sandbox(true)->eval('local file = io.open("/t", "w") file:write("hello") local cycle = {} cycle[1] = cycle return cycle');
+	echo "STILL RUNNING after the exit\n";
+	PHP);
+printf("exit in flush, unconvertible result -> output: %s | status: %s\n", $output, $status);
+
 // Control: a backend that does not exit leaves the request running.
 [$output, $status] = run_child($prelude . <<<'PHP'
 
@@ -108,4 +117,5 @@ printf("no exit -> output: %s | status: %s\n", $output, $status);
 --EXPECT--
 exit in flush -> output: backend write /t | status: 5
 exit in flush via call -> output: backend write /t | status: 5
+exit in flush, unconvertible result -> output: backend write /t | status: 5
 no exit -> output: backend write /t | no exit: ["left open"] | status: 0
