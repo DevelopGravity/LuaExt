@@ -1758,7 +1758,8 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 	 * calls while one is pending, and the clear below would cancel the exit
 	 * itself. So the flush is forfeited -- best-effort already tolerates that
 	 * -- and every handle is only released, leaving the exception exactly as
-	 * it arrived.
+	 * it arrived. The flag is also raised mid-walk when the flush itself
+	 * calls exit().
 	 */
 	bool pending_on_entry = EG(exception) != NULL;
 
@@ -1844,7 +1845,20 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 				}
 
 				if (EG(exception)) {
-					zend_clear_exception();
+					/*
+					 * The flush's write() called exit(): the exception is the
+					 * unwind sentinel, and clearing it would cancel the exit
+					 * (the error subsystem guards the same way). It stays
+					 * pending, and the rest of the walk is release-only: no
+					 * backend call runs after exit(), but every remaining
+					 * handle still gives back its buffer and its slot.
+					 */
+					if (zend_is_unwind_exit(EG(exception)) ||
+						zend_is_graceful_exit(EG(exception))) {
+						pending_on_entry = true;
+					} else {
+						zend_clear_exception();
+					}
 				}
 			}
 		}
