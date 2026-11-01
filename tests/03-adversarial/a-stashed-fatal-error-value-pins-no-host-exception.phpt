@@ -51,6 +51,7 @@ $sandbox->registerLibrary('host', [
 LUA, '=setup');
 
 $before = memory_get_usage();
+$chargedBefore = $sandbox->stats()->memoryBytes;
 $thrown = 0;
 
 for ($call = 0; $call < CALLS; $call++) {
@@ -70,8 +71,11 @@ printf("every call raised the host's own class: %s\n", var_export($thrown === CA
 printf("the stash holds every error value: %s\n", var_export($sandbox->eval('return #stash')[0] === CALLS, true));
 printf("PHP memory growth under 4 MiB: %s\n", var_export($growth < 4 * 1024 * 1024, true));
 printf("the first exception is released: %s\n", var_export($first->get() === null, true));
-// Each stashed value still holds a persistent message (capped at 8 KiB): that is charged.
-printf("the stashed messages are charged: %s\n", var_export($charged > CALLS * 8 * 1024 && $charged < LIMIT, true));
+// Each stashed value still holds a persistent message (capped at 8 KiB): that is
+// charged. Asserted as growth across the loop, since the payload alone already
+// sits above any absolute floor.
+$chargedGrowth = $charged - $chargedBefore;
+printf("the stashed messages are charged: %s\n", var_export($chargedGrowth >= CALLS * 8 * 1024 && $charged < LIMIT, true));
 
 ?>
 --EXPECT--
