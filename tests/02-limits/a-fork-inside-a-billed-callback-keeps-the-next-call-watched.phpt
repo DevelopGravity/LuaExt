@@ -79,7 +79,7 @@ function scenario(bool $freshSandboxFirst): void
 
 	fclose($write);
 	pcntl_waitpid($pid, $status);
-	[$outcome, $seconds] = json_decode((string) stream_get_contents($read), true) ?? ['no report', 0.0];
+	[$outcome, $seconds] = json_decode((string) stream_get_contents($read), true) ?? ['\\no report', 99.0];
 	$short = substr($outcome, (int) strrpos($outcome, '\\') + 1);
 
 	printf(
