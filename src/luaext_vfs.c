@@ -1861,6 +1861,16 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 						pending_on_entry = true;
 					} else {
 						zend_clear_exception();
+
+						/*
+						 * Clearing ran that exception's destructor, which may
+						 * have called exit(): re-check, so the remaining handles
+						 * are release-only and no backend runs after the exit.
+						 */
+						if (EG(exception) != NULL && (zend_is_unwind_exit(EG(exception)) ||
+													  zend_is_graceful_exit(EG(exception)))) {
+							pending_on_entry = true;
+						}
 					}
 				}
 			}

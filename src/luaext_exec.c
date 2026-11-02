@@ -459,9 +459,11 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	/*
 	 * An exit the sweep left pending (a flush's write() called exit(), or the
 	 * fiber running it was destroyed) ends the request, and nothing may throw
-	 * over it. PHP keeps an unwind exit when a second exception is thrown, but a
-	 * graceful exit is REPLACED by the new exception, so the interrupt check and
-	 * the conversion are skipped the same way a latched breach skips them.
+	 * over it. A graceful exit is REPLACED by a new exception, and an unwind exit
+	 * is released when a destructor's exception is chained onto it (see the drain
+	 * below); zend_throw_exception alone keeps an unwind exit, but nothing here
+	 * relies on that. The interrupt check and the conversion are skipped the same
+	 * way a latched breach skips them.
 	 */
 	latched =
 		latched || (status == LUA_OK && EG(exception) != NULL &&
@@ -556,8 +558,18 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	 *
 	 * Draining on every outermost return, not only at close, keeps the queue
 	 * from growing across a long-lived sandbox's many calls.
+	 *
+	 * Not while an exit is pending (unwind or graceful): a throwing __destruct
+	 * run now would set the exit aside, chain it as the new exception's
+	 * previous and so release it, replacing the exit with the destructor's
+	 * exception and letting host code run after exit(). The queue is left
+	 * intact; the next outermost call drains it, or luaext_defer_shutdown()
+	 * does at close or request end, where every item is still released exactly
+	 * once and its charge discharged.
 	 */
-	if (sandbox->in_lua == 0) {
+	if (sandbox->in_lua == 0 &&
+		!(EG(exception) != NULL &&
+		  (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception))))) {
 		luaext_defer_drain(sandbox);
 	}
 
