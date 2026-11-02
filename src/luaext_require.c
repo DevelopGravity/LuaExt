@@ -568,6 +568,8 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 		if (paused != 0) {
 			luaext_timers_resume(sandbox, paused);
 		}
+
+		luaext_timers_host_returned(sandbox);
 	}
 
 	zval_ptr_dtor(&args[0]);

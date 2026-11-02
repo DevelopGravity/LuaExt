@@ -182,6 +182,10 @@ struct luaext_watch_slot {
 	bool has_limits;
 	uint32_t hook_ticks;
 
+	/* The fork epoch this slot last republished under. Plain: only the owner
+	 * reads or writes it. */
+	uint32_t fork_seen;
+
 	struct luaext_watch_slot *free_next;
 };
 
@@ -219,6 +223,13 @@ static struct {
 	size_t heap_capacity;
 
 	uint64_t floor_ns;
+
+	/*
+	 * Bumped once per fork, by the child handler, so a slot can tell "a fork has
+	 * happened since I last looked" with one load. A stale value only costs one
+	 * slow path, so shutdown does not reset it.
+	 */
+	_Atomic uint32_t fork_epoch;
 
 	bool ready;	  /* the lock and condvar exist */
 	bool running; /* the thread exists and has not been asked to stop */
@@ -912,6 +923,11 @@ static void luaext_watch_fork_child(void)
 		luaext_watch.ready = false;
 	}
 
+	/* The child handler runs on the forking thread, the only one left, so a
+	 * relaxed bump is enough. It comes after `once` is re-armed, so a slot that
+	 * sees the new epoch also sees a thread that can be started. */
+	atomic_fetch_add_explicit(&luaext_watch.fork_epoch, 1, memory_order_relaxed);
+
 	/* Slots owned by other (ZTS) threads are orphaned: not in the heap, never
 	 * serviced, reclaimed with the process. Every slot starts owing the empty
 	 * heap nothing, or covered() would suppress every republish. */
@@ -935,6 +951,7 @@ void luaext_watchdog_startup(void)
 	luaext_watch.heap_count = 0;
 	luaext_watch.heap_capacity = 0;
 	luaext_watch.floor_ns = LUAEXT_WATCH_DEFAULT_FLOOR_NS;
+	atomic_init(&luaext_watch.fork_epoch, 0);
 	luaext_watch.running = false;
 	luaext_watch.stop = false;
 	luaext_watch.ready = false;
@@ -1110,6 +1127,7 @@ luaext_watch_slot *luaext_watchdog_acquire(luaext_irq *irq)
 	slot->paused = 0;
 	slot->has_limits = false;
 	slot->hook_ticks = 0;
+	slot->fork_seen = atomic_load_explicit(&luaext_watch.fork_epoch, memory_order_relaxed);
 
 	/* Recycled slots start owing the heap nothing: the previous tenant's
 	 * entries were invalidated by its generation bump. */
@@ -1477,6 +1495,7 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 	 */
 	if (slot->has_limits) {
 		luaext_watch_ensure_thread();
+		slot->fork_seen = atomic_load_explicit(&luaext_watch.fork_epoch, memory_order_relaxed);
 	}
 
 	luaext_mutex_lock(&slot->lock);
@@ -1514,6 +1533,53 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 	}
 
 	return spent;
+}
+
+/*
+ * With billHostTime on nothing is paused across a callback, so resume() never
+ * runs and a callback that forked would leave the child with no watchdog thread
+ * for the rest of the call. The return path calls this instead. The cost model:
+ * no fork since the slot last looked is one relaxed load and a compare, no lock
+ * and no once, so a script that calls into the host in a loop pays nothing
+ * measurable. After a fork the first return restarts the thread and republishes
+ * the deadline exactly as resume() does. The evaluate result is discarded: if
+ * the budget is spent, the watchdog has already raised the interrupt itself.
+ */
+void luaext_watchdog_host_returned(luaext_watch_slot *slot)
+{
+	luaext_watch_entry entry;
+	uint64_t deadline;
+	uint32_t epoch;
+	bool queue = false;
+
+	if (slot == NULL || !slot->has_limits) {
+		return;
+	}
+
+	epoch = atomic_load_explicit(&luaext_watch.fork_epoch, memory_order_relaxed);
+
+	if (slot->fork_seen == epoch) {
+		return;
+	}
+
+	slot->fork_seen = epoch;
+	luaext_watch_ensure_thread();
+
+	luaext_mutex_lock(&slot->lock);
+
+	if (slot->armed && !luaext_watch_evaluate(slot)) {
+		queue = luaext_watch_deadline(slot, &deadline) && !luaext_watch_covered(slot, deadline);
+
+		if (queue) {
+			luaext_watch_stamp(slot, &entry, deadline);
+		}
+	}
+
+	luaext_mutex_unlock(&slot->lock);
+
+	if (queue) {
+		luaext_watch_publish_or_unmark(slot, &entry);
+	}
 }
 
 uint8_t luaext_watchdog_pause_mask(const luaext_watch_slot *slot)

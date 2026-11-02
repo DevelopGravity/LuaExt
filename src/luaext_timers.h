@@ -172,6 +172,10 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask);
  * Called as a PHP callback returns. */
 void luaext_timers_php_returned(luaext_sandbox *sandbox);
 
+/* The light half of the above, for crossings that pair their own pause and
+ * resume: re-arms the watchdog after a fork inside billed host time. */
+void luaext_timers_host_returned(luaext_sandbox *sandbox);
+
 /* -------------------------------------------------------------------------
  * Timing a host crossing, for stats
  * ---------------------------------------------------------------------- */
