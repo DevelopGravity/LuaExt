@@ -25,11 +25,29 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 const BOUND_SECONDS = 3.0;
 
+enum NestedEntry
+{
+	case Eval;
+	case Call;
+	case Compiled;
+	case Finaliser;
+}
+
+/**
+ * Host work that allocates enough for the collector to run pending finalisers.
+ */
+function churn(Sandbox $sandbox): void
+{
+	for ($i = 0; $i < 3000; $i++) {
+		$sandbox->setGlobal('g' . ($i % 5), str_repeat('z', 4096));
+	}
+}
+
 /**
  * Forks inside a host callback and, in the child, runs the given work inside
  * that same callback; reports how the work ended and how long it took.
  */
-function scenario(string $label, string $kind): void
+function scenario(string $label, NestedEntry $kind): void
 {
 	[$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
 	$isChild = false;
@@ -51,21 +69,12 @@ function scenario(string $label, string $kind): void
 			$started = hrtime(true);
 
 			try {
-				switch ($kind) {
-					case 'eval':
-						(void) $sandbox->eval('local n = 0 while true do n = n + 1 end');
-						break;
-					case 'call':
-						(void) $sandbox->call('spin');
-						break;
-					case 'compiled':
-						(void) ($sandbox->compile('local n = 0 while true do n = n + 1 end'))();
-						break;
-					default:
-						for ($i = 0; $i < 3000; $i++) {
-							$sandbox->setGlobal('g' . ($i % 5), str_repeat('z', 4096));
-						}
-				}
+				(void) match ($kind) {
+					NestedEntry::Eval => $sandbox->eval('local n = 0 while true do n = n + 1 end'),
+					NestedEntry::Call => $sandbox->call('spin'),
+					NestedEntry::Compiled => ($sandbox->compile('local n = 0 while true do n = n + 1 end'))(),
+					NestedEntry::Finaliser => churn($sandbox),
+				};
 
 				$outcome = 'completed';
 			} catch (Throwable $error) {
@@ -81,7 +90,7 @@ function scenario(string $label, string $kind): void
 	(void) $sandbox->eval('function spin() local n = 0 while true do n = n + 1 end end');
 
 	try {
-		$code = $kind === 'finaliser'
+		$code = $kind === NestedEntry::Finaliser
 			? 'for i = 1, 30 do setmetatable({}, {__gc = function() local n = 0 while true do n = n + 1 end end}) end host.fork() return 1'
 			: 'host.fork() return 1';
 		(void) $sandbox->eval($code);
@@ -100,10 +109,10 @@ function scenario(string $label, string $kind): void
 	printf("%s: %s, bounded: %s\n", $label, $outcome, $seconds < BOUND_SECONDS ? 'yes' : "no ($seconds)");
 }
 
-scenario('nested eval', 'eval');
-scenario('nested call', 'call');
-scenario('nested compiled function', 'compiled');
-scenario('finaliser run by host work', 'finaliser');
+scenario('nested eval', NestedEntry::Eval);
+scenario('nested call', NestedEntry::Call);
+scenario('nested compiled function', NestedEntry::Compiled);
+scenario('finaliser run by host work', NestedEntry::Finaliser);
 
 ?>
 --EXPECT--
