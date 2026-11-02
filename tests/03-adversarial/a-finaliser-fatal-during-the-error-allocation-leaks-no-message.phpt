@@ -12,6 +12,7 @@ zend.exception_ignore_args=0
 declare(strict_types=1);
 
 use DevelopGravity\LuaExt\Capabilities;
+use DevelopGravity\LuaExt\Exception\FeatureNotGrantedError;
 use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
@@ -37,9 +38,11 @@ function measure(string $finaliserAction): array
 		limits: new Limits(cpuSeconds: 50.0, wallClockSeconds: 50.0, memoryBytes: 128 * 1024 * 1024),
 	));
 
+	$thrown = null;
+
 	$sandbox->registerLibrary('host', [
-		'fail' => static function (): never {
-			throw new BlobException(str_repeat('m', MESSAGE_BYTES));
+		'fail' => static function () use (&$thrown): never {
+			throw $thrown = new BlobException(str_repeat('m', MESSAGE_BYTES));
 		},
 		'finfatal' => static function (): never {
 			throw new LogicException('from the finaliser');
@@ -51,6 +54,7 @@ function measure(string $finaliserAction): array
 
 	(void) $sandbox->eval(<<<'LUA'
 		fin = 0
+		hits = 0
 		armed = false
 		local metatable = {}
 		metatable.__gc = function()
@@ -58,6 +62,7 @@ function measure(string $finaliserAction): array
 			setmetatable({}, metatable)
 			if armed then
 				armed = false
+				hits = hits + 1
 				if ACTION == "host" then host.finfatal() else string.dump(print) end
 			end
 		end
@@ -74,6 +79,7 @@ function measure(string $finaliserAction): array
 
 	$before = memory_get_usage();
 	$classes = [];
+	$wrongWrapping = 0;
 
 	for ($call = 0; $call < CALLS; $call++) {
 		try {
@@ -81,35 +87,54 @@ function measure(string $finaliserAction): array
 		} catch (Throwable $exception) {
 			$key = $exception::class;
 			$classes[$key] = ($classes[$key] ?? 0) + 1;
+
+			// A call whose error is not the host's own must be the fatal that
+			// outranked it, wrapping the exception this very call threw.
+			if (!$exception instanceof BlobException
+				&& !($exception instanceof FeatureNotGrantedError && $exception->getPrevious() === $thrown)) {
+				$wrongWrapping++;
+			}
 			unset($exception);
 		}
 	}
 
 	gc_collect_cycles();
 	$growth = memory_get_usage() - $before;
+	$hits = $sandbox->eval('return hits');
 	$sandbox->close();
 
-	return [$growth, $classes];
+	return [$growth, $classes, $wrongWrapping, $hits];
 }
 
 foreach (['dump', 'host'] as $action) {
-	[$growth, $classes] = measure($action);
+	[$growth, $classes, $wrongWrapping, $hits] = measure($action);
 	$total = array_sum($classes);
 	$ownClass = $classes[BlobException::class] ?? 0;
+	$outranked = $classes[FeatureNotGrantedError::class] ?? 0;
 
 	// The class delivered depends on which collector step the allocation lands
 	// in, so the assertion is on what must hold in every case: a call always
 	// fails, and the growth is bounded far below CALLS * MESSAGE_BYTES (60 MiB).
 	printf("%s: every call failed: %s\n", $action, var_export($total === CALLS, true));
-	printf("%s: the host's own class is delivered when no fatal outranks it: %s\n", $action, var_export($ownClass > 0 || $action === 'host', true));
+	// The window is only proven steered if the armed finaliser really ran.
+	printf("%s: the armed finaliser ran in the steered window: %s\n", $action, var_export($hits > 0, true));
+	if ($action === 'host') {
+		printf("%s: the host's own class is delivered on every call: %s\n", $action, var_export($ownClass === CALLS, true));
+	} else {
+		printf("%s: the fatal outranked the host on some calls: %s\n", $action, var_export($outranked > 0, true));
+		printf("%s: every other call is the host's own class, and each outranking fatal wraps that call's exception: %s\n", $action, var_export($wrongWrapping === 0 && $ownClass + $outranked === CALLS, true));
+	}
 	printf("%s: PHP memory growth under 8 MiB: %s\n", $action, var_export($growth < 8 * 1024 * 1024, true));
 }
 
 ?>
 --EXPECT--
 dump: every call failed: true
-dump: the host's own class is delivered when no fatal outranks it: true
+dump: the armed finaliser ran in the steered window: true
+dump: the fatal outranked the host on some calls: true
+dump: every other call is the host's own class, and each outranking fatal wraps that call's exception: true
 dump: PHP memory growth under 8 MiB: true
 host: every call failed: true
-host: the host's own class is delivered when no fatal outranks it: true
+host: the armed finaliser ran in the steered window: true
+host: the host's own class is delivered on every call: true
 host: PHP memory growth under 8 MiB: true
