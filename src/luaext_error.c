@@ -399,6 +399,12 @@ static void luaext_error_assert_may_raise(lua_State *L)
 #define luaext_error_assert_may_raise(L) ((void)(L))
 #endif
 
+/* Whether a fatal raised now would be latched: inside a call, none latched yet. */
+static bool luaext_fatal_latch_available(const luaext_sandbox *sandbox)
+{
+	return sandbox != NULL && !sandbox->closed && sandbox->in_lua > 0 && !sandbox->fatal.set;
+}
+
 /*
  * Record the fatal at the top of the stack as the call's first breach.
  *
@@ -414,14 +420,14 @@ static void luaext_error_assert_may_raise(lua_State *L)
  * interrupt flag's -- set inside the bracket, gone when the outermost call
  * returns. The first breach wins, because it is the root cause.
  */
-static void luaext_fatal_latch_top(lua_State *L)
+/* Returns true iff this call latched the value on top of the stack. */
+static bool luaext_fatal_latch_top(lua_State *L)
 {
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	const luaext_error_ud *error;
 
-	if (sandbox == NULL || sandbox->closed || sandbox->in_lua <= 0 || sandbox->fatal.set ||
-		!luaext_error_is_fatal(L, -1)) {
-		return;
+	if (!luaext_fatal_latch_available(sandbox) || !luaext_error_is_fatal(L, -1)) {
+		return false;
 	}
 
 	error = (const luaext_error_ud *)lua_touserdata(L, -1);
@@ -438,6 +444,8 @@ static void luaext_fatal_latch_top(lua_State *L)
 	}
 
 	sandbox->fatal.set = true;
+
+	return true;
 }
 
 ZEND_COLD ZEND_NORETURN void luaext_error_raise(lua_State *L, luaext_err_kind kind, bool fatal,
@@ -627,13 +635,69 @@ static size_t luaext_error_retained_cost(zend_object *exception, size_t message_
 	return cost;
 }
 
+/*
+ * How a host exception travels from the raise to whoever delivers it.
+ *
+ * CHARGED: the userdata carries the object, billed (every catchable exception,
+ * and a fatal outside a call, where the userdata is the only way to deliver).
+ * VIA_LATCH: the per-call latch delivers it; the userdata keeps no object.
+ * NONE: a fatal is already latched, which outranks every later value, so this
+ * object can never reach the host and is released at once.
+ */
+typedef enum {
+	LUAEXT_RETENTION_CHARGED,
+	LUAEXT_RETENTION_VIA_LATCH,
+	LUAEXT_RETENTION_NONE,
+} luaext_error_retention;
+
+/*
+ * Bill the persistent copy of the message, which lives outside the Lua heap and
+ * outside memory_limit. When the charge is refused the message is shortened and
+ * charged again; if even that is refused it becomes the interned empty string,
+ * which costs nothing, so no refused error ever pins uncharged malloc memory.
+ * `full_length_refused` is set by a caller that already tried and failed to
+ * charge the full-length message together with an object, so it starts at the
+ * shortened one. Released in luaext_error_release_payload.
+ */
+static void luaext_error_charge_message(luaext_sandbox *sandbox, luaext_error_ud *error,
+										bool full_length_refused)
+{
+	size_t persistent_cost = _ZSTR_STRUCT_SIZE(ZSTR_LEN(error->message));
+
+	if (!full_length_refused && luaext_alloc_charge(sandbox, persistent_cost)) {
+		error->retained_bytes = persistent_cost;
+		return;
+	}
+
+	zend_string *shortened = error->message;
+
+	if (ZSTR_LEN(shortened) > LUAEXT_ERROR_DEGRADED_MESSAGE_MAX) {
+		shortened = zend_string_init(ZSTR_VAL(shortened), LUAEXT_ERROR_DEGRADED_MESSAGE_MAX, 1);
+		zend_string_release(error->message);
+		error->message = shortened;
+	}
+
+	persistent_cost = _ZSTR_STRUCT_SIZE(ZSTR_LEN(error->message));
+
+	if (luaext_alloc_charge(sandbox, persistent_cost)) {
+		error->retained_bytes = persistent_cost;
+	} else {
+		zend_string_release(error->message);
+		error->message = ZSTR_EMPTY_ALLOC();
+	}
+}
+
 ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 {
 	zend_object *exception = EG(exception);
 	zend_string *message;
 	luaext_error_ud *error;
 	bool fatal;
+	bool latched;
+	luaext_sandbox *sandbox;
+	luaext_error_retention retention;
 	size_t retained_cost;
+	size_t message_length = 0;
 	size_t argument_bytes = 0;
 
 	luaext_error_assert_may_raise(L);
@@ -691,28 +755,77 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * failing, an engine Error — is not the script's to swallow.
 	 */
 	fatal = !instanceof_function(exception->ce, luaext_ce_runtime_error);
-	message = luaext_error_exception_message(exception);
 
 	/*
-	 * The retained cost needs the uncapped message length, so it is computed
-	 * before the message is released. Fatal exceptions are retained uncharged.
+	 * PUSH FIRST, WITH NO MESSAGE.
+	 *
+	 * The push allocates a userdata, and any Lua allocation can run a collector
+	 * step and with it a __gc finaliser. A finaliser that raises a fatal latches
+	 * it, and GCTM then re-throws instead of warning, so the push can longjmp out
+	 * of this frame. Whatever this frame owns at that moment is lost, which used
+	 * to be the refcounted message (uncapped, so up to the host's whole text),
+	 * once per call. So nothing refcounted is held across the push: the message,
+	 * the retention class and the charge are all decided after it. What can still
+	 * raise afterwards (the no-userdata fallback's push, the drain's exit re-raise)
+	 * does so only once this frame has given up everything it owns.
 	 */
-	retained_cost = fatal ? 0
-						  : luaext_error_retained_cost(
-								exception, message != NULL ? ZSTR_LEN(message) : 0, argument_bytes);
+	error = luaext_error_push(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal, "", 0);
+	sandbox = LUAEXT_SB(L);
 
-	error = luaext_error_push(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal,
-							  message != NULL ? ZSTR_VAL(message) : "",
-							  message != NULL ? ZSTR_LEN(message) : 0);
+	message = luaext_error_exception_message(exception);
 
-	/* push copied the bytes (or raised, leaking one small string on the
-	 * error path's own OOM); either way this frame's copy is done. */
+	if (message != NULL) {
+		message_length = ZSTR_LEN(message);
+	}
+
+	if (error != NULL) {
+		/* Persistent and capped: the script-visible text, replacing the empty one. */
+		size_t kept_length = MIN(message_length, LUAEXT_ERROR_SCRIPT_MESSAGE_MAX);
+
+		if (kept_length > 0) {
+			zend_string_release(error->message);
+			error->message = zend_string_init(ZSTR_VAL(message), kept_length, 1);
+		}
+	} else {
+		/*
+		 * No metatable, or the state is closing: the top of the stack is a plain
+		 * empty string. Copy the capped text out before releasing, then replace it;
+		 * the push below may raise, and by then this frame owns nothing.
+		 */
+		char plain[LUAEXT_ERROR_SCRIPT_MESSAGE_MAX];
+		size_t plain_length = MIN(message_length, sizeof(plain));
+
+		if (plain_length > 0) {
+			memcpy(plain, ZSTR_VAL(message), plain_length);
+		}
+
+		if (message != NULL) {
+			zend_string_release(message);
+			message = NULL;
+		}
+
+		lua_pop(L, 1);
+		lua_pushlstring(L, plain, plain_length);
+	}
+
 	if (message != NULL) {
 		zend_string_release(message);
 	}
 
+	/*
+	 * Classified after the push, because the push can run a finaliser that
+	 * latches a fatal of its own. Only a retention that keeps the object on the
+	 * error value is billed for it.
+	 */
+	retention = !fatal									   ? LUAEXT_RETENTION_CHARGED
+				: luaext_fatal_latch_available(sandbox)	   ? LUAEXT_RETENTION_VIA_LATCH
+				: (sandbox != NULL && sandbox->in_lua > 0) ? LUAEXT_RETENTION_NONE
+														   : LUAEXT_RETENTION_CHARGED;
+	retained_cost = retention != LUAEXT_RETENTION_CHARGED
+						? 0
+						: luaext_error_retained_cost(exception, message_length, argument_bytes);
+
 	if (error != NULL) {
-		luaext_sandbox *sandbox = LUAEXT_SB(L);
 		bool retain = false;
 
 		/*
@@ -720,19 +833,22 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 		 * gets its own exception class back on the other side rather than a
 		 * string that used to be one.
 		 *
-		 * The retention is bounded. A catchable exception is charged against
-		 * the sandbox's memory limit (message, trace arguments, previous
-		 * chain), so a script that keeps many errors alive exhausts its own
-		 * budget rather than the host's. When the charge is refused the error
-		 * degrades to a plain error: the capped message on the userdata, no
-		 * object. Fatal exceptions are retained as before.
+		 * Who delivers decides who keeps it. A catchable exception is carried by
+		 * the userdata and charged against the sandbox's memory limit (message,
+		 * trace arguments, previous chain), so a script that keeps many errors
+		 * alive exhausts its own budget rather than the host's; when the charge
+		 * is refused the error degrades to a plain error: the capped message,
+		 * no object. A fatal exception is delivered by the per-call latch, which
+		 * takes its own reference below, so the error value a script can stash
+		 * keeps only its charged message. A fatal arriving while one is already
+		 * latched can never be delivered and is dropped. A fatal outside a call
+		 * has no latch: the userdata is the sole carrier, so it is billed like a
+		 * catchable one rather than trusted; no test entry point reaches that case
+		 * today.
 		 */
-		if (!fatal && sandbox != NULL) {
-			/*
-			 * The persistent copy of the message lives outside the Lua heap and
-			 * outside memory_limit, so it is billed with the exception: header
-			 * plus the capped length. Released in luaext_error_release_payload.
-			 */
+		if (sandbox == NULL) {
+			retain = true;
+		} else if (retention == LUAEXT_RETENTION_CHARGED) {
 			size_t persistent_cost = _ZSTR_STRUCT_SIZE(ZSTR_LEN(error->message));
 			size_t total_cost = luaext_error_saturating_add(retained_cost, persistent_cost);
 
@@ -740,32 +856,12 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 				error->retained_bytes = total_cost;
 				retain = true;
 			} else {
-				/*
-				 * Degrade: no object, and a short message whose persistent
-				 * copy is charged too. If even that is refused the message
-				 * becomes the interned empty string, which costs nothing, so
-				 * no refused error ever pins uncharged malloc memory.
-				 */
-				zend_string *shortened = error->message;
-
-				if (ZSTR_LEN(shortened) > LUAEXT_ERROR_DEGRADED_MESSAGE_MAX) {
-					shortened =
-						zend_string_init(ZSTR_VAL(shortened), LUAEXT_ERROR_DEGRADED_MESSAGE_MAX, 1);
-					zend_string_release(error->message);
-					error->message = shortened;
-				}
-
-				persistent_cost = _ZSTR_STRUCT_SIZE(ZSTR_LEN(error->message));
-
-				if (luaext_alloc_charge(sandbox, persistent_cost)) {
-					error->retained_bytes = persistent_cost;
-				} else {
-					zend_string_release(error->message);
-					error->message = ZSTR_EMPTY_ALLOC();
-				}
+				/* Degrade: no object, a short message that is itself charged. */
+				luaext_error_charge_message(sandbox, error, true);
 			}
 		} else {
-			retain = true;
+			luaext_error_charge_message(sandbox, error, false);
+			retain = retention == LUAEXT_RETENTION_VIA_LATCH;
 		}
 
 		if (retain) {
@@ -823,7 +919,20 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * unwind eventually throws instead of discarding it.
 	 */
 
-	luaext_fatal_latch_top(L);
+	latched = luaext_fatal_latch_top(L);
+
+	if (retention == LUAEXT_RETENTION_VIA_LATCH && latched && error != NULL &&
+		Z_TYPE(error->php_exception) == IS_OBJECT) {
+		/* The latch took its own reference above; this one only pins the object
+		 * (and everything its trace holds) for as long as the script keeps the value.
+		 * Dropping it cannot run a destructor, because the latch still owns one.
+		 * Only done when the latch really took the object: otherwise this userdata
+		 * holds the sole reference and keeps it. */
+		LUAEXT_ASSERT(GC_REFCOUNT(Z_OBJ(error->php_exception)) > 1);
+		GC_DELREF(Z_OBJ(error->php_exception));
+		ZVAL_UNDEF(&error->php_exception);
+	}
+
 	lua_error(L);
 	ZEND_UNREACHABLE();
 }
