@@ -734,7 +734,7 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes, siz
 			zend_throw_exception_ex(
 				luaext_ce_memory_limit_error, 0,
 				"Converting %s for the host would need %zu more byte(s) than the "
-				"sandbox's memory limit allows",
+				"sandbox's memory limit or PHP's memory_limit allows",
 				path, bytes);
 			return false;
 		}
