@@ -109,6 +109,7 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	int outer_no_raise_depth;
 	bool interrupted;
 	luaext_watch_frame frame;
+	luaext_fatal_scope latch_scope;
 
 	if (!luaext_exec_ready(sandbox)) {
 		return false;
@@ -148,6 +149,14 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	 * script instruction ever reaches, so without a window nothing could stop
 	 * it. A breach inside it surfaces as the fatal userdata (status != OK); one
 	 * that lands as the parse finishes is reported here instead. */
+	/* The parse is a protected entry into the interpreter, and a host callback
+	 * can reach it while an outer call carries a latched breach (a <close>
+	 * handler or finaliser compiling during the unwind). Without a scope,
+	 * luaext_error_throw_from_lua() would deliver that outer breach to this
+	 * caller and clear it. See luaext_fatal_scope. It comes before
+	 * luaext_timers_enter_lua(), which raises the in_lua count the scope reads
+	 * to decide whether it is nested. */
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	luaext_timers_enter_lua(sandbox, &frame);
 
 	/*
@@ -171,12 +180,14 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 
 	if (interrupted) {
 		lua_pop(L, 1);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		return false;
 	}
 
 	if (status != LUA_OK) {
 		/* Pops the message the loader pushed, so the stack is as we found it. */
 		luaext_error_throw_from_lua(sandbox, L, status);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 		/* The chunk never ran, so there is no stack behind that error. This is
 		 * the only place that knows the name it was compiled under. */
@@ -184,6 +195,7 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 		return false;
 	}
 
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 	return true;
 }
 
