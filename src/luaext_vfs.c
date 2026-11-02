@@ -1758,7 +1758,8 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 	 * calls while one is pending, and the clear below would cancel the exit
 	 * itself. So the flush is forfeited -- best-effort already tolerates that
 	 * -- and every handle is only released, leaving the exception exactly as
-	 * it arrived.
+	 * it arrived. The flag is also raised mid-walk when the flush itself
+	 * calls exit().
 	 */
 	bool pending_on_entry = EG(exception) != NULL;
 
@@ -1827,9 +1828,11 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 				 * no script is left to hear it. What must NOT happen is a PHP
 				 * exception THE FLUSH ITSELF raised escaping into the caller's
 				 * teardown, so it is cleared -- the flush was best-effort by
-				 * the time we reached the sweep. Nothing was pending on entry
-				 * (that took the release-only path above), so whatever is
-				 * pending now is the flush's own.
+				 * the time we reached the sweep. The one exception is an
+				 * exit (unwind or graceful), which stays pending; see the
+				 * branch below. Nothing was pending on entry (that took the
+				 * release-only path above), so whatever is pending now is
+				 * the flush's own.
 				 *
 				 * Uncharged, because this frame runs after lua_pcall returned
 				 * and a raise here has no handler: charging the flush would
@@ -1844,7 +1847,31 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 				}
 
 				if (EG(exception)) {
-					zend_clear_exception();
+					/*
+					 * The flush's write() called exit() (the unwind sentinel) or
+					 * its fiber was destroyed (the graceful-exit sentinel).
+					 * Clearing it would cancel the exit (the error
+					 * subsystem guards the same way). It stays
+					 * pending, and the rest of the walk is release-only: no
+					 * backend call runs after exit(), but every remaining
+					 * handle still gives back its buffer and its slot.
+					 */
+					if (zend_is_unwind_exit(EG(exception)) ||
+						zend_is_graceful_exit(EG(exception))) {
+						pending_on_entry = true;
+					} else {
+						zend_clear_exception();
+
+						/*
+						 * Clearing ran that exception's destructor, which may
+						 * have called exit(): re-check, so the remaining handles
+						 * are release-only and no backend runs after the exit.
+						 */
+						if (EG(exception) != NULL && (zend_is_unwind_exit(EG(exception)) ||
+													  zend_is_graceful_exit(EG(exception)))) {
+							pending_on_entry = true;
+						}
+					}
 				}
 			}
 		}

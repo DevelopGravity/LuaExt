@@ -21,9 +21,13 @@
  * finaliser gives up is only the *timing* of the release, which nothing depends
  * on -- Lua already made no promise about when __gc runs.
  *
- * Drain points, both in luaext_sandbox.c:
- *   - the outermost return from Lua, where in_lua falls to zero
+ * Drain points:
+ *   - the outermost return from Lua, where in_lua falls to zero (luaext_exec.c),
+ *     except while an unwind or graceful exit is pending: a throwing destructor
+ *     would replace the exit, so the queue is left intact and drains at the next
+ *     outermost call or in luaext_defer_shutdown()
  *   - immediately after lua_close(), where the state no longer exists at all
+ *     (luaext_sandbox.c)
  *
  * The queue is persistent (pemalloc) rather than request-allocated, for the same
  * reason the closure's name is: __gc also runs from lua_close() during the
