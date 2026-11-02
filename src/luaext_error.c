@@ -399,6 +399,12 @@ static void luaext_error_assert_may_raise(lua_State *L)
 #define luaext_error_assert_may_raise(L) ((void)(L))
 #endif
 
+/* Whether a fatal raised now would be latched: inside a call, none latched yet. */
+static bool luaext_fatal_latch_available(const luaext_sandbox *sandbox)
+{
+	return sandbox != NULL && !sandbox->closed && sandbox->in_lua > 0 && !sandbox->fatal.set;
+}
+
 /*
  * Record the fatal at the top of the stack as the call's first breach.
  *
@@ -414,11 +420,6 @@ static void luaext_error_assert_may_raise(lua_State *L)
  * interrupt flag's -- set inside the bracket, gone when the outermost call
  * returns. The first breach wins, because it is the root cause.
  */
-static bool luaext_fatal_latch_available(const luaext_sandbox *sandbox)
-{
-	return sandbox != NULL && !sandbox->closed && sandbox->in_lua > 0 && !sandbox->fatal.set;
-}
-
 /* Returns true iff this call latched the value on top of the stack. */
 static bool luaext_fatal_latch_top(lua_State *L)
 {
@@ -764,8 +765,9 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * of this frame. Whatever this frame owns at that moment is lost, which used
 	 * to be the refcounted message (uncapped, so up to the host's whole text),
 	 * once per call. So nothing refcounted is held across the push: the message,
-	 * the retention class and the charge are all decided after it, and nothing
-	 * after the push raises before lua_error().
+	 * the retention class and the charge are all decided after it. What can still
+	 * raise afterwards (the no-userdata fallback's push, the drain's exit re-raise)
+	 * does so only once this frame has given up everything it owns.
 	 */
 	error = luaext_error_push(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal, "", 0);
 	sandbox = LUAEXT_SB(L);
