@@ -68,6 +68,7 @@ function measure(string $finaliserAction): array
 		end
 		for i = 1, POPULATION do setmetatable({}, metatable) end
 		function run(spend)
+			armed = false
 			local before = fin
 			local guard = 0
 			repeat local t = {}; guard = guard + 1 until fin ~= before or guard > 1000000
@@ -100,7 +101,7 @@ function measure(string $finaliserAction): array
 
 	gc_collect_cycles();
 	$growth = memory_get_usage() - $before;
-	$hits = $sandbox->eval('return hits');
+	$hits = $sandbox->eval('return hits')[0];
 	$sandbox->close();
 
 	return [$growth, $classes, $wrongWrapping, $hits];
@@ -116,8 +117,8 @@ foreach (['dump', 'host'] as $action) {
 	// in, so the assertion is on what must hold in every case: a call always
 	// fails, and the growth is bounded far below CALLS * MESSAGE_BYTES (60 MiB).
 	printf("%s: every call failed: %s\n", $action, var_export($total === CALLS, true));
-	// The window is only proven steered if the armed finaliser really ran.
-	printf("%s: the armed finaliser ran in the steered window: %s\n", $action, var_export($hits > 0, true));
+	// The window is only proven steered if a finaliser ran between arming and the error on every call.
+	printf("%s: the armed finaliser ran in the steered window: %s\n", $action, var_export($hits === CALLS, true));
 	if ($action === 'host') {
 		printf("%s: the host's own class is delivered on every call: %s\n", $action, var_export($ownClass === CALLS, true));
 	} else {
