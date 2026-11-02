@@ -428,7 +428,24 @@ int luaext_finalizers_deferred(lua_State *L)
 {
 	const luaext_sandbox *sandbox = LUAEXT_SB(L);
 
-	return sandbox != NULL && sandbox->gc_parked;
+	if (sandbox == NULL) {
+		return 0;
+	}
+
+	if (sandbox->gc_parked) {
+		return 1;
+	}
+
+	/*
+	 * A finaliser is about to run as script code. With billHostTime on, nothing
+	 * is parked across a callback, so host work inside a callback that forked can
+	 * reach this point in the child before the callback returns. This is the one
+	 * place every such finaliser passes; the epoch check restarts the watchdog
+	 * thread there (one relaxed load when no fork happened).
+	 */
+	luaext_watchdog_host_returned(sandbox->slot);
+
+	return 0;
 }
 
 void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
@@ -474,6 +491,13 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 
 			/* The clocks are live again, so finalisers may run; leave_lua puts it back. */
 			luaext_timers_gc_unpark(sandbox);
+		} else {
+			/*
+			 * Nothing was paused (billHostTime), so resume() did not run. If the
+			 * enclosing callback forked, the child has no watchdog thread yet and
+			 * this nested call would run unwatched: restart it here.
+			 */
+			luaext_watchdog_host_returned(sandbox->slot);
 		}
 	}
 
