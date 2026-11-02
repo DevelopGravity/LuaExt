@@ -38,7 +38,14 @@ use DevelopGravity\LuaExt\VfsQuota;
 
 const BOUND_SECONDS = 3.0;
 
-function scenario(string $label, string $via): void
+enum Crossing
+{
+	case Output;
+	case Resolver;
+	case Filesystem;
+}
+
+function scenario(string $label, Crossing $via): void
 {
 	[$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
 	$isChild = false;
@@ -58,7 +65,7 @@ function scenario(string $label, string $via): void
 		}
 	};
 
-	if ($via === 'output') {
+	if ($via === Crossing::Output) {
 		$sandbox = new Sandbox(new SandboxConfig(
 			limits: $limits,
 			outputMode: OutputMode::Callback,
@@ -68,7 +75,7 @@ function scenario(string $label, string $via): void
 			outputChunkBytes: 1,
 		));
 		$code = 'print(string.rep("x", 100)) local n = 0 while true do n = n + 1 end';
-	} elseif ($via === 'filesystem') {
+	} elseif ($via === Crossing::Filesystem) {
 		$filesystem = new class($forker) implements FileSystem {
 			public function __construct(private \Closure $forker) {}
 
@@ -98,7 +105,7 @@ function scenario(string $label, string $via): void
 			limits: $limits,
 		));
 		$code = 'io.open("/f", "r") local n = 0 while true do n = n + 1 end';
-	} else {
+	} elseif ($via === Crossing::Resolver) {
 		$sandbox = new Sandbox(new SandboxConfig(
 			capabilities: new Capabilities(require: true),
 			limits: $limits,
@@ -114,6 +121,8 @@ function scenario(string $label, string $via): void
 			},
 		));
 		$code = 'require("m") local n = 0 while true do n = n + 1 end';
+	} else {
+		throw new LogicException('unreachable');
 	}
 
 	$started = hrtime(true);
@@ -132,15 +141,15 @@ function scenario(string $label, string $via): void
 
 	fclose($write);
 	pcntl_waitpid(-1, $status);
-	[$outcome, $seconds] = json_decode((string) stream_get_contents($read), true) ?? ['no report', 99.0];
+	[$outcome, $seconds] = json_decode((string) stream_get_contents($read), true) ?? ['\\no report', 99.0];
 
 	printf("%s: %s, bounded: %s\n", $label, substr($outcome, (int) strrpos($outcome, '\\') + 1),
 		$seconds < BOUND_SECONDS ? 'yes' : "no ($seconds)");
 }
 
-scenario('output callback', 'output');
-scenario('module resolver', 'resolver');
-scenario('filesystem call', 'filesystem');
+scenario('output callback', Crossing::Output);
+scenario('module resolver', Crossing::Resolver);
+scenario('filesystem call', Crossing::Filesystem);
 
 ?>
 --EXPECT--
