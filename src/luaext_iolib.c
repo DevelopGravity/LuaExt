@@ -919,21 +919,16 @@ static int luaext_iolib_file_close(lua_State *L)
 		return 1;
 	}
 
+	/* Out of the open table whatever the outcome: the handle is released even
+	 * when the backend refuses the final write, and a closed handle left keyed
+	 * there is Lua heap nothing can ever collect. */
 	if (!luaext_vfs_handle_close(L, sandbox, handle, &refusal)) {
+		luaext_vfs_handle_forget(L, 1);
+
 		return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);
 	}
 
-	/* Out of the open table, so the quota stops counting it immediately rather
-	 * than at the next collection. */
-	lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_handles);
-
-	if (lua_type(L, -1) == LUA_TTABLE) {
-		lua_pushvalue(L, 1);
-		lua_pushnil(L);
-		lua_rawset(L, -3);
-	}
-
-	lua_pop(L, 1);
+	luaext_vfs_handle_forget(L, 1);
 
 	lua_pushboolean(L, 1);
 
@@ -1192,6 +1187,12 @@ static int luaext_iolib_lines_iter(lua_State *L)
 		if (refusal != NULL) {
 			zend_string_release(refusal);
 		}
+
+		/* The loop's own handle: nobody else will ever close it, so nothing else
+		 * would take it out of the table either. */
+		lua_pushvalue(L, lua_upvalueindex(1));
+		luaext_vfs_handle_forget(L, -1);
+		lua_pop(L, 1);
 	}
 
 	return 0;

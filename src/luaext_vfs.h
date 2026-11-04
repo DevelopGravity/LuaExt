@@ -232,6 +232,15 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 					 zend_string **refusal);
 
 /*
+ * Drop the handle at `handle_index` from the strong table of open handles.
+ *
+ * A closed handle left keyed there can never be collected, and it is Lua heap
+ * the script no longer holds. Allocates nothing and cannot raise, so it is safe
+ * on every path that has just released a handle.
+ */
+void luaext_vfs_handle_forget(lua_State *L, int handle_index);
+
+/*
  * Write a dirty buffer back and mark the handle closed, releasing what it owns.
  *
  * Safe to call twice. Returns false when the backend refused, with `*refusal`

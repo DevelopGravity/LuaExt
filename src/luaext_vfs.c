@@ -1432,6 +1432,21 @@ void luaext_vfs_check_open_request(lua_State *L, luaext_sandbox *sandbox, const 
 	}
 }
 
+void luaext_vfs_handle_forget(lua_State *L, int handle_index)
+{
+	handle_index = lua_absindex(L, handle_index);
+
+	/* Nothing here allocates: the table exists already or there is nothing to
+	 * forget, and assigning nil to an existing key never grows it. */
+	if (lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_handles) == LUA_TTABLE) {
+		lua_pushvalue(L, handle_index);
+		lua_pushnil(L);
+		lua_rawset(L, -3);
+	}
+
+	lua_pop(L, 1);
+}
+
 bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, const char *mode,
 					 zend_string **refusal)
 {
@@ -1559,6 +1574,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 			if (luaext_vfs_call(L, sandbox, "truncate", 2, args, &result, refusal) !=
 				LUAEXT_VFS_OK) {
 				luaext_vfs_handle_release(sandbox, handle);
+				luaext_vfs_handle_forget(L, -1);
 				return false;
 			}
 
@@ -1573,6 +1589,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 
 			if (luaext_vfs_call(L, sandbox, "stat", 1, args, &result, refusal) != LUAEXT_VFS_OK) {
 				luaext_vfs_handle_release(sandbox, handle);
+				luaext_vfs_handle_forget(L, -1);
 				return false;
 			}
 
@@ -1601,12 +1618,14 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 
 		if (luaext_vfs_call(L, sandbox, "read", 1, args, &result, refusal) != LUAEXT_VFS_OK) {
 			luaext_vfs_handle_release(sandbox, handle);
+			luaext_vfs_handle_forget(L, -1);
 			return false;
 		}
 
 		if (Z_TYPE(result) != IS_STRING) {
 			zval_ptr_dtor(&result);
 			luaext_vfs_handle_release(sandbox, handle);
+			luaext_vfs_handle_forget(L, -1);
 			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
 							   "FileSystem::read() did not return a string");
 			return false;
@@ -1623,6 +1642,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 
 		if (!luaext_vfs_charge_buffer_public(L, sandbox, handle, ZSTR_LEN(handle->buffer))) {
 			luaext_vfs_handle_release(sandbox, handle);
+			luaext_vfs_handle_forget(L, -1);
 			return false;
 		}
 	} else {
@@ -1765,7 +1785,7 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 	 */
 	bool pending_on_entry = EG(exception) != NULL;
 
-	if (L == NULL || sandbox->vfs_open_handles == 0) {
+	if (L == NULL) {
 		return;
 	}
 
@@ -1776,6 +1796,17 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 	 * the flush rather than pushing into memory it has not got.
 	 */
 	if (!lua_checkstack(L, 4)) {
+		return;
+	}
+
+	if (sandbox->vfs_open_handles == 0) {
+		/* Nothing is open, but closed handles may still be keyed in the strong
+		 * table (an io.lines loop that died on a read, say; a <close> handle
+		 * closed under a pending PHP exception), and they can only be freed
+		 * once it is detached. Allocates nothing, so it cannot raise here
+		 * where nothing would catch it. */
+		lua_pushnil(L);
+		lua_rawsetp(L, LUA_REGISTRYINDEX, &luaext_key_handles);
 		return;
 	}
 
