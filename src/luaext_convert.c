@@ -1041,7 +1041,7 @@ static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_c
 	 * is allocated. Settled without working out block sizes that cancel out.
 	 */
 	if (!(HT_FLAGS(target) & HASH_FLAG_UNINITIALIZED)) {
-		if (HT_IS_PACKED(target) ? (index_key && index < table_size)
+		if (HT_IS_PACKED(target) ? (index_key && index < table_size && index >= target->nNumUsed)
 								 : target->nNumUsed < table_size) {
 			*transient = cost;
 
@@ -1057,7 +1057,15 @@ static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_c
 	} else if (HT_IS_PACKED(target)) {
 		before = HT_PACKED_SIZE(target);
 
-		if (index_key && index < table_size) {
+		if (index_key && index < target->nNumUsed) {
+			/*
+			 * A key below the fill is necessarily an undefined hole (collisions
+			 * are refused before the insert): zend_hash converts the table to a
+			 * hash at its current size, and the rehash compacts the hole away, so
+			 * no doubling follows.
+			 */
+			after = HT_SIZE_EX(table_size, HT_SIZE_TO_MASK(table_size));
+		} else if (index_key && index < table_size) {
 			after = before;
 		} else if (index_key && (index >> 1) < table_size &&
 				   (table_size >> 1) < target->nNumOfElements) {
@@ -1092,7 +1100,8 @@ static size_t luaext_convert_insert_cost(const HashTable *target, const luaext_c
 /*
  * True when inserting the integer-keyed entry `child` allocates nothing: the
  * table is initialised and has a free slot (a packed table also needs the key
- * inside its current size). Mirrors the early return of luaext_convert_insert_cost.
+ * inside its current size and at or past its fill, since a key below the fill is
+ * a hole that converts the table to a hash). Mirrors the early return of luaext_convert_insert_cost.
  */
 static inline bool luaext_convert_index_insert_is_free(const HashTable *target,
 													   const luaext_convert_step *child)
@@ -1101,7 +1110,8 @@ static inline bool luaext_convert_index_insert_is_free(const HashTable *target,
 		return false;
 	}
 
-	return HT_IS_PACKED(target) ? (zend_ulong)child->key_index < target->nTableSize
+	return HT_IS_PACKED(target) ? ((zend_ulong)child->key_index < target->nTableSize &&
+								   (zend_ulong)child->key_index >= target->nNumUsed)
 								: target->nNumUsed < target->nTableSize;
 }
 
@@ -1264,7 +1274,9 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		/*
 		 * An integer key into a table that already has room allocates nothing
 		 * (insert_cost would be 0 and account would add 0), so the packed and
-		 * list-like result, the commonest large one, skips both calls.
+		 * list-like result, the commonest large one, skips both calls. A key
+		 * below a packed table's fill is not that: it is a hole that converts
+		 * the table to a hash, so it takes the full cost model.
 		 */
 		if (!(child.key_stores_as_index && luaext_convert_index_insert_is_free(target, &child))) {
 			size_t transient = 0;
