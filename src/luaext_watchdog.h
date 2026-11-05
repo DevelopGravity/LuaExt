@@ -145,6 +145,16 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask);
  */
 void luaext_watchdog_host_returned(luaext_watch_slot *slot);
 
+/*
+ * Whether an arm(), resume() or host_returned() on this slot found the watchdog
+ * thread unable to run (in a forked child: the restart failed). Returns true
+ * once per finding and clears it. The caller must then make sure something else
+ * enforces the slot's limits -- the count-hook fallback, or a stop if there is
+ * none -- because the deadline it just tried to publish was dropped. Owner
+ * thread only.
+ */
+bool luaext_watchdog_take_restart_failure(luaext_watch_slot *slot);
+
 uint8_t luaext_watchdog_pause_mask(const luaext_watch_slot *slot);
 
 uint64_t luaext_watchdog_cpu_ns(const luaext_watch_slot *slot);

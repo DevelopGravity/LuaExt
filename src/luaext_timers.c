@@ -195,6 +195,36 @@ void luaext_timers_install_fallback_hook(luaext_sandbox *sandbox)
 								(int)LUAEXT_G(hook_count));
 }
 
+/*
+ * Called after every owner-side watchdog call that may have tried to restart the
+ * thread (arm, resume, host_returned). In a forked child a failed restart leaves
+ * a sandbox that was built BEFORE the fork with a deadline nobody services and
+ * no count hook, because the hook is otherwise decided only at attach and in the
+ * limit setters. Follow the parent's refuse-or-hook rule here: arm the hook, and
+ * if luaext.hook_count is 0 so there is nothing to arm, stop the call -- the
+ * child cannot refuse a sandbox that already exists, but it must not run it
+ * unbounded. The interrupt is sticky until the call ends, and every later call
+ * re-finds the failure at arm(), so the sandbox stays stopped.
+ *
+ * Untested: forcing pthread_create or the condvar re-init to fail inside a
+ * forked child needs an interposed libpthread, and the extension carries no
+ * failure-injection seam by design.
+ */
+static void luaext_timers_settle_enforcer(luaext_sandbox *sandbox)
+{
+	if (!luaext_watchdog_take_restart_failure(sandbox->slot)) {
+		return;
+	}
+
+	if (!luaext_timers_hook_armed()) {
+		luaext_timers_request(sandbox, LUAEXT_IRQ_ABORT);
+
+		return;
+	}
+
+	luaext_timers_install_fallback_hook(sandbox);
+}
+
 bool luaext_timers_attach(luaext_sandbox *sandbox)
 {
 	atomic_store_explicit(&sandbox->irq.reason, (unsigned char)LUAEXT_IRQ_NONE,
@@ -426,7 +456,7 @@ void luaext_timers_gc_unpark(luaext_sandbox *sandbox)
  */
 int luaext_finalizers_deferred(lua_State *L)
 {
-	const luaext_sandbox *sandbox = LUAEXT_SB(L);
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
 
 	if (sandbox == NULL) {
 		return 0;
@@ -444,6 +474,7 @@ int luaext_finalizers_deferred(lua_State *L)
 	 * thread there (one relaxed load when no fork happened).
 	 */
 	luaext_watchdog_host_returned(sandbox->slot);
+	luaext_timers_settle_enforcer(sandbox);
 
 	return 0;
 }
@@ -461,6 +492,7 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 		 * could reset its own budget by bouncing through PHP.
 		 */
 		luaext_watchdog_arm(sandbox->slot);
+		luaext_timers_settle_enforcer(sandbox);
 
 		/*
 		 * After the arm, so the first collector step, and any finaliser it
@@ -488,6 +520,7 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 
 		if (frame->was_paused != 0) {
 			(void)luaext_watchdog_resume(sandbox->slot, frame->was_paused);
+			luaext_timers_settle_enforcer(sandbox);
 
 			/* The clocks are live again, so finalisers may run; leave_lua puts it back. */
 			luaext_timers_gc_unpark(sandbox);
@@ -498,6 +531,7 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 			 * this nested call would run unwatched: restart it here.
 			 */
 			luaext_watchdog_host_returned(sandbox->slot);
+			luaext_timers_settle_enforcer(sandbox);
 		}
 	}
 
@@ -543,6 +577,7 @@ void luaext_timers_leave_lua(luaext_sandbox *sandbox, const luaext_watch_frame *
 		 */
 		if (release != 0) {
 			(void)luaext_watchdog_resume(sandbox->slot, release);
+			luaext_timers_settle_enforcer(sandbox);
 		}
 
 		if (restore != 0) {
@@ -600,6 +635,7 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask)
 	 * longjmp has nothing to unwind to.
 	 */
 	(void)luaext_watchdog_resume(sandbox->slot, mask);
+	luaext_timers_settle_enforcer(sandbox);
 
 	/* Only inside a window, and only once nothing is paused any more. */
 	if (sandbox->in_lua > 0 && luaext_watchdog_pause_mask(sandbox->slot) == 0) {
@@ -626,11 +662,13 @@ void luaext_timers_php_returned(luaext_sandbox *sandbox)
 	}
 
 	luaext_watchdog_host_returned(sandbox->slot);
+	luaext_timers_settle_enforcer(sandbox);
 }
 
 void luaext_timers_host_returned(luaext_sandbox *sandbox)
 {
 	luaext_watchdog_host_returned(sandbox->slot);
+	luaext_timers_settle_enforcer(sandbox);
 }
 
 /* -------------------------------------------------------------------------

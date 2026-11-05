@@ -186,6 +186,12 @@ struct luaext_watch_slot {
 	 * reads or writes it. */
 	uint32_t fork_seen;
 
+	/* Set when an owner-side restart attempt found the thread gone for good
+	 * (pthread_create refused, or the child could not re-initialise the
+	 * condvar); read and cleared by luaext_watchdog_take_restart_failure().
+	 * Plain: only the owner touches it. */
+	bool restart_failed;
+
 	struct luaext_watch_slot *free_next;
 };
 
@@ -772,6 +778,38 @@ static void luaext_watch_ensure_thread(void)
 	luaext_once_run(&luaext_watch.once, luaext_watch_start_once);
 }
 
+/*
+ * ensure_thread() for an owner that is about to publish a deadline on `slot`,
+ * remembering when the thread is not there afterwards. Publishing to a heap
+ * nobody services silently drops the deadline, so the owner has to be told, or
+ * a sandbox that existed before a fork would be left with no enforcer at all:
+ * the count-hook fallback is otherwise installed only at attach and in the
+ * limit setters. Reading `failed` unlocked is sound for the same reason
+ * `running` is: the once-flag orders it after the start attempt.
+ */
+static void luaext_watch_restart_thread(luaext_watch_slot *slot)
+{
+	luaext_watch_ensure_thread();
+
+	if (!luaext_watch.ready || luaext_watch.failed) {
+		slot->restart_failed = true;
+	}
+}
+
+bool luaext_watchdog_take_restart_failure(luaext_watch_slot *slot)
+{
+	bool failed;
+
+	if (slot == NULL || !slot->restart_failed) {
+		return false;
+	}
+
+	failed = slot->restart_failed;
+	slot->restart_failed = false;
+
+	return failed;
+}
+
 void luaext_watchdog_prime(void)
 {
 	luaext_watch_ensure_thread();
@@ -917,8 +955,10 @@ static void luaext_watch_fork_child(void)
 
 	/* Re-initialised in place and never destroyed: the dead thread may still
 	 * be recorded as a waiter, and destroying a condvar with a waiter blocks. If
-	 * it fails, `ready` drops so thread_failed() reports it and enforcement
-	 * degrades loudly instead of silently. */
+	 * it fails, `ready` drops so thread_failed() reports it, and every owner-side
+	 * restart attempt records it on its slot so the timers layer can arm the
+	 * count hook (or, with the hook disabled, stop the call) instead of
+	 * leaving a pre-existing sandbox with no enforcer. */
 	if (!luaext_cond_init(&luaext_watch.cond)) {
 		luaext_watch.ready = false;
 	}
@@ -1128,6 +1168,7 @@ luaext_watch_slot *luaext_watchdog_acquire(luaext_irq *irq)
 	slot->has_limits = false;
 	slot->hook_ticks = 0;
 	slot->fork_seen = atomic_load_explicit(&luaext_watch.fork_epoch, memory_order_relaxed);
+	slot->restart_failed = false;
 
 	/* Recycled slots start owing the heap nothing: the previous tenant's
 	 * entries were invalidated by its generation bump. */
@@ -1369,7 +1410,7 @@ void luaext_watchdog_arm(luaext_watch_slot *slot)
 	}
 
 	if (slot->has_limits) {
-		luaext_watch_ensure_thread();
+		luaext_watch_restart_thread(slot);
 	}
 
 	luaext_mutex_lock(&slot->lock);
@@ -1494,7 +1535,7 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 	 * arm() does, is what lets the deadline published below reach a heap.
 	 */
 	if (slot->has_limits) {
-		luaext_watch_ensure_thread();
+		luaext_watch_restart_thread(slot);
 		slot->fork_seen = atomic_load_explicit(&luaext_watch.fork_epoch, memory_order_relaxed);
 	}
 
@@ -1563,7 +1604,7 @@ void luaext_watchdog_host_returned(luaext_watch_slot *slot)
 	}
 
 	slot->fork_seen = epoch;
-	luaext_watch_ensure_thread();
+	luaext_watch_restart_thread(slot);
 
 	luaext_mutex_lock(&slot->lock);
 
