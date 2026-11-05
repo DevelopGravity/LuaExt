@@ -1280,9 +1280,18 @@ static int luaext_iolib_lines(lua_State *L)
 		 * `path` must not be read after luaext_vfs_anchor_release(): passing
 		 * ZSTR_VAL(path) to the raise would be a use-after-free.
 		 */
-		if (refusal != NULL) {
-			zend_string_release(refusal);
+		if (refusal == NULL) {
+			/* A host failure with its exception pending: it goes outward as it
+			 * is, the way io.open returns it, rather than being converted into
+			 * an error of this function's own that would shadow it. The box
+			 * goes back first, since the wrapper's release is past the
+			 * longjmp. */
+			luaext_vfs_anchor_release(L, sandbox, last_format + 1);
+
+			return luaext_iolib_failed(L);
 		}
+
+		zend_string_release(refusal);
 
 		lua_pushfstring(L, "Cannot open '%s' for reading", ZSTR_VAL(path));
 		luaext_vfs_anchor_release(L, sandbox, last_format + 1);
