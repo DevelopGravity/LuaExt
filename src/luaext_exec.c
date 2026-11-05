@@ -189,9 +189,14 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 		luaext_error_throw_from_lua(sandbox, L, status);
 		luaext_fatal_scope_leave(sandbox, &latch_scope);
 
-		/* The chunk never ran, so there is no stack behind that error. This is
-		 * the only place that knows the name it was compiled under. */
-		luaext_error_attach_compile_context(chunk_name);
+		/* A syntax error means the chunk never ran, so there is no stack behind
+		 * it. This is the only place that knows the name it was compiled under.
+		 * Any other failure is a fatal a finaliser raised during the parse, which
+		 * has nothing to do with the chunk being compiled: no frame is invented. */
+		if (status == LUA_ERRSYNTAX) {
+			luaext_error_attach_compile_context(chunk_name);
+		}
+
 		return false;
 	}
 
