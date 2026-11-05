@@ -1801,8 +1801,8 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 
 	if (sandbox->vfs_open_handles == 0) {
 		/* Nothing is open, but closed handles may still be keyed in the strong
-		 * table (an io.lines loop that died on a read, say; a <close> handle
-		 * closed under a pending PHP exception), and they can only be freed
+		 * table (a <close> handle closed under a pending PHP exception, say),
+		 * and they can only be freed
 		 * once it is detached. Allocates nothing, so it cannot raise here
 		 * where nothing would catch it. */
 		lua_pushnil(L);
