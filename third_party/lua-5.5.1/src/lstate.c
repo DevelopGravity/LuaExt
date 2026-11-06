@@ -349,6 +349,14 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud, unsigned seed) {
   g->currentwhite = bitmask(WHITE0BIT);
   L->marked = luaC_white(g);
   preinit_thread(L, g);
+#if LUAEXT_LUA_HOOKS
+  /*
+  ** The extra space is allocator memory, which is not zeroed. The hooks read
+  ** it from the first allocation on, and a refusal while the state is still
+  ** being built throws through them before the host has stored anything there.
+  */
+  memset(lua_getextraspace(L), 0, LUA_EXTRASPACE);
+#endif
   g->allgc = obj2gco(L);  /* by now, only object is the main thread */
   L->next = NULL;
   incnny(L);  /* main thread is always non yieldable */
