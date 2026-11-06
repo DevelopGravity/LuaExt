@@ -14,10 +14,10 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// A handle opened "w" on an existing file is not charged, and used to write its
-// buffer back to the old path on close. Remove (or rename) the file in between
-// and every iteration left a file the count had already given back: maxFiles
-// became a limit nothing enforced.
+// A handle opened "w" on an existing file is not charged, so on close it must not
+// write its buffer back to the old path. Were it to, removing (or renaming) the
+// file in between would leave a file the count had already given back on every
+// iteration, and maxFiles would be a limit nothing enforced.
 function resurrect(string $class, string $variant): void
 {
 	$backend = new $class();

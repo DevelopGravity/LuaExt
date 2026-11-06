@@ -6,15 +6,16 @@
  * the binary rather than merely unreachable from Lua, and there is no upstream
  * opener to select from. Everything published here is written or ported below.
  *
- * Scope for this wave is time and environment only:
+ * This file provides time and environment functions only:
  *
  *   clock                       always
  *   time, date, difftime        osTime   (on by default)
  *   getenv                      osEnv    (off by default, allow-list bound)
  *
  * The table always exists, with at least os.clock, so a script can call it
- * without a nil check. os.remove and os.rename belong to the VFS and arrive
- * with it; os.execute, os.exit, os.tmpname and os.setlocale never arrive.
+ * without a nil check. os.remove and os.rename are provided by the VFS layer
+ * and only when its capabilities allow them; os.execute, os.exit, os.tmpname
+ * and os.setlocale are never provided.
  *
  * -------------------------------------------------------------------------
  * Derivation and licence
@@ -129,8 +130,8 @@ static int luaext_oslib_clock(lua_State *L)
 	seconds = (sandbox != NULL) ? luaext_timers_cpu_seconds(sandbox) : 0.0;
 
 	/*
-	 * The timer layer is the only source now: it reports this sandbox's own
-	 * billed CPU, which is the same quantity its CPU limit enforces, so a script
+	 * The timer layer is the sole source: it reports this sandbox's own billed
+	 * CPU, which is the same quantity its CPU limit enforces, so a script
 	 * timing itself measures exactly the budget it is spending.
 	 *
 	 * Zero is a legitimate answer -- a sandbox that has not run yet, or a

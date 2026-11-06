@@ -11,11 +11,10 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// Draining the buffer used to zero the same counter stats() reports, so a
-// host that drained in a loop -- the documented pattern -- erased its
-// script's output total from the very snapshot it bills from. The budget and
-// the stat are now separate counters: the drain refills the first and never
-// touches the second.
+// Draining the buffer leaves the counter stats() reports untouched. The output
+// budget and the stat are separate counters: the drain refills the budget and
+// never touches the stat. A host that drains in a loop, the documented
+// pattern, bills from that stat, so the drain must not erase it.
 $sandbox = new Sandbox(new SandboxConfig(
 	limits: new Limits(outputBytes: 10),
 ));

@@ -11,9 +11,8 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// The only prior test naming these fields pinned the JSON contract through
-// reflection on a never-constructed object -- every value the PHP zero.
-// These assertions bind each field to the behavior it claims to describe.
+// These assertions bind each field to the behavior it describes, rather than to
+// the zero values a freshly constructed object reports.
 
 // memoryLimitBytes is the configured Limits::$memoryBytes...
 $bounded = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8388608)));

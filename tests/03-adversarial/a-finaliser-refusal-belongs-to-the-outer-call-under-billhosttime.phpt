@@ -15,10 +15,10 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
  * With billHostTime: true nothing is parked across a callback, so the host work
- * inside it (a collector step per allocation) used to run the outer script's
- * finaliser there. The finaliser's MemoryLimitError was delivered to the host
- * helper, caught by the callback, and the outer call carried on. Finalisers now
- * wait for the callback to return, and the refusal fails the outer call.
+ * inside it (a collector step per allocation) can run the outer script's
+ * finaliser there. Finalisers wait for the callback to return instead, so the
+ * finaliser's MemoryLimitError is delivered to the outer call and fails it. A
+ * host helper inside the callback never receives that refusal.
  */
 foreach (['wrap', 'setGlobal'] as $helper) {
 	$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(

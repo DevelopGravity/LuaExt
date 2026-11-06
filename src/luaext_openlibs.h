@@ -96,9 +96,9 @@ typedef struct {
  * Called once from construction, before any script exists. Throws a PHP
  * exception and returns false on failure; the caller must abandon the sandbox.
  *
- * The whole install runs under one lua_pcall: it allocates far more than the
- * Wave-1 placeholder did, and an unprotected memory error here would reach
- * lua_atpanic and take the request down.
+ * The whole install runs under one lua_pcall: it allocates a great deal, and
+ * an unprotected memory error here would reach lua_atpanic and take the
+ * request down.
  */
 bool luaext_openlibs_install(luaext_sandbox *sandbox);
 
@@ -109,7 +109,8 @@ bool luaext_openlibs_install(luaext_sandbox *sandbox);
 /*
  * Run `opener` into a fresh table and push it. Deliberately not
  * luaL_requiref(): that writes _LOADED[name] and _G[name], publishing the
- * unfiltered table -- and _LOADED becomes package.loaded once require() lands.
+ * unfiltered table -- and _LOADED is the table behind package.loaded, so the
+ * unfiltered library would be visible through it.
  */
 void luaext_openlibs_scratch(lua_State *L, lua_CFunction opener, const char *name);
 

@@ -11,11 +11,10 @@ use DevelopGravity\LuaExt\Sandbox;
 
 // For an internal function ZPP is the only thing that enforces parameter
 // types -- the arginfo the stubs generate is never consulted at call time.
-// wrapCallable parsed its `callable` as a bare zval and refused later with a
-// ConfigurationError (a LogicException), and getProfile's ZPP accepted the
-// null its declared non-nullable ProfilerUnit forbids. Both now fail the way
-// the published signatures promise: with the engine's TypeError, naming the
-// argument.
+// So wrapCallable's `callable` and getProfile's non-nullable ProfilerUnit are
+// both checked by ZPP itself rather than by a later ConfigurationError or not
+// at all, and a wrong argument fails the way the published signatures promise:
+// with the engine's TypeError, naming the argument.
 $sandbox = new Sandbox();
 
 try {

@@ -31,9 +31,9 @@ bool luaext_output_init(luaext_sandbox *sandbox, zval *config);
 void luaext_output_shutdown(luaext_sandbox *sandbox);
 
 /*
- * What a refused write ran out of. Both refusals used to come back as one
- * `false`, so a memory refusal was reported with the output-budget message --
- * untrue, and it pointed the host at the one limit that could not fix it.
+ * What a refused write ran out of. The two refusals are kept apart: a memory
+ * refusal raises the memory error, and the output-budget message would be
+ * untrue for it and point the host at the one limit that cannot fix it.
  * ACCEPTED is 0 so leftover boolean tests invert and get caught rather than
  * quietly passing.
  */

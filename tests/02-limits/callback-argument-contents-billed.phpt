@@ -9,10 +9,11 @@ declare(strict_types=1);
 
 /*
  * Converting a Lua value for a host callback allocates a SECOND copy on the PHP
- * side. lua_Alloc bills the Lua original and nothing billed the duplicate, so a
- * sandbox capped at N bytes transiently held appreciably more than N -- and a
- * table is worse than a string, because a PHP array costs more per element than
- * a Lua table does.
+ * side, and that copy is billed too. lua_Alloc bills the Lua original; the
+ * duplicate is charged against the same memory limit. Without that charge, a
+ * sandbox capped at N bytes could transiently hold appreciably more than N --
+ * and a table is worse than a string, because a PHP array costs more per
+ * element than a Lua table does.
  *
  * The charge has to be given back when the params are released, or a sandbox
  * would lose budget on every callback until it could no longer run anything.

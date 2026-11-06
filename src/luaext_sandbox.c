@@ -1114,7 +1114,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, validate)
 
 	/*
 	 * Taken, not cleared: the exception object carries the message and -- since
-	 * the compile path now attaches one -- the line and chunk name, so the
+	 * the compile path attaches one -- the line and chunk name, so the
 	 * result is assembled from it rather than recomputed.
 	 */
 	GC_ADDREF(error);
@@ -1526,9 +1526,9 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, setGlobal)
 /* -------------------------------------------------------------------------
  * Pending methods
  *
- * Each of these belongs to a subsystem that has not landed yet. They report a
- * closed sandbox first, so the eventual behaviour of the closed case is already
- * correct, and otherwise refuse plainly.
+ * Each of these is a placeholder for a subsystem that is not implemented in
+ * this build. Each reports a closed sandbox first, and otherwise refuses
+ * plainly.
  * ---------------------------------------------------------------------- */
 
 ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, wrapCallable)
@@ -1861,19 +1861,14 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, preloadModule)
 /* -------------------------------------------------------------------------
  * Limits
  *
- * ONE SETTER, TAKING THE OBJECT THE CONSTRUCTOR TAKES. There used to be three --
- * setMemoryLimit, setCpuLimit, setWallClockLimit -- carried over from the
- * extension this replaces, and between them they could change three of the
- * fourteen limits a SandboxConfig can express. The other eleven were settable
- * only at construction, for no reason anyone could state: every one of them is
- * read from sandbox->policy at the point it applies, so all fourteen were always
- * changeable and only three were reachable.
+ * ONE SETTER, TAKING THE OBJECT THE CONSTRUCTOR TAKES. Every one of the
+ * fourteen limits a SandboxConfig can express is read from sandbox->policy at
+ * the point it applies, so each of them can be changed through this method
+ * after construction.
  *
- * Collapsing them also ended a real inconsistency. A Limits object reads 0.0 as
- * "no ceiling", the same as null; setCpuLimit(0.0) REFUSED it. The same number
- * meant two different things depending on which door it came through. Now there
- * is one door, and luaext_config_limits_read() is the same function the
- * constructor uses, so the rules cannot drift apart again.
+ * A Limits object reads 0.0 as "no ceiling", the same as null, and so does this
+ * setter: both go through luaext_config_limits_read(), the same function the
+ * constructor uses, so the rules cannot drift apart.
  * ---------------------------------------------------------------------- */
 
 ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, setLimits)

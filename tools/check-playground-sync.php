@@ -4,12 +4,12 @@
  * check-playground-sync.php — refuse a config surface the playground cannot drive.
  *
  * The playground is the first place a person meets a new Limits/VfsQuota field
- * or Capabilities flag, and it drifted the very first time one shipped:
- * billHostTime landed in the extension and the panel knew nothing about it,
- * which surfaced as a user report rather than a red gate. This compares the
- * stubs' constructor parameters — the authoritative list of what a host can
- * configure — against the playground's client-side definition arrays and its
- * server-side payload readers, and fails on any parameter missing from either.
+ * or Capabilities flag, so it has to track the stubs. Without this gate, a
+ * parameter the extension gains and the panel lacks surfaces as a user report
+ * rather than a failure. This compares the stubs' constructor parameters — the
+ * authoritative list of what a host can configure — against the playground's
+ * client-side definition arrays and its server-side payload readers, and fails
+ * on any parameter missing from either.
  *
  * A parameter the playground deliberately does not expose goes in the allow
  * list below with its reason, so an omission is a decision on record rather

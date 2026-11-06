@@ -27,9 +27,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 /*
  * Finalisers are deferred between calls (the collector itself keeps running),
  * so a finaliser only ever runs inside an armed window, where the limits can
- * stop it. Before, the garbage a host
- * push or conversion allocated could trigger a collection that ran the trap
- * below with nothing armed, and the process hung.
+ * stop it. The garbage a host push or conversion allocates can trigger a
+ * collection, but a finaliser that collection reaches waits for the next armed
+ * window, so the trap below never spins with nothing armed.
  *
  * The trap is installed once per sandbox, and each entry point gets its own
  * sandbox so a spent budget in one case cannot mask another. A regression

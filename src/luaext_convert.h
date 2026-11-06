@@ -33,9 +33,8 @@ void luaext_convert_push_zval(luaext_sandbox *sandbox, lua_State *L, zval *value
  * Returns false and throws a PHP exception on failure. Does not pop.
  *
  * Numbers keep their subtype: lua_isinteger decides, so 2 and 2.0 stay
- * distinct rather than both collapsing to a PHP int the way they did before
- * Lua gained an integer type. A Lua integer outside PHP's range becomes a
- * float, matching what PHP itself does with such literals.
+ * distinct rather than both becoming a PHP int. A Lua integer outside PHP's
+ * range becomes a float, matching what PHP itself does with such literals.
  *
  * Tables become arrays. A table carrying both t[1] and t["1"] is refused:
  * PHP would silently merge them, losing data.

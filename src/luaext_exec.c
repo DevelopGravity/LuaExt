@@ -126,10 +126,9 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 	 * the caller did not write, which is worse than refusing.
 	 */
 	if (max_source != 0 && code_len > max_source) {
-		/* SourceLimitError, not SyntaxError: the parser never saw this chunk, so
-		 * there is nothing wrong with it and no line to point at. It used to be
-		 * a SyntaxError, which sent whoever read the log hunting for a mistake
-		 * that was not there. */
+		/* SourceLimitError, not SyntaxError: the source is not malformed. It
+		 * exceeded a limit before the parser saw it, so there is no line to
+		 * point at. */
 		zend_throw_exception_ex(luaext_ce_source_limit_error, 0,
 								"The chunk is %zu bytes, which exceeds the %zu byte source limit "
 								"this sandbox was configured with",
@@ -371,14 +370,12 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	/*
 	 * VfsQuota::$maxOperations is a budget PER SANDBOX CALL, so it resets here.
 	 *
-	 * It never did. luaext_vfs_begin_call() was written, declared, documented --
-	 * "a host that runs many calls should not find the hundredth refused because
-	 * the first ninety-nine spent the budget" -- and then called from nowhere, so
-	 * the counter only ever climbed. The quota was a per-sandbox-LIFETIME bound
-	 * wearing a per-call name, and the error message a script saw ("this call has
-	 * already made N operations") was describing something that had not happened.
-	 * A long-lived sandbox eventually refused every filesystem call it was asked
-	 * for, and nothing in the suite noticed because no test made 10000 of them.
+	 * luaext_vfs_begin_call() performs the reset, so a host that runs many calls
+	 * does not find the hundredth refused because the first ninety-nine spent
+	 * the budget. Without the reset the counter only climbs, and a long-lived
+	 * sandbox refuses every filesystem call from some point on. The error
+	 * message a script sees ("this call has already made N operations") is
+	 * accurate only because the count restarts here.
 	 *
 	 * Guarded on the OUTERMOST entry for the same reason the timers are: a nested
 	 * call reached through a host callback is part of the call already running,
@@ -485,10 +482,10 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	 */
 	if (!latched && !interrupted && status == LUA_OK) {
 		/*
-		 * Conversion happens INSIDE the window. Doing it after leave_lua left the
-		 * host walking an arbitrarily large result with the watchdog disarmed and
-		 * the clocks stopped: the time was unbilled, and the strided interrupt
-		 * check in the converter polled a flag that leave_lua had just cleared.
+		 * Conversion happens INSIDE the window, while the clocks keep running and
+		 * the watchdog stays armed, so the host's time walking a large result is
+		 * billed to the call. The strided interrupt check in the converter polls
+		 * a flag that leave_lua clears, so it can fire only inside the window.
 		 *
 		 * The collector is parked first (idempotent) because the window is still
 		 * armed, and a finaliser must not run script code in the middle of a

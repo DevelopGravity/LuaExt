@@ -16,7 +16,8 @@ use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
 // An honest backend answers readRange(PHP_INT_MAX, 512) with the bytes it was
-// asked for, which used to move the handle to 2^63 + 511 and break it.
+// asked for. Advancing the handle by that reply would put the offset at
+// 2^63 + 511 and break it, so the reply is refused as a VfsError.
 final class FullReplyRangedFileSystem implements RangedFileSystem
 {
 	/** @var list<string> */

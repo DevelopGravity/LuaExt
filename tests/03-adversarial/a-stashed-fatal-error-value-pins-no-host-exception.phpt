@@ -15,12 +15,12 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// A fatal host exception was kept on the error value with no charge, and a
-// <close> handler is handed that value: `stash[#stash + 1] = e` kept one
-// exception, its 1 MiB message and the 1 MiB argument its trace pins alive per
-// failed call, behind a userdata of about 100 bytes. 20 calls under a 4 MB limit
-// grew PHP's memory by 38 MB. The latch already holds the object for delivery,
-// so the error value keeps only its capped message, and that is charged.
+// A <close> handler is handed the error value, and a script may stash it. The
+// error value keeps no host exception: it holds only its capped message, and
+// that message is charged. Keeping the exception would pin its 1 MiB message and
+// the 1 MiB argument its trace holds, per failed call, behind a userdata of
+// about 100 bytes; without this rule, 20 calls under a 4 MB limit grow PHP's
+// memory by 38 MB. The latch already holds the object for delivery.
 
 const CALLS = 40;
 const LIMIT = 4 * 1024 * 1024;

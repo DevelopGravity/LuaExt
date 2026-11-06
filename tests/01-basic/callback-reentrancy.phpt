@@ -14,8 +14,8 @@ $sandbox = new Sandbox();
 
 // A Lua function argument arrives as a LuaFunction, so a callback can call
 // straight back into the script that called it. Every crossing has to keep the
-// boundary accounting straight, or a later wave cannot tell whose CPU time it
-// is billing.
+// boundary accounting straight, or the CPU time billed to each side of the
+// boundary cannot be told apart.
 $sandbox->registerLibrary('host', [
 	'apply' => static fn (LuaFunction $callback, mixed $value): mixed => $callback($value)[0],
 ]);

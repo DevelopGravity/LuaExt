@@ -25,7 +25,7 @@ PHP ?= php
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
 FUZZ_SECONDS ?= 30
 
-# Bare `make` builds, which is what it did before GNUmakefile existed.
+# Bare `make` builds: build is the default goal.
 .DEFAULT_GOAL := build
 
 .PHONY: build reconfigure build-debug test check dev leak-check format format-check vendor-verify gen-stubs gen-stubs-check docs-check fuzz clean clean-tests
@@ -33,12 +33,12 @@ FUZZ_SECONDS ?= 30
 ## Build the extension, configuring only when no Makefile exists yet.
 ##
 ## The guard matters: bare `make` reaches this target through GNUmakefile, and
-## when it reconfigured unconditionally it threw away whatever configuration a
-## CI job had just set up -- the sanitizer legs lost their php-src prefix and
-## every debug leg silently built release. An already-configured tree is built
-## as-is; `make reconfigure` or `make build-debug` is how you start over. The
-## trade: a stale Makefile (say after editing config.m4) is reused, not
-## regenerated.
+## reconfiguring unconditionally would throw away whatever configuration is
+## already on disk, such as the php-src prefix or sanitizer flags a CI job set
+## up, so a debug or sanitizer leg would silently build release. An
+## already-configured tree is built as-is; `make reconfigure` or
+## `make build-debug` is how you start over. The trade: a stale Makefile (say
+## after editing config.m4) is reused, not regenerated.
 build:
 	@test -f Makefile || (phpize && ./configure)
 	$(MAKE) -f Makefile -j$(JOBS)
@@ -61,10 +61,10 @@ build-debug:
 ##
 ## Its own default is 60, which is far too generous here and actively harmful:
 ## tests/03-adversarial/ is full of scripts that loop forever ON PURPOSE, because
-## proving a limit stops an unbounded loop is the point. Until the limit that
-## stops them is implemented and correct, every one of those burns a full minute
-## of a core -- and a suite with ten of them wedges a machine for ten minutes per
-## run. Nothing here legitimately takes more than a couple of seconds.
+## proving a limit stops an unbounded loop is the point. Each one left running
+## for the full default would burn a minute of a core, and a suite with ten of
+## them would wedge a machine for ten minutes per run. Nothing here legitimately
+## takes more than a couple of seconds.
 ##
 ## Raise it for a slow machine or a sanitized build:
 ##   make -f Makefile.dev test TEST_TIMEOUT=60
@@ -240,8 +240,8 @@ fuzz:
 ##     find . -name \*.lo -o -name \*.o -o -name \*.dep | xargs rm -f
 ##
 ## from the repository root. `find .` has never heard of .gitignore, so it walks
-## into .tools/, .venv/, a worktree -- anything parked in the tree. It deleted a
-## 300 MB php-src build here once, which is what prompted this.
+## into .tools/, .venv/, a worktree -- anything parked in the tree, including a
+## full php-src build, has its object files deleted.
 ##
 ## Same set of artifacts, same effect on the project, but pruned. The prune
 ## clauses come FIRST because find evaluates left to right: putting them after

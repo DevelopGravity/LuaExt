@@ -13,11 +13,10 @@ use DevelopGravity\LuaExt\Capabilities;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// The comment over this table promised a freeze; the metatable delivered only
-// __metatable = false, so package.path = "..." and package.loaded = {}
-// quietly succeeded. The visible `package` is now a proxy whose __newindex
-// raises for every field -- __newindex on the real table would not have
-// fired at all for the fields that already exist.
+// The visible `package` is a proxy whose __newindex raises for every field.
+// __newindex on the real table would never fire for the fields that already
+// exist, so the table itself cannot refuse writes such as package.path = "..."
+// or package.loaded = {}. Its metatable only sets __metatable = false.
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: (new Capabilities())->with(require: true, vfs: true),
 	filesystem: new MemoryFileSystem(['/mod.lua' => 'return { tag = "from vfs" }']),

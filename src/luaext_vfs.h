@@ -261,8 +261,9 @@ bool luaext_vfs_handle_close(lua_State *L, luaext_sandbox *sandbox, luaext_vfs_h
  * release it, must not keep it past its own return, and must leave that stack
  * slot in place for as long as it uses the string.
  *
- * Callers used to own it, and every one of them leaked it whenever the call it
- * held the string across raised instead of returning. See luaext_vfs.c.
+ * A caller that owned it would leak it whenever the call it holds the string
+ * across raised instead of returning, because the raise skips the caller's
+ * cleanup. See luaext_vfs.c.
  */
 zend_string *luaext_vfs_path_from_lua(lua_State *L, luaext_sandbox *sandbox, int index);
 
@@ -290,8 +291,8 @@ void luaext_vfs_check_open_request(lua_State *L, luaext_sandbox *sandbox, const 
  * the caller, and only valid until that caller returns. Every backend call can
  * raise, and a raise longjmps past any dtor the frame was going to run -- so an
  * argument the frame owns is an argument the frame leaks. A ranged file:write()
- * leaked its whole payload this way, once per refusal, at whatever size the
- * script chose.
+ * holding its whole payload this way would leak it on every refusal, at
+ * whatever size the script chose.
  *
  * The copy is CHARGED to Limits::$memoryBytes (Lua's collector sees only the
  * tiny box, so an uncharged copy is memory the budget never hears about); the

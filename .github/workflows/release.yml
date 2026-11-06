@@ -22,10 +22,10 @@ name: Release
 # Packagist resolves versions from git tags, so the version is visible from
 # step 2 — a few minutes before the Windows assets are attached. Linux and
 # macOS build from source and are unaffected; a Windows `pie install` inside
-# that window fails and succeeds on retry. The alternative, keeping the tag
-# from existing until publish, is what the earlier flow did: it bought that
-# window back and cost a hand-dispatch step plus a ref expression that could
-# not tell a branch from a tag, which silently built the wrong commit.
+# that window fails and succeeds on retry. Deferring the tag until publish
+# would close that window, but it would need a hand-dispatched build and a ref
+# expression that cannot tell a branch from a tag, which silently builds the
+# wrong commit.
 # xdebug — a PIE extension that ships Windows DLLs — tags first as well.
 #
 # Pre-releases use the same flow with an `-alpha.N`, `-beta.N` or `-rc.N`
@@ -116,9 +116,9 @@ jobs:
       run-tests: true
       # Scoped exactly as ci.yml scopes it, and for the same reason: the rest
       # of the suite asserts timings far below Windows' ~15.6 ms clock tick.
-      # Without this the whole suite ran here and the release could never be
-      # built -- 158 of 162 passed, and the four that did not are the
-      # platform-specific ones ci.yml already holds back.
+      # Without this scope the full suite fails here: 158 of 162 tests pass,
+      # and the four that fail are the platform-specific ones ci.yml already
+      # holds back.
       test-runner-args: 'tests/10-lua'
 
   # -------------------------------------------------------------------
@@ -159,7 +159,7 @@ jobs:
           #
           # Without a token that resolution rides the runner pool's anonymous
           # API rate limit and falls back to SSH on exhaustion; see
-          # pie-install.yml, where the macOS pool hit exactly that.
+          # pie-install.yml, which describes the macOS pool exhausting it.
           COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
         run: |
           set -euo pipefail
@@ -169,7 +169,7 @@ jobs:
           # root-owned on a Linux runner, and it refuses to prompt for a
           # password without a terminal. macOS keeps PHP under a user-owned
           # Homebrew prefix and needs none of this. Same split as
-          # pie-install.yml, which met it first.
+          # pie-install.yml.
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo -E "$(command -v php)" /tmp/pie.phar install \
               "${LUAEXT_PACKAGE_NAME}:${LUAEXT_TAG}" --no-interaction
@@ -179,8 +179,9 @@ jobs:
           fi
 
       - name: Verify extension loaded
-        # Captured once, then matched -- `php -m | grep -q` is a trap under
-        # pipefail, and pie-install.yml met it first. See the note there.
+        # Captured once, then matched: `php -m | grep -q` is a trap under
+        # pipefail, because grep exits at the first match and SIGPIPE then
+        # fails the pipeline. See the note in pie-install.yml.
         run: |
           set -euo pipefail
           modules="$(php -m)"
@@ -218,8 +219,8 @@ jobs:
           phpts: ${{ matrix.ts }}
 
       # Downloads every zip and filters by substring rather than assuming a
-      # name -- which is what caught the convention differing from the shape
-      # this file originally guessed. See the extract step below.
+      # name, because the builder sets the asset naming convention. See the
+      # extract step below.
       # Taken from this run's own artifacts: no release exists yet, and these
       # are the same bytes create-draft-release attaches, so this checks what
       # actually ships.
@@ -232,14 +233,13 @@ jobs:
       - name: Find the (${{ matrix.ts }}, x64) DLL
         shell: pwsh
         run: |
-          # Assets are php_luaext-<ref>-<php>-<ts>-<vs>-x86_64.zip and the DLL
-          # inside carries that same stem -- observed from a real build, where
-          # this job previously looked for a bare "php_luaext.dll" that the
-          # builder has never produced. Two consequences: the arch reads
-          # "x86_64" rather than "x64" (both spellings are matched so a change
-          # on either side does not silently select nothing), and the ts/arch
-          # fields are on the DLL's own name, so the same predicate picks the
-          # zip and the file.
+          # Assets are php_luaext-<ref>-<php>-<ts>-<vs>-x86_64.zip, and the DLL
+          # inside carries that same stem. The builder never produces a bare
+          # "php_luaext.dll", so the lookup cannot use one. Two consequences: the
+          # arch reads "x86_64" rather than "x64" (both spellings are matched so a
+          # change on either side does not silently select nothing), and the
+          # ts/arch fields are on the DLL's own name, so the same predicate picks
+          # the zip and the file.
           #
           # Whether a downloaded artifact hands back the zip or its unpacked
           # contents is the action's business, so both shapes are handled
@@ -278,8 +278,8 @@ jobs:
         shell: pwsh
         run: |
           # Captured, then matched. `$?` reports whether Select-String itself
-          # errored, not whether it matched -- so testing it made this check
-          # unable to fail. The -Quiet boolean is the answer; bind it.
+          # errored, not whether it matched, so testing it cannot fail the
+          # check. The -Quiet boolean is the answer; bind it.
           $modules = php -d "extension=$env:LUAEXT_DLL_PATH" -m
           if ($LASTEXITCODE -ne 0) {
             Write-Error "php -m failed with exit code $LASTEXITCODE."
@@ -293,7 +293,7 @@ jobs:
   # -------------------------------------------------------------------
   # Create the draft release and attach the built DLL zips to it, once and
   # only once everything above is green. A failed build therefore leaves no
-  # half-made release behind -- which 0.1.0-rc.1 was.
+  # half-made release behind.
   # -------------------------------------------------------------------
   create-draft-release:
     name: Create draft release with DLLs
@@ -307,11 +307,10 @@ jobs:
         with:
           release: ${{ github.ref }}
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Required, and the default of false is actively wrong here: it
-          # publishes, which is how 0.1.0-rc.1 went out before anything had
-          # looked at its assets. Publishing that way also runs on
-          # GITHUB_TOKEN, whose events create no workflow run, so
-          # post-publish-verify never fired either -- the failure hid itself.
+          # Required. The default of false publishes the release immediately,
+          # before anything has checked its assets. A publish made with
+          # GITHUB_TOKEN also creates no workflow run, so post-publish-verify
+          # would not fire either.
           draft: 'true'
 
   # -------------------------------------------------------------------
@@ -371,8 +370,7 @@ jobs:
           set -euo pipefail
           php /tmp/pie.phar repository:add vcs "${{ github.server_url }}/${{ github.repository }}"
 
-          # Same root-owned extension directory as smoke-test-source; this job
-          # has simply never run far enough to meet it.
+          # Same root-owned extension directory as smoke-test-source.
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo -E "$(command -v php)" /tmp/pie.phar install \
               "${LUAEXT_PACKAGE_NAME}:${LUAEXT_TAG}" --no-interaction
@@ -381,9 +379,9 @@ jobs:
               "${LUAEXT_PACKAGE_NAME}:${LUAEXT_TAG}" --no-interaction
           fi
 
-          # Captured once, then matched -- `php -m | grep -q` is a trap under
-          # pipefail, and pie-install.yml met it first. See the note there.
-          # This job met it too, on macOS, after a wholly successful install.
+          # Captured once, then matched: `php -m | grep -q` is a trap under
+          # pipefail, because grep exits at the first match and SIGPIPE then
+          # fails the pipeline. See the note in pie-install.yml.
           modules="$(php -m)"
           if ! printf '%s\n' "$modules" | grep -qi luaext; then
             echo "::error::pie install succeeded, but luaext is not loaded in $(command -v php)." >&2

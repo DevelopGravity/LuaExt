@@ -8,8 +8,7 @@ luaext
 // assertion below runs an unbounded loop to prove the CPU limit stops it. On a
 // build where features() says the limit cannot be enforced at all, running an
 // infinite loop to demonstrate that it is not enforced is pure waste -- and the
-// harness would have to time each one out. The build that reports Unsupported
-// is covered by tests/02-limits/hook-count-zero-voids-limits.phpt instead.
+// harness would have to time each one out.
 use DevelopGravity\LuaExt\LimitSupport;
 use DevelopGravity\LuaExt\Sandbox;
 
@@ -60,9 +59,8 @@ use DevelopGravity\LuaExt\SandboxConfig;
  * reference printed both, which made it a test of the machine it ran on. Here
  * the burn is 1.5x the limit and the assertion is only whether the budget ran
  * out, so a 15.6 ms Windows tick and a 1 ns Linux clock give the same answer.
- * The multiple used to be 2x; it only ever had to survive clock granularity,
- * and 50ms of slack is still thousands of Windows ticks, while every 0.01s
- * shaved off the burn is CPU a starved macOS runner no longer has to find.
+ * The 50ms margin covers the 15.6ms Windows tick with room to spare, and every
+ * 0.01s trimmed off the burn is CPU a starved macOS runner does not have to find.
  *
  * The wall-clock limit is well over an order of magnitude above the CPU limit
  * and exists only as a backstop: a row that wedges fails in a few seconds with
@@ -87,9 +85,9 @@ const BURN_SECONDS = 0.15;
  */
 const BURN_PROBE_SECONDS = 0.10;
 
-// Long enough that, under the reference's old "reconstruct what expired while
-// we were not looking" scheme, the pause outlasted the whole remaining budget.
-// Nothing expires while paused here, because while paused nothing is measured.
+// Longer than the whole remaining budget, so a pause that let wall time run out
+// would exhaust the budget on its own. Nothing expires while paused, because
+// while paused nothing is measured.
 const OVERRUN_SECONDS = 0.45;
 
 $sandbox = null;
@@ -102,23 +100,21 @@ $pauseGranted = null;
  * whether a burn can finish. A hardcoded wall ceiling is a bet on runner speed:
  * set it where a fast machine likes it and a contended one starves; set it where
  * a slow machine likes it and every paused row pays for the slowest box in the
- * matrix. The previous version of this file made that bet and lost it on
- * macos-15-intel.
+ * matrix.
  *
  * getrusage() is used deliberately instead of the sandbox's own counter: no
  * sandbox is armed yet at this point, and process CPU is the right question
  * anyway. Where it is unavailable or nonsensical the fallback is pessimistic,
  * since guessing high is the failure that makes rows starve.
  *
- * It calibrates with the SAME loop shape burn() runs, and that is the part the
- * first version got wrong. A bare spin issues no system calls; the burn issues
- * two per iteration and did no arithmetic at all between them. On an idle
- * machine both run at ratio 1.0 and the difference is invisible -- measured at
- * 0.998 and 1.000 on an uncontended arm64 Mac. On a contended runner the burn
- * spends its wall clock waiting on the kernel rather than spending CPU, so a
- * calibration that never called the kernel systematically over-estimated how
- * fast the burn would accumulate and handed it a ceiling it could not meet.
- * That is what "no/short" was reporting on every macOS leg.
+ * It calibrates with the SAME loop shape burn() runs, because a bare spin is
+ * not representative: it makes no system calls between passes, while the burn
+ * reads its clocks on every pass. On an idle machine both run at ratio 1.0 and
+ * the difference is invisible -- measured at 0.998 and 1.000 on an uncontended
+ * arm64 Mac. On a contended runner the burn spends its wall clock waiting on the
+ * kernel rather than spending CPU, so a calibration that never reads a clock
+ * over-estimates how fast the burn accumulates, hands it a ceiling it cannot
+ * meet, and the row prints "no/short".
  */
 function burnWork(): float
 {
@@ -174,35 +170,30 @@ function measureCpuEfficiency(): float
  *
  * Calibration runs once, here, before any row. On a CI runner that is idle at
  * process start it measures an efficiency near 1.0, and the derived ceiling
- * comes out at a small multiple of BURN_SECONDS. The old formula produced 0.30s
- * for a burn that has to accumulate 0.20s of CPU, which silently demanded 67%
- * sustained efficiency for the whole burn. Contention arriving after startup --
- * which is the normal condition of a shared runner, and bursty -- then starved
- * the burn and printed "no/short" on every macOS leg.
+ * comes out at a small multiple of BURN_SECONDS: about 0.30s for this burn,
+ * which demands 50% sustained efficiency for the whole burn. Contention that
+ * arrives after startup -- the normal condition of a shared runner, and bursty --
+ * would then starve the burn into printing "no/short".
  *
- * A measurement taken while idle cannot be allowed to produce a ceiling with no
- * headroom in it, so the floor stands independently of what was measured -- and
- * the floor, not the cap, is what binds. Calibration runs once at process
- * start; an idle instant there measures efficiency near 1.0 and the derived
- * ceiling collapses to the floor, so contention arriving mid-run meets the
- * floor no matter how generous the cap is. The macOS runners demonstrated this
- * directly: with a floor of 3.0 a whole leg failed with even the plain Lua
- * burn reporting `no/short`, because 3.0s of ceiling demands 5% sustained
- * efficiency and the runner was delivering less. At 6.0 the burn survives down
- * to 2.5% sustained, and the limit still fires at 1.7%. Both stay under
+ * So the floor stands independently of what was measured, and the floor, not
+ * the cap, is what binds. A measurement taken while idle cannot produce a
+ * ceiling with no headroom in it, so contention arriving mid-run meets the floor
+ * however generous the cap is. With a floor of 3.0 the plain Lua burn fails with
+ * `no/short`, because 3.0s of ceiling demands 5% sustained efficiency and a
+ * contended runner can deliver less. At 6.0 the burn survives down to 2.5%
+ * sustained, and the limit still fires at 1.7%. Both stay under
  * WALL_BACKSTOP_SECONDS so a slow burn is an ordinary outcome rather than a
  * backstop trip reported as the wrong exception class.
  *
- * These numbers come from CI, not local runs -- this file passes here in both
- * release and debug. The extension itself was ruled out before any numbers
- * moved: callback CPU bills at ratio 1.00 to Lua CPU, the counter advances
- * live mid-callback, and the clock resolves at 1us. Every macOS failure so far
- * has been starvation, and every failing row now prints its measured CPU and
- * wall figures so the next artifact carries data rather than a shape to guess
- * from.
+ * The starvation figures come from CI runners; the file passes locally in both
+ * release and debug. The extension's own accounting is not the cause of a
+ * failure here: callback CPU bills at ratio 1.00 to Lua CPU, the counter advances
+ * live mid-callback, and the clock resolves at 1us. The failure mode is
+ * starvation, and every failing row prints its measured CPU and wall figures so
+ * the output carries data rather than a shape to guess from.
  *
- * If a leg still prints "no/short" after this, the answer is more headroom or a
- * shorter burn -- never a smaller assertion. The rows are the specification.
+ * A row that prints "no/short" calls for more headroom or a shorter burn, never
+ * a smaller assertion. The rows are the specification.
  *
  * The paused rows do not pay for this: they give up on BURN_PROBE_SECONDS, not
  * on the ceiling. Only a genuinely starved row waits this long, and that row is
@@ -234,13 +225,12 @@ function burn(float $seconds): void
 	 *   3. the ceiling, which is starvation and is reported by the caller.
 	 *
 	 * The probe is a SLIDING window rather than a one-shot deadline, and the
-	 * difference matters on a contended runner. The one-shot form asked "has the
-	 * counter moved at all since the burn began" at a fixed instant: a paused
+	 * difference matters on a contended runner. A one-shot check asks "has the
+	 * counter moved at all since the burn began" at a fixed instant, so a paused
 	 * frame whose counter twitched once -- a rounding artefact on a coarse clock
-	 * is enough -- then failed that test forever and paid the full ceiling
-	 * instead of giving up in a tenth of a second. Asking instead whether the
-	 * counter has moved RECENTLY answers the question that was meant: is this
-	 * frame being billed right now.
+	 * is enough -- fails that check forever and pays the full ceiling. Asking
+	 * whether the counter has moved RECENTLY answers the question that matters:
+	 * is this frame being billed right now.
 	 */
 	$start = $sandbox->stats()->cpuSeconds;
 	$target = $start + $seconds;
@@ -376,10 +366,10 @@ $script = <<<'LUA'
 	-- The same three exits as the PHP burn(), for the same reasons: reaching the
 	-- CPU target, discovering on a short probe that this frame is not billed at
 	-- all, or giving up at the ceiling. See burn() in the PHP half.
-	-- The Lua twin of burnWork(): real arithmetic between the checks. These rows
-	-- pass today, but the loop has the same shape the PHP one did -- and it
-	-- crosses into PHP for php.now() on every pass, which is the most expensive
-	-- thing in it. Spending CPU between checks is what makes it a burn.
+	-- The Lua twin of burnWork(): arithmetic between the checks. The loop
+	-- crosses into PHP for php.now() on every pass, the most expensive thing in
+	-- it, so the arithmetic is what keeps each pass spending CPU rather than
+	-- measuring it.
 	local function work()
 		local sink = 0.0
 
@@ -485,9 +475,7 @@ function row(string $label, string $path, string ...$args): void
 	$rowWallSeconds = microtime(true) - $startedAt;
 
 	/*
-	 * Separates the two ways a row can fail to trip, which otherwise print
-	 * identically and are the reason this file was previously undiagnosable from
-	 * its own diff:
+	 * Separates two ways a row can fail to trip, which otherwise print identically:
 	 *
 	 *   no        the pause held and nothing was billed -- what the paused rows
 	 *             are asserting, and a pass for them
@@ -496,8 +484,7 @@ function row(string $label, string $path, string ...$args): void
 	 *
 	 * A row expecting `yes` that prints `no/short` is a test-environment problem.
 	 * One that prints plain `no` is an accounting bug -- billing genuinely
-	 * stopped. Worth the extra column: telling those apart previously cost an
-	 * artifact download and a guess.
+	 * stopped. The extra column tells the two apart from the output alone.
 	 */
 	if ($outcome === 'no' && $sandbox->stats()->cpuSeconds - $before >= CPU_SECONDS * 0.25) {
 		// The figures only appear on a failing line, where the diff already

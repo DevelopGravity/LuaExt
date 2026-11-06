@@ -11,10 +11,11 @@ use DevelopGravity\LuaExt\Capabilities;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// The live-coroutine recount used to CREATE its tracking table when it was
-// absent -- on a sandbox never granted coroutines, and on every sandbox after
-// the end-of-call sweep detaches it -- so reading the memory stats grew the
-// very heap they report. An observer must not move what it observes.
+// The live-coroutine recount must never CREATE its tracking table when it is
+// absent. That is the case on a sandbox never granted coroutines, and on every
+// sandbox after the end-of-call sweep detaches the table. Creating it here would
+// grow the very heap the stats report, so reading them would move them. An
+// observer must not move what it observes.
 
 $assertStable = static function (string $label, Sandbox $sandbox): void {
 	$first = $sandbox->stats()->memoryBytes;

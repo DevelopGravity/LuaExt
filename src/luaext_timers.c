@@ -90,9 +90,8 @@ static bool luaext_timers_hook_armed(void)
  *
  * The interpreter's own checks (LUAEXT_VMCHECK at the back edges of the
  * vendored lvm.c, and the call-entry check in ldo.c) observe the interrupt
- * flag without a hook, so luaext.hook_count no longer decides on its own
- * whether a limit can be enforced -- what it decides is whether the fallback
- * self-check exists.
+ * flag without a hook, so luaext.hook_count does not decide whether a limit can
+ * be enforced at all -- it decides only whether the fallback self-check exists.
  *
  * Those checks only OBSERVE the flag, though; something still has to SET it.
  * Normally that is the watchdog thread. If the thread could not be started, the
@@ -234,7 +233,7 @@ bool luaext_timers_attach(luaext_sandbox *sandbox)
 	sandbox->slot = luaext_watchdog_acquire(&sandbox->irq);
 
 	/*
-	 * The count hook is now a FALLBACK, not the primary mechanism.
+	 * The count hook is a FALLBACK, not the primary mechanism.
 	 *
 	 * The interpreter itself carries the interrupt check at its four back edges
 	 * (see LUAEXT_VMCHECK in the vendored lvm.c) and at every Lua function

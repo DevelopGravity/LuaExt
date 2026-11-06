@@ -14,10 +14,10 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // t = {t, t} twenty times is a handful of Lua tables and 2^20 PHP arrays once
 // converted, because the converter detects cycles by ancestry and so expands a
-// shared sub-table once per reference. Result conversion used to be unbilled:
-// 278 MB of PHP peak at depth 20 and an uncatchable memory_limit fatal at 25.
-// Every visit is now charged against memoryBytes, so the walk is refused after
-// roughly headroom / node-cost visits.
+// shared sub-table once per reference. Unbilled, that walk peaks at 278 MB of PHP
+// memory at depth 20 and hits an uncatchable memory_limit fatal at 25. Each
+// visit is charged against memoryBytes, so the walk is refused after roughly
+// headroom / node-cost visits.
 // Array headers and reserved slots are billed too, so the peak stays within
 // 16 MiB for a 4 MiB budget.
 

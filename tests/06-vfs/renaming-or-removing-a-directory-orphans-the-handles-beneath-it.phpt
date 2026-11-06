@@ -19,7 +19,8 @@ use DevelopGravity\LuaExt\VfsQuota;
 
 // A directory-shaped store, the way a disk directory backend behaves: write()
 // creates parents, rename() and delete() of a directory take its children along.
-// A handle on /d/x used to survive both and write the file back, uncharged.
+// A handle on /d/x is orphaned by both, so a write through it is refused rather
+// than writing the file back, uncharged.
 final class TreeFileSystem implements FileSystem
 {
 	/** @var array<string, string> */

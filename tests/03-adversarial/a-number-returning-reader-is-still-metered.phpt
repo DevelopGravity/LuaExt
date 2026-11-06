@@ -14,10 +14,11 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // Lua's reader protocol accepts anything lua_isstring() accepts, and that
 // includes numbers -- they are coerced and parsed like any other source. The
-// wrapper that enforces Limits::$maxSourceBytes used to test for a string
-// return and wave everything else through, so a reader returning numbers fed
-// the parser unmetered: with no interrupt check inside the lexer's loop, an
-// endless one parsed forever regardless of every configured limit.
+// wrapper that enforces Limits::$maxSourceBytes meters every return value,
+// numbers included, so a reader returning numbers is billed against the source
+// ceiling like any other. The lexer's loop has no interrupt check of its own,
+// so that ceiling is what stops an endless reader, whatever the other limits
+// are configured to.
 
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: (new Capabilities())->with(compileAtRuntime: true),

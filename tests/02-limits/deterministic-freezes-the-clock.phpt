@@ -11,11 +11,10 @@ use DevelopGravity\LuaExt\Capabilities;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// The flag's docblock promises a reproducible run. Fixing the seed was only
-// half of that: os.time(), os.date() and os.clock() answered from the real
-// clock, so the same chunk produced different bytes on every execution. A
-// deterministic sandbox now answers from epoch zero -- and it does so with
-// or without a fixed seed, so the flag is no longer a no-op on its own.
+// The flag's docblock promises a reproducible run, which takes more than a
+// fixed seed: os.time(), os.date() and os.clock() must not answer from the real
+// clock, or the same chunk would produce different bytes on every execution. A
+// deterministic sandbox answers from epoch zero, with or without a fixed seed.
 $chunk = '
 	return table.concat({
 		tostring(os.time()),

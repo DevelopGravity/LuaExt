@@ -15,13 +15,13 @@ declare(strict_types=1);
  * to call back into. Re-entering a lua_State from its own GC is undefined
  * behaviour: the collector is walking structures the re-entrant call may mutate.
  *
- * The references are now handed to a deferred queue and released where no Lua
+ * The references are handed to a deferred queue and released where no Lua
  * execution is in progress.
  *
  * WHAT THIS TEST MEASURES, and why it is ordering rather than a crash: undefined
- * behaviour is free to appear to work, and on this platform it does -- an
- * earlier version of this file passed with and without the fix, which made it
- * worthless. The one thing that is deterministic either way is WHEN the
+ * behaviour is free to appear to work, and on this platform it does, so a check
+ * for a crash passes whether or not the deferral is present. The one thing that
+ * is deterministic either way is WHEN the
  * destructor runs relative to the script that triggered it. Inside the
  * collector, it runs in the middle of collectgarbage(); deferred, it runs only
  * after the script has finished. The Lua-side sequence below records that

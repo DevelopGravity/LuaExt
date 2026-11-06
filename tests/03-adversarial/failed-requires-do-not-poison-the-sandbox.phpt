@@ -17,12 +17,12 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // require() marks a module in-progress and counts a nesting level before its
 // loaders run, and a loader that raises -- a module that does not compile --
-// longjmps straight past the frame that set both. Unfixed, every such failure
-// leaks one level of require_depth and one permanent in-progress mark: the
-// same module then reports "requires itself", and maxRequireDepth failures
-// later require() is dead for the sandbox's life behind an uncatchable depth
-// error. The searches run protected now, so the bookkeeping unwinds on every
-// branch.
+// longjmps straight past the frame that set both. Without protection, every
+// such failure leaks one level of require_depth and one permanent in-progress
+// mark: the same module then reports "requires itself", and maxRequireDepth
+// failures later require() is dead for the sandbox's life behind an
+// uncatchable depth error. The searches run protected, so the bookkeeping
+// unwinds on every branch.
 
 $resolver = new class implements ModuleResolver {
 	public function resolve(string $name, string $requestedBy): ?ModuleSource

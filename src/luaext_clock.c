@@ -59,12 +59,10 @@
 
 #if defined(LUAEXT_CLOCK_WINDOWS)
 /*
- * Probed once, single-threaded, from luaext_clock_startup() at MINIT. The QPC
- * frequency is fixed at boot, and the function-local lazy init this replaces
- * was a C11 data race: the watchdog thread and every PHP thread reach the
- * monotonic clock, and whichever arrived first wrote the static the others
- * were reading. Zero means the probe failed and the tick-count fallback is in
- * force.
+ * Probed once, single-threaded, from luaext_clock_startup() at MINIT: the
+ * watchdog thread and every PHP thread read this static, so it must be written
+ * before any of them can reach the clock. The QPC frequency is fixed at boot.
+ * Zero means the probe failed and the tick-count fallback is in force.
  */
 static LARGE_INTEGER luaext_clock_qpc_frequency;
 #endif

@@ -1185,7 +1185,7 @@ static void luaext_proxy_bind(luaext_sandbox *sandbox, luaext_proxy_ud *slot,
  * Revoke a record's class-table anchor: clear the magic so every dispatch
  * closure that captured it refuses from this instant, and drop the registry
  * pin so the payload dies with the last closure. After this the record's
- * lifetime no longer depends on who still aliases the table — which is what
+ * lifetime is independent of who still aliases the table, which is what
  * makes freeing it sound. Neither step allocates (luaL_unref only writes),
  * so it is safe wherever reclamation runs. A no-op for a table-less record.
  */

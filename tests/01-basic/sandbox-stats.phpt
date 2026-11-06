@@ -20,10 +20,10 @@ try {
 var_dump((new ReflectionClass(SandboxStats::class))->implementsInterface(JsonSerializable::class));
 
 /*
- * Reached through reflection because Sandbox::stats() has not landed yet -- it
- * belongs to the watchdog and allocator subsystems. What is being pinned here
- * is the JSON contract: the field names and their types, which logging and
- * billing pipelines index by.
+ * Built through reflection, because the constructor is private and only
+ * Sandbox::stats() creates real snapshots. What is pinned here is the JSON
+ * contract: the field names and their types, which logging and billing
+ * pipelines index by.
  */
 $stats = (new ReflectionClass(SandboxStats::class))->newInstanceWithoutConstructor();
 (new ReflectionMethod($stats, '__construct'))->invoke($stats);

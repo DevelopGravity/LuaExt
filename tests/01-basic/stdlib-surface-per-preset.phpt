@@ -32,9 +32,9 @@ $sandbox = new Sandbox();
 // member appear in every untrusted sandbox without this test noticing.
 //
 // io is the one to watch. Its output half needs no capability, and its
-// filesystem half appears as GATE STUBS without vfs -- so the conflation
-// signal is no longer io.open's name on this line (it is always there) but an
-// io.open that RUNS: the classification rows below are what catch that.
+// filesystem half appears as GATE STUBS without vfs. Name lists cannot show a
+// conflation, because io.open is listed either way, so the classification rows
+// below are what catch an io.open that RUNS.
 foreach (['_G', 'string', 'table', 'math', 'utf8', 'debug', 'os', 'io'] as $table) {
 	printf("%s: %s\n", $table, $members($sandbox, $table));
 }
@@ -51,7 +51,7 @@ $presets = [
 	'both' => (new Capabilities())->with(compileAtRuntime: true, warn: true),
 ];
 
-// type() stopped distinguishing a grant from a gate stub, so each member is
+// type() cannot tell a grant from a gate stub, so each member is
 // classified by CALLING it: "works", "gate", or "nil" (dofile/loadfile stay
 // wholly absent -- no capability could ever grant them).
 $classify = static function (Sandbox $sandbox, string $call): string {

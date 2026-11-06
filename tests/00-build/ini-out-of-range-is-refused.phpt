@@ -10,10 +10,9 @@ luaext.watchdog_resolution_us=5000000
 
 declare(strict_types=1);
 
-// Both handlers used to clamp silently: phpinfo() and ini_get() showed the
-// configured text while the extension ran on the clamped number. Refusal (the
-// same treatment negatives always got) keeps the two in agreement -- a value
-// that cannot take effect never lands, and the default holds.
+// An out-of-range value is refused, the same treatment negatives get, rather
+// than clamped. phpinfo() and ini_get() therefore show the number that actually
+// runs: a value that cannot take effect never lands, and the default holds.
 var_dump(ini_get('luaext.hook_count'));
 var_dump(ini_get('luaext.watchdog_resolution_us'));
 

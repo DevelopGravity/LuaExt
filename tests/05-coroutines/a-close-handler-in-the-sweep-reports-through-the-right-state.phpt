@@ -14,11 +14,11 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // The end-of-call sweep closes every coroutine the script left suspended, and
 // closing runs their <close> handlers -- untrusted script code -- on the swept
 // thread. A handler that prints into a Callback sink whose callback throws
-// used to route the raise through the MAIN thread, whose protected call had
-// already returned: the raise reached the panic handler and took the whole
-// request as an uncatchable E_ERROR. The handler must run as the coroutine,
-// and the host's own exception must come back to the host, not vanish into
-// the sweep.
+// must not route the raise through the MAIN thread: its protected call has
+// already returned by then, so the raise would reach the panic handler and
+// take the whole request down as an uncatchable E_ERROR. The handler runs as
+// the coroutine, and the host's own exception comes back to the host, not
+// vanishing into the sweep.
 
 $sandbox = new Sandbox(new SandboxConfig(
 	outputMode: OutputMode::Callback,

@@ -19,10 +19,11 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 // The vendored interpreter refuses to CREATE a string past the limit, which
-// means lua_pushlstring itself can raise -- and the three places that push a
-// PHP backend's reply used to do so while still holding it, so the raise
-// leaked the reply and (at the resolver) jumped out of a no-raise bracket.
-// Each site now refuses first, releases first, and names its own boundary.
+// means lua_pushlstring itself can raise. Each of the three places that push a
+// PHP backend's reply therefore refuses first and releases the reply before
+// pushing: a raise while the reply is still held would leak it, and at the
+// resolver it would jump out of a no-raise bracket. Each site names its own
+// boundary.
 
 $capabilities = (new Capabilities())->with(require: true, vfs: true);
 $limits = (new Limits())->with(maxStringLength: 64);

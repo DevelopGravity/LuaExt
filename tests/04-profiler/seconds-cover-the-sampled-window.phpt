@@ -27,9 +27,9 @@ $sandbox = new Sandbox(new SandboxConfig(
 	limits: new Limits(cpuSeconds: 30.0, wallClockSeconds: 60.0),
 ));
 
-// Burn a clearly larger amount of CPU with the profiler OFF. Whole-lifetime
-// scaling used to hand every one of these seconds to whatever was later
-// sampled; window scaling must never see them.
+// Burn a clearly larger amount of CPU with the profiler OFF. Lifetime scaling
+// would hand every one of these seconds to whatever is sampled later; window
+// scaling must never see them.
 (void) $sandbox->eval('local x = 0 for i = 1, 8000000 do x = x + i * 0.5 end return x', '=burn');
 $burned = $sandbox->stats()->cpuSeconds;
 

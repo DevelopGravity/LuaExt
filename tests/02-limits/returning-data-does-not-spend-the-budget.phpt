@@ -22,11 +22,10 @@ use DevelopGravity\LuaExt\SandboxConfig;
 //                        knows nor controls -- so it must NOT bill, because
 //                        nothing would ever give the budget back.
 //
-// This pins the second rule. It is not hypothetical: the results path built its
-// context without assigning `bill` at all, leaving it stack garbage, so whether
-// results were charged depended on what happened to be in that slot. Forced to
-// the wrong value it burned ~256 KiB per call and never returned it -- a sandbox
-// that worked, then gradually refused to.
+// This pins the second rule. The results path sets `bill` explicitly, because an
+// unset slot would leave the charge decision to whatever the stack held. Charged
+// by mistake, each call burns ~256 KiB and never returns it, so the sandbox works
+// for a while and then refuses.
 
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
 

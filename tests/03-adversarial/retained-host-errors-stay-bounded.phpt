@@ -15,10 +15,11 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 // A callback that throws a 256 KiB message, caught by pcall and kept by the
-// script. Each kept error pinned the message persistently (outside
-// memory_limit) and the PHP exception: 300 of them were over 100 MB of PHP peak
-// under a 4 MB sandbox. Retaining is now charged against memoryBytes, so once
-// the budget is full the error degrades to its capped message with no object.
+// script. A kept error pins its message persistently (outside memory_limit) and
+// the PHP exception, so without the charge, 300 retained errors reach 100 MB of
+// PHP peak under a 4 MB sandbox. Retaining is charged against memoryBytes, so
+// once the budget is full the error degrades to its capped message with no
+// object.
 
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
 $sandbox->registerLibrary('host', [

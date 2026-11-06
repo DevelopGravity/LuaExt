@@ -12,19 +12,19 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// The callback boundary used to read only the sticky flag, which the watchdog
-// thread sets when it wakes. A script that crossed its deadline INSIDE a
-// callback -- where no interpreter back edge runs -- and returned through
-// straight-line Lua could keep going until the end-of-call check caught it:
-// the exception still arrived, but only after the script had run whatever else
-// it liked. Here "whatever else" is a second callback, and the assertion is
-// that it never runs.
+// The callback boundary checks the sticky flag, which the watchdog thread sets
+// when it wakes, and it also samples the deadline directly. A script that
+// crossed its deadline INSIDE a callback -- where no interpreter back edge
+// runs -- and returned through straight-line Lua must not keep going: the
+// exception has to stop it at the boundary, not at the end-of-call check, or
+// the script would run whatever else it liked first. Here "whatever else" is a
+// second callback, and the assertion is that it never runs.
 //
-// The boundary now samples the deadline directly when the callback ran for at
+// The boundary samples the deadline directly when the callback ran for at
 // least a millisecond (the gate keeps trivial crossings at ~0.3us; see
 // luaext_phpcall.c). The burn below runs ~30ms, so it is always sampled, and
-// the overshoot is kept tiny so the watchdog thread usually loses the race --
-// without the boundary sample, the second callback ran in 80 of 100
+// the overshoot is kept tiny so the watchdog thread usually loses the race.
+// Without the boundary sample, the second callback ran in 80 of 100
 // iterations on an idle machine.
 
 $sneakedPast = 0;

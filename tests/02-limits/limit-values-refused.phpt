@@ -27,10 +27,9 @@ use DevelopGravity\LuaExt\Sandbox;
  * because it compares false against everything: a check written as "reject if
  * <= 0" would let it through, and it too would reach the cast.
  *
- * ZERO IS NOT REFUSED HERE, and that is a deliberate change. It used to be, by
- * setCpuLimit() only -- while the Limits object the constructor took read the
- * same 0.0 as "no ceiling". One number meant two things depending on which door
- * it came through. There is one door now, and it is the constructor's rules.
+ * Zero is not refused either. The Limits object the constructor takes reads 0.0
+ * as "no ceiling", and setLimits() takes that same object, so a zero means the
+ * same thing through either door.
  */
 
 $refusals = [
@@ -71,7 +70,7 @@ foreach ($fields as $field => $build) {
 }
 
 // null lifts a deadline, and so does 0.0 -- the two spellings the Limits object
-// has always collapsed together.
+// treats alike.
 $sandbox = new Sandbox();
 $sandbox->setLimits($sandbox->limits()->with(cpuSeconds: null, wallClockSeconds: null));
 var_dump($sandbox->limits()->cpuSeconds, $sandbox->limits()->wallClockSeconds);

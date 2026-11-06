@@ -14,9 +14,9 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// The Lua heap holds the string once; the converter made a PHP copy per
-// reference (1500 MiB). Charged per visit against memoryBytes, the third copy
-// no longer fits.
+// The Lua heap holds the string once, but the converter makes a PHP copy per
+// reference, which is 1500 MiB here. Charged per visit against memoryBytes, the
+// third copy does not fit.
 
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
 $script = 'local s = string.rep("x", 1024 * 1024) local t = {} for i = 1, 1500 do t[i] = s end return t';

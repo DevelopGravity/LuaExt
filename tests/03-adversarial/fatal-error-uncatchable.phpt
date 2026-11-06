@@ -9,7 +9,7 @@ luaext
 // build where features() says the limit cannot be enforced at all, running an
 // infinite loop to demonstrate that it is not enforced is pure waste -- and the
 // harness would have to time each one out. The build that reports Unsupported
-// is covered by tests/02-limits/hook-count-zero-voids-limits.phpt instead.
+// is covered by the feature-report tests in tests/02-limits instead.
 use DevelopGravity\LuaExt\LimitSupport;
 use DevelopGravity\LuaExt\Sandbox;
 
@@ -41,7 +41,7 @@ use DevelopGravity\LuaExt\SandboxConfig;
  * reported at the boundary rather than returned as a result.
  *
  * The two coroutine attacks live in coroutine-cannot-swallow-fatal.phpt: the
- * coroutine library is deliberately not installed yet, so they fail on a nil
+ * coroutine library is deliberately not installed, so they fail on a nil
  * index rather than on the limit, and keeping them here would have made this
  * whole file XFAIL for a reason that has nothing to do with these five.
  *

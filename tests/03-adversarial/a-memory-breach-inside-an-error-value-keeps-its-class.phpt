@@ -12,8 +12,9 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 // The traceback handler stringifies a non-userdata error value with the script's
-// own __tostring. A refused allocation inside it was "a secondary failure, which
-// is noise", so the call reported a RuntimeError instead of the breach.
+// own __tostring. A refused allocation inside it is the breach the call reports,
+// so the host receives a MemoryLimitError, not a RuntimeError for the original
+// error.
 
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 1024 * 1024)));
 

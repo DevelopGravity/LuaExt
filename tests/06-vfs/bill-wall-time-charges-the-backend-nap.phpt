@@ -17,12 +17,11 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// Everything else about this toggle was only ever exercised as plumbing --
-// constructed, copied, reflected. This is the behavioral pair: with the bill
-// ON a backend nap longer than the wall budget breaches it (surfacing only
-// AFTER the backend call returns, since the interrupt lands when Lua
-// resumes); with it OFF the same nap is forgiven by the deadline but still
-// MEASURED, which is what separates "not billed" from "not observed".
+// This is the behavioral pair for the toggle: with the bill ON a backend nap
+// longer than the wall budget breaches it (surfacing only AFTER the backend
+// call returns, since the interrupt lands when Lua resumes); with it OFF the
+// same nap is forgiven by the deadline but still MEASURED, which is what
+// separates "not billed" from "not observed".
 
 final class NappingFileSystem implements FileSystem
 {

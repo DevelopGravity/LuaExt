@@ -1,20 +1,10 @@
 # Install the extension the way a user does, with PIE, across a set of runners.
 #
-# Extracted from ci.yml for the same reason build-matrix.yml was, and to fix the
-# same class of bug it was extracted to fix.
-#
-# WHAT WAS WRONG. This ran as ONE job with a four-runner matrix and `needs:
-# build` -- and `build` is the LINUX caller. The two macOS legs therefore hung
-# off the Linux build and ran even when the macOS build had failed, which is
-# both wasted minutes and a misleading green: a platform that cannot compile
-# cannot meaningfully be install-tested.
-#
-# Folding macOS into `needs:` instead would have made a macOS failure skip the
-# Linux install too, which is precisely the hostage problem that splitting the
-# build callers existed to end. So the callers split here as well, and each one
-# depends on its own platform's build.
-#
-# The steps themselves are unchanged; only the runner list moved to an input.
+# A platform that cannot compile cannot meaningfully be install-tested, so each
+# caller depends on its own platform's build and on nothing else. The callers
+# are split by platform for that reason: a single `needs:` across platforms
+# would let a macOS build failure skip the Linux install, which is the coupling
+# the split exists to avoid.
 
 name: PIE install
 
@@ -76,8 +66,8 @@ jobs:
           # has a token; anonymously it is at the mercy of the runner pool's
           # shared rate limit, and on rate-limit it falls back to `git clone`
           # over SSH -- which a runner has no key for. The macOS pool exhausts
-          # the anonymous limit routinely, so the first-ever macOS leg failed
-          # with "Permission denied (publickey)" while Linux sailed through.
+          # the anonymous limit routinely, and the SSH fallback then fails with
+          # "Permission denied (publickey)".
           COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
         run: |
           set -euo pipefail
@@ -113,7 +103,7 @@ jobs:
           # Captured once, then matched. `php -m | grep -q` is a trap under
           # pipefail: grep exits at the first match, php dies of SIGPIPE, and
           # the pipeline reports failure even though the extension is present.
-          # It is a race, so it passed on Linux and failed on macOS.
+          # It is a race, so the outcome depends on timing.
           modules="$(php -m)"
 
           echo "--- loaded extensions matching lua ---"

@@ -17,7 +17,7 @@ files, the same compiler and the same flags**, differing only in two macros:
 |---|---|---|
 | `stock` | `LUAEXT_LUA_HOOKS=0` | Upstream Lua 5.5.1, byte for byte — every patch is guarded by that macro |
 | `shipped` | `LUAEXT_LUA_HOOKS=1` | What LuaExt actually ships: the interrupt check compiled into the four back edges a loop can close through and the entry of every Lua function call |
-| `hooked` | `LUAEXT_BENCH_HOOK=1` | The design this replaced: a `LUA_MASKCOUNT` hook whose body is **empty** |
+| `hooked` | `LUAEXT_BENCH_HOOK=1` | A count-hook design: a `LUA_MASKCOUNT` hook whose body is **empty** |
 
 Building the same tree three ways is the point. Timing a system `lua` binary instead
 would measure that distribution's compiler flags at least as much as it measured us,
@@ -57,7 +57,7 @@ about 0.2 ns per call.
 **Run-to-run spread is 0.5–2.6%, which is comparable to most of the per-benchmark
 deltas.** Only the loop-only rows, at +4.3% to +5.5%, rise well above that noise floor. The
 `arithmetic` row makes no calls, so the call-entry check cannot account for any of its
-cost: it was +4.8% in the 2026-08-25 run (4878718), before that check was added, and
+cost: the 2026-08-25 run at `4878718`, built without the call-entry check, gave +4.8%, and
 the rise to +5.5% is 0.7 points, inside that row's own 1.5% run spread, so it is noise.
 The honest quotable range is:
 
@@ -74,7 +74,7 @@ predictable branch disappears into it.
 
 ## Why the third column exists
 
-`hooked` is not a strawman — it is the design this one replaced, and its hook body here
+`hooked` is not a strawman: it is the count-hook design, and its hook body here
 is **empty**. It still costs **+80% overall and +181% worst case**.
 
 The expense was never the body. Any non-zero `hookmask` sets `ci->u.l.trap`, and a set
@@ -83,15 +83,15 @@ trap makes `vmfetch` call `luaG_traceexec` on *every instruction*. Raising
 per-instruction call that reaches it.
 
 So the interpreter patches (`lvm.c` and `ldo.c`) buy roughly a **40× reduction in enforcement overhead**
-(+1.9% against +79.6% on the TOTAL row). It is also why `luaext.hook_count=0` no longer voids the limits:
+(+1.9% against +79.6% on the TOTAL row). It is also why `luaext.hook_count=0` does not void the limits:
 the interpreter carries the check itself, so there is no INI setting that can silently
 disarm a security guarantee.
 
 ## What the profiler costs
 
 `enableProfiler()` arms a `LUA_MASKCOUNT` hook — which is precisely the `hooked` build
-above. That column is therefore not only a historical comparison; it is the price list
-for sampling, and no separate benchmark is needed to state it.
+above. That column is therefore also the price list for sampling, and no separate
+benchmark is needed to state it.
 
 | Workload shape | Cost with the profiler on |
 |---|---:|
@@ -119,13 +119,13 @@ Two consequences worth stating plainly. Lowering the sampling period does **not*
 this: the period throttles the hook *body*, not the per-instruction call that reaches
 it, so a rarely-firing profiler costs nearly what a busy one does. And this is exactly
 why sampling is opt-in rather than always-armed — paying 2.7× on every call to collect a
-profile nobody reads is the trade the shipped design refuses.
+profile nobody reads is a trade the design does not make.
 
 ## The configuration matrix
 
 Everything above answers one question very well: what the patched interpreter costs against
-stock Lua. It says nothing about the rest of the configuration space, and that space has
-grown — a compile cache, two shapes of filesystem backend, three output modes, an opt-in
+stock Lua. It says nothing about the rest of the configuration space, and that space is
+wide — a compile cache, two shapes of filesystem backend, three output modes, an opt-in
 profiler. A single headline per feature describes the default and nothing else.
 
 `tools/bench-matrix.php` varies one axis at a time and prints the table below. It is
@@ -219,15 +219,15 @@ all: a sandbox built, evaluated once and closed never sees a warm cache.
 `SandboxConfig(cacheCompiledChunks: true)` keeps it instead, bounded by
 `Limits::$maxCachedChunks` (default 64).
 
-The measured figures are in [the matrix above](#evalcompile-cache); this section is the
+The measured figures are in [the matrix above](#eval-compile-cache); this section is the
 part a table cannot say.
 
 > **~4× on a chunk of real size — but only for a sandbox that outlives several
 > evaluations of the same source.**
 
-An earlier measurement of this quoted 5.6×, against a differently-shaped 3.5 KB chunk on
-an older build. Both are true of what they measured, which is the reason the matrix names
-its workloads: the ratio is a property of the chunk, not of the cache.
+A differently-shaped 3.5 KB chunk measures 5.6× on an older build. Both figures are true
+of what they measured: the ratio is a property of the chunk, not of the cache, which is
+why the matrix names its workloads.
 
 **The second half of that sentence matters as much as the first.** A sandbox built per
 request, evaluated once, and closed compiles into an empty cache every time and gains
@@ -276,8 +276,7 @@ a comparable loop.
 > **A create/close cycle leaks nothing.** Worker-mode use does not accumulate.
 
 This is deliberately not a `.phpt`. An RSS assertion on a shared CI runner measures the
-runner's allocator and its neighbours as much as it measures this extension, and the
-project has twice declined to write that test.
+runner's allocator and its neighbours as much as it measures this extension.
 
 ## Caveats
 

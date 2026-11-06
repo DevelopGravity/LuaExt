@@ -11,12 +11,11 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// Measurement used to be a side effect of enforcement: the timing segments
-// only opened when a limit was armed, so a sandbox built with both timing
-// limits lifted reported 0.0 CPU and 0.0 wall forever, no matter what it
-// burned -- and the stub sells these fields as billing-grade figures. The
-// segments now open on every outermost call; only the watchdog thread and
-// the deadline math stay tied to having something to enforce.
+// Measurement is independent of enforcement: the timing segments open on every
+// outermost call, so a sandbox with both timing limits lifted still reports the
+// CPU and wall time it burns. The stub documents these fields as billing-grade
+// figures. Only the watchdog thread and the deadline math are tied to having a
+// limit to enforce.
 $sandbox = new Sandbox(new SandboxConfig(
 	limits: new Limits(cpuSeconds: null, wallClockSeconds: null),
 ));

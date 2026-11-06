@@ -1,7 +1,7 @@
 /*
  * luaext — releasing PHP references outside Lua's collector.
  *
- * THE PROBLEM, stated once: a Lua __gc finaliser runs inside the collector, and
+ * Hazard: a Lua __gc finaliser runs inside the collector, and
  * several of ours drop the last reference to a PHP object. Dropping it calls
  * that object's __destruct, which is arbitrary user code, and arbitrary user
  * code may call back into the very sandbox whose collector is mid-sweep.
@@ -16,8 +16,8 @@
  * closure, zend_fcc_dtor() may run ~Service::__destruct(), and nothing stops
  * that destructor touching the sandbox.
  *
- * THE FIX: finalisers hand ownership to this queue instead of releasing, and the
- * queue drains at a point where no Lua execution is in progress. What the
+ * Approach: finalisers hand ownership to this queue instead of releasing it.
+ * The queue drains at a point where no Lua execution is in progress. What the
  * finaliser gives up is only the *timing* of the release, which nothing depends
  * on -- Lua already made no promise about when __gc runs.
  *

@@ -9,7 +9,7 @@ luaext
 // build where features() says the limit cannot be enforced at all, running an
 // infinite loop to demonstrate that it is not enforced is pure waste -- and the
 // harness would have to time each one out. The build that reports Unsupported
-// is covered by tests/02-limits/hook-count-zero-voids-limits.phpt instead.
+// is covered by the feature-report tests in tests/02-limits instead.
 use DevelopGravity\LuaExt\LimitSupport;
 use DevelopGravity\LuaExt\Sandbox;
 
@@ -32,9 +32,8 @@ use DevelopGravity\LuaExt\SandboxConfig;
  * the ASYMMETRY between the two rather than the result they share.
  *
  * A __gc metamethod runs from lgc.c's GCTM, which clears L->allowhook for the
- * duration and turns any error into a warning. Both had to be patched in the
- * vendored tree before a finaliser could be stopped or could report having been
- * stopped.
+ * duration and turns any error into a warning. The vendored tree patches both,
+ * so a finaliser can be stopped and can report having been stopped.
  *
  * A <close> handler runs from lfunc.c's prepcallclosemth, which touches
  * L->allowhook not at all and lets the error propagate the way any other error

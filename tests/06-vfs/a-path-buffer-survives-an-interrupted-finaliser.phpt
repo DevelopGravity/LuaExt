@@ -18,10 +18,11 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// io.open held an emalloc'd canonicalisation buffer (about 6 KB here) across the
+// io.open holds an emalloc'd canonicalisation buffer (about 6 KB here) across the
 // charge for the path's box. A refused charge runs a full collection, which
 // runs script finalisers; one interrupted at its first Lua call raises, and the
-// longjmp skipped the efree. The collection now runs before the buffer exists.
+// longjmp would skip the efree. So the collection runs before the buffer is
+// allocated, and no interrupt can skip its efree.
 $cap = 768 * 1024;
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true),
@@ -75,7 +76,8 @@ for ($i = 0; $i < $warmup + $calls; $i++) {
 $growth = memory_get_usage() - $before;
 
 echo "aborted: $aborted of ", $warmup + $calls, "\n";
-// The leak was 8202 bytes a call (over 1.6 MB here); the control grows by ~19.
+// Without the collection ordering above, each aborted call leaks 8202 bytes (over
+// 1.6 MB here); the control grows by ~19.
 echo $growth < 100 * $calls ? "no leak\n" : "LEAK: $growth bytes\n";
 $sandbox->close();
 ?>

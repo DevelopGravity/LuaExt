@@ -19,15 +19,14 @@ use DevelopGravity\LuaExt\VfsQuota;
 // spells out why: a host that runs many calls should not find the hundredth
 // refused because the first ninety-nine spent the budget.
 //
-// That is what happened. luaext_vfs_begin_call() -- the function whose entire
-// job is resetting the counter -- was written, declared, documented, and called
-// from nowhere at all, so the counter only ever climbed. The quota was a
-// per-sandbox-LIFETIME bound wearing a per-call name, and a long-lived sandbox
-// eventually refused every filesystem call it was asked for.
+// The counter is reset at the start of each outermost sandbox call, by
+// luaext_vfs_begin_call(). Without that reset it only climbs, so the quota would
+// be a per-sandbox-LIFETIME bound under a per-call name, and a long-lived sandbox
+// would eventually refuse every filesystem call it was asked for.
 //
-// Nothing caught it because no test made enough calls to reach the default of
-// 10000. This one does not need to: it sets the quota low and shows the SHAPE,
-// which is the property that was wrong.
+// The default of 10000 is too high for a test to reach, so this one sets the
+// quota low and checks the shape directly: the budget is per call, not per
+// lifetime.
 
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true),
@@ -57,8 +56,8 @@ try {
 
 printf("calls that ran: %d\n", $survived);
 
-// The budget is still a real bound WITHIN one call, which is the half that was
-// never broken and must not be lost while fixing the other half.
+// The budget is still a real bound WITHIN one call: a single call that exceeds it
+// is refused, and the reset between calls leaves that bound intact.
 try {
 	(void) $sandbox->eval('
 		for index = 1, 50 do

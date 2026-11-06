@@ -64,9 +64,9 @@ conformance(<<<'LUA'
 	for line in io.lines('/notes.txt') do collected[#collected + 1] = line end
 	row('io.lines', collected)
 
-	-- lines() TAKES FORMATS, and both spellings used to ignore them: whatever a
-	-- caller asked for, a plain line came back. `L` dropping the newline it was
-	-- specifically asked to keep was silent -- no error, just the wrong bytes.
+	-- lines() TAKES FORMATS, and both spellings apply them: `L` keeps the
+	-- newline it asks for. A format that is ignored returns the wrong bytes
+	-- with no error, so the lengths below pin the newline.
 	r = assert(io.open('/notes.txt', 'r'))
 	local kept = {}
 	for line in r:lines('L') do kept[#kept + 1] = #line end

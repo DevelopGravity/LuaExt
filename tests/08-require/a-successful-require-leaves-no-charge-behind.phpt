@@ -16,10 +16,11 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// The path box and the reply box a successful search builds used to be popped
-// from the stack with their memoryBytes charge still on them, which only the
-// box's __gc ever returned -- and an emergency collection does not run it.
-// Clearing package.loaded and requiring again therefore piled charges up.
+// A successful search builds a path box and a reply box, each holding a
+// memoryBytes charge. The search releases both explicitly before it returns,
+// because only a box's __gc would otherwise give the charge back, and an
+// emergency collection does not run __gc. Without the explicit release,
+// clearing package.loaded and requiring again would pile charges up.
 $name = str_repeat('a', 100);
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: (new Capabilities())->with(require: true, vfs: true, gcControl: true),

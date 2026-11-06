@@ -330,14 +330,11 @@ static int luaext_corolib_resume(lua_State *L)
 	}
 
 	/*
-	 * MOVE FIRST, THEN INSERT THE false BENEATH IT. The obvious spelling --
-	 * push false, then xmove the error across -- is wrong when `co` IS `L`,
-	 * which happens the moment a coroutine resumes itself: lua_xmove returns
-	 * immediately when its two states are the same, so the error stays where it
-	 * already was and the false lands ON TOP of it. resume then answered
-	 * `"cannot resume non-suspended coroutine", false` instead of
-	 * `false, "cannot resume non-suspended coroutine"` -- the documented pair,
-	 * backwards, on the one path a script reaches by accident.
+	 * MOVE FIRST, THEN INSERT THE false BENEATH IT. Pushing false and then
+	 * xmoving the error across is wrong when `co` IS `L`, which happens when a
+	 * coroutine resumes itself: lua_xmove returns immediately when its two
+	 * states are the same, so the error stays where it is and the false lands
+	 * ON TOP of it, reversing the documented pair.
 	 *
 	 * This spelling is correct either way: the xmove is a no-op exactly when the
 	 * error is already on this stack, and lua_insert operates on one stack.
@@ -531,9 +528,8 @@ static int luaext_corolib_close(lua_State *L)
 	 * runs the thread's <close> handlers and unwinds straight to the resume
 	 * point, never returning here -- so it is allowed, exactly as upstream's
 	 * luaB_close allows it. Only the main thread stays refused: it has no
-	 * resume point to unwind to. (An earlier guard refused every running
-	 * coroutine, reasoning from the 5.4-era lua_resetthread; 5.5's
-	 * lua_closethread is specified for the self-close.)
+	 * resume point to unwind to. Lua 5.5 specifies lua_closethread for the
+	 * self-close, which is what makes it safe to allow here.
 	 */
 	if (strcmp(state, "running") == 0) {
 		lua_geti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD);
@@ -574,8 +570,8 @@ static int luaext_corolib_close(lua_State *L)
 	}
 
 	/* Move then insert, for the reason resume spells out above. Unreachable
-	 * with co == L now that a running coroutine is refused, but written the
-	 * safe way regardless -- the two should not drift apart. */
+	 * with co == L because a running coroutine is refused earlier, but written
+	 * the safe way regardless so the two paths do not drift apart. */
 	lua_xmove(co, L, 1);
 	lua_pushboolean(L, 0);
 	lua_insert(L, -2);

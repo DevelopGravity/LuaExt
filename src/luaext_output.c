@@ -604,7 +604,7 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 		if (!luaext_output_reserve(sandbox, accepted)) {
 			/* The memory budget, not the output budget, refused this. Saying so
 			 * is the point of the tri-state: the two limits are tuned
-			 * separately and the old shared `false` blamed the wrong one. */
+			 * separately, and a single false would blame the output budget. */
 			out->truncated = true;
 			return LUAEXT_OUTPUT_REFUSED_MEMORY;
 		}

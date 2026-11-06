@@ -18,8 +18,9 @@ use DevelopGravity\LuaExt\VfsQuota;
 // Charging a write's payload at the memory budget forces a full collection,
 // and a collection runs script finalisers in the middle of file:write. One that
 // holds the file can close it (releasing the path the write was about to hand
-// the backend) or seek it past anything the quota had judged. The write used to
-// judge the handle first and anchor second, so it went on with a stale view.
+// the backend) or seek it past anything the quota had judged. The write anchors
+// its payload before it judges the handle, so the judgement sees the handle as
+// the finaliser left it.
 final class RecordingRangedFileSystem implements RangedFileSystem
 {
 	/** @var list<string> */

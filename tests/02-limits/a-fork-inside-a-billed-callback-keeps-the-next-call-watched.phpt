@@ -24,9 +24,9 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
- * A control: this passes without the fix too, because the next call's arm()
- * already restarts the watchdog thread. It pins that the callback-return check
- * does not regress it.
+ * A control: the next call's arm() restarts the watchdog thread, so the child
+ * stays bounded however the billed callback's return settles the clocks. It
+ * pins that the child remains watched after the callback returns.
  */
 
 const BOUND_SECONDS = 3.0;

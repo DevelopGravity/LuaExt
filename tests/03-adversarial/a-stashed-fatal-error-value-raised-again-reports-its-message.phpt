@@ -12,7 +12,7 @@ declare(strict_types=1);
 use DevelopGravity\LuaExt\Sandbox;
 
 // The first call hands the host its own object. The value a script stashed is
-// not that object's carrier any more: raised again, it is the capped message.
+// not that object's carrier: raised again, it is the capped message.
 $original = new InvalidArgumentException('boom');
 $sandbox = new Sandbox();
 $sandbox->registerLibrary('host', [

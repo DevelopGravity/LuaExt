@@ -39,8 +39,8 @@ behaviour instead of a caught bug.
 
 **PHP's leak tracker exists only in a PHP built with `--enable-debug`.** A release build
 reports nothing, and macOS `leaks` reports nothing either — it sees the request arena
-freed wholesale at shutdown and calls it clean. Four leaks lived in this extension for
-several waves because of exactly that.
+freed wholesale at shutdown and calls it clean. Leaks in this extension are invisible
+without the debug build for exactly that reason.
 
 There is no committed script for this (the local driver is gitignored), so here is the
 recipe:
@@ -92,8 +92,8 @@ find . -name \*.lo -o -name \*.o -o -name \*.dep | xargs rm -f
 find . -name .libs -a -type d | xargs rm -rf
 ```
 
-`find .` has never heard of `.gitignore`. It walks into `.tools/`, `.venv/`, a worktree —
-anything parked in the tree. It deleted a 300 MB php-src build here once.
+`find .` does not read `.gitignore`. It walks into `.tools/`, `.venv/`, a worktree —
+anything parked in the tree, including a full php-src build, has its object files removed.
 
 `Makefile.global` belongs to your PHP installation, offers no `clean-local` hook, and any
 edit to the generated `Makefile` dies at the next `./configure` — so the fix is the
@@ -101,7 +101,7 @@ shipped `GNUmakefile`, which shadows the target with a **scoped** `clean` that p
 `.git`, `.tools`, `.venv` and `.idea`.
 
 - `make clean` — safe. Cleans this project's build output only.
-- `make -f Makefile clean` — the original, unscoped. Still there on purpose.
+- `make -f Makefile clean` — the generated target, unscoped. Kept reachable on purpose.
 
 Disk: a checkout plus a release build is ~80 MB. A local debug PHP under `.tools/` adds
 roughly 350 MB more.
@@ -204,9 +204,9 @@ cleanup at all.** So a frame holding a `zend_string`, an owned `zval`, or an `em
 buffer across *anything that can raise* leaks it — on precisely the paths that only
 execute when something has already gone wrong.
 
-This is not hypothetical. It has been found four times: `io.open` leaking its canonical
-path, `os.remove` and `os.rename` leaking theirs, and a ranged `file:write()` leaking its
-whole payload at whatever size the script chose.
+The shape is easy to write in the VFS, where a canonical path or a ranged payload is held
+across backend calls: `io.open`, `os.remove`, `os.rename` and `file:write()` all hold one,
+and each uses one of the three ways out below.
 
 Every backend call can raise — a spent quota, a torn-down FileSystem, a method the
 interface promises and the class lacks. Three ways out:
@@ -217,13 +217,14 @@ interface promises and the class lacks. Three ways out:
 3. **`LUAEXT_NO_RAISE_BEGIN/END`** — brackets a region that must not raise, and asserts it
    in debug builds.
 
-`tools/check-banned-idioms.sh` refuses the specific shape that caused the last one.
+`tools/check-banned-idioms.sh` refuses the shape that leaks this way: an owned `zval` placed
+in a backend argument list.
 
 ### Other things worth knowing
 
 - `LUAEXT_ASSERT`, never `ZEND_ASSERT` — see [the debug build](#the-debug-build).
 - A function table is keyed **lowercase**. Use `zend_hash_str_find_ptr_lc()`, which also
-  avoids building a lowered copy to throw away; the version that allocated one leaked it
+  avoids building a lowered copy to throw away: an allocated copy that is not freed leaks
   on every VFS call.
 - Anything released from a Lua `__gc` should be allocated **persistently**: `__gc` also
   runs from `lua_close()` during request shutdown.
@@ -259,7 +260,7 @@ Three steps, and the third is the one that makes this project what it is:
    new checker in `tools/` earns its place.
 
 The same instinct applies to documentation: `tools/check-docs-api.php` exists because a
-doc naming a method that no longer exists is a bug with no compiler to catch it.
+doc naming a method the class does not have is a bug with no compiler to catch it.
 
 ## Cutting a release
 
@@ -298,8 +299,8 @@ release-branch routine, is `RELEASE.md` at the repository root.
    ```
 
    The tag is pushed by SHA because the name already exists here, on the extension commit.
-   Do this after publishing, so the stub package never describes a version that turned out
-   not to install.
+   Do this after publishing, so the stub package never describes a version that does not
+   install.
 
 Step 5 is by hand on purpose. Automating it would mean giving the release workflow write
 access to a second repository, and one `git push` a release is a poor trade for that.

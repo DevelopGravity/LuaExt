@@ -93,7 +93,7 @@ itself: `gh workflow run release.yml --ref <version>`.
 
 ## 8. Publish the stub package
 
-Only now, so the stub package never describes a version that turned out not to install:
+Last, so the stub package never describes a version that does not install:
 
 ```bash
 git subtree split --prefix=stubs -b stubs-split

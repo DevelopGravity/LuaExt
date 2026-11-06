@@ -61,7 +61,7 @@ var_dump($mutate->eval(<<<'LUA'
 	return eqOk, eqResult == true, callOk
 LUA));
 
-// A stripped proxy no longer unwraps: refusal, never a stranger's object.
+// A stripped proxy does not unwrap: refusal, never a stranger's object.
 (void) $mutate->eval('debug.setmetatable(s, {})');
 try {
 	$mutate->getGlobal('s');

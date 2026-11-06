@@ -51,9 +51,10 @@
 
 /*
  * A Lua integer is int64 in every configuration we ship, which is what lets a
- * PHP integer key survive the round trip untouched. The old extension had to
- * stringify keys past 2^53 because Lua 5.1 had only doubles; that workaround is
- * gone, and this assertion is what stops it from silently needing to come back.
+ * PHP integer key survive the round trip untouched. A lua_Integer narrower
+ * than 64 bits would truncate integer keys, so the assertion below requires
+ * 8 bytes and stops such a build from compiling. Integer keys stay lua_Integer
+ * throughout, because a double cannot represent every integer above 2^53.
  */
 ZEND_STATIC_ASSERT(sizeof(lua_Integer) == 8, "luaext assumes 64-bit Lua integers");
 
@@ -422,8 +423,8 @@ static void luaext_convert_push_array(luaext_convert_push_ctx *ctx, zend_array *
 			child.key_len = 0;
 
 			/*
-			 * The full int64 range, pushed as an integer. PHP and Lua agree on
-			 * integer keys now, so nothing above 2^53 needs stringifying and
+			 * The full int64 range, pushed as an integer. Integer keys stay
+			 * lua_Integer, so values above 2^53 keep their exact value and
 			 * PHP_INT_MIN survives as itself.
 			 */
 			lua_pushinteger(L, (lua_Integer)(zend_long)numeric_key);
@@ -702,8 +703,9 @@ static bool luaext_convert_account(luaext_convert_to_ctx *ctx, size_t bytes, siz
 		} else {
 			/*
 			 * Small items are charged in blocks of 256 buckets: the allocator
-			 * charge is cheap but not free, and a 200000-element result paid it
-			 * 200000 times. The block is still taken BEFORE what it covers is
+			 * charge is cheap but not free, and charging per element would pay
+			 * it once for every element of a large result. The block is still
+			 * taken BEFORE what it covers is
 			 * built. If it does not fit, fall back to charging exactly what is
 			 * needed, so batching never refuses a conversion that per-item
 			 * charging would have allowed.
@@ -1214,9 +1216,9 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		 * WHAT THIS CATCHES, precisely. The callback bridge already tests the flag
 		 * before entering PHP, so a conversion that starts after a breach never
 		 * begins. This is the other half: a conversion ALREADY UNDERWAY when the
-		 * watchdog raises the flag mid-walk. Before it, that walk ran to
+		 * watchdog raises the flag mid-walk. Without it, that walk would run to
 		 * completion however long it took -- bounded by memoryBytes, since the
-		 * table had to be built inside the sandbox, but not by the CPU or
+		 * table has to be built inside the sandbox, but not by the CPU or
 		 * wall-clock limit the host actually set.
 		 *
 		 * That window is a race with a background thread and has no deterministic
@@ -1780,7 +1782,7 @@ void luaext_convert_ref_release(luaext_sandbox *sandbox, lua_State *L, int ref)
 
 	/*
 	 * Clearing the slot before recycling it matters: the value it held must
-	 * become collectable now rather than when the index is next handed out.
+	 * be collectable as soon as the index is returned to the free list.
 	 */
 	if (lua_checkstack(L, 2) && luaext_convert_refs_table(sandbox, L, false)) {
 		lua_pushnil(L);

@@ -17,10 +17,11 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// The payload box was left below the range error for the collector, and only the
-// box's own finaliser returns its charge -- which an emergency collection never
-// runs. Three refused 1.5 MB writes then made a 2.5 MB string fail under an 8 MB
-// budget while the script held nothing.
+// The payload box is released before the range error is raised. Only the box's
+// own finaliser returns its charge, and an emergency collection never runs that
+// finaliser, so the charge has to be returned explicitly. Without that release,
+// three refused 1.5 MB writes make a 2.5 MB string fail under an 8 MB budget
+// while the script holds nothing.
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true),
 	filesystem: new RangedMemoryFileSystem(),

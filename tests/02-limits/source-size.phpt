@@ -43,10 +43,10 @@ try {
 	printf("eval: %s\n", $error->getMessage());
 }
 
-// The taxonomy, pinned deliberately rather than left incidental. This used to
-// be a SyntaxError, and it is not one: the parser never saw the chunk, so there
-// is nothing wrong with it and no line to point at. Calling it a syntax error
-// sent whoever read the log hunting a mistake that was not there.
+// The taxonomy, pinned deliberately rather than left incidental. This is not a
+// SyntaxError: the parser never sees a chunk over the limit, so there is nothing
+// wrong with it and no line to point at. A SyntaxError would send whoever reads
+// the log hunting a mistake that is not there.
 try {
 	$sandbox->compile(str_repeat('-', 100));
 } catch (SourceLimitError $error) {

@@ -87,8 +87,8 @@ bool luaext_timers_attach(luaext_sandbox *sandbox);
  * Release the slot and RAISE the interrupt. Idempotent, and safe on every
  * teardown path including the RSHUTDOWN sweep. Must run before lua_close().
  *
- * Raise, not clear -- the reverse of what this header originally said, and the
- * .c file carries the argument. In short: lua_close() runs every pending __gc
+ * Raises the interrupt rather than clearing it, and the .c file carries the
+ * argument. In short: lua_close() runs every pending __gc
  * finaliser with nothing left measuring anything, so a script-defined finaliser
  * that loops would hang the process. A C finaliser never ticks the count hook
  * and is unaffected.

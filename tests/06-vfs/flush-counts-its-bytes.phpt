@@ -14,9 +14,9 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 // flush() sends the whole buffer to FileSystem::write() and clears the dirty
-// flag, so close() will not write again. The byte counter has to move where
-// the bytes move: a script that flushed used to leave stats()->vfsBytes at
-// zero while the backend held the full payload.
+// flag, so close() will not write again. The byte counter moves with the
+// bytes: each flush adds the bytes it hands the backend to stats()->vfsBytes,
+// so the counter matches what the backend holds.
 $filesystem = new MemoryFileSystem();
 
 $sandbox = new Sandbox(new SandboxConfig(

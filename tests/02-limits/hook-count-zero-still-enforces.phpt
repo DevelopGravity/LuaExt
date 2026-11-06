@@ -1,5 +1,5 @@
 --TEST--
-luaext.hook_count=0 no longer weakens a limit, because the interpreter carries the check itself
+luaext.hook_count=0 does not weaken a limit, because the interpreter carries the check itself
 --EXTENSIONS--
 luaext
 --INI--
@@ -16,10 +16,9 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
- * This INI used to void both limits, and this test used to assert that it did.
- *
- * It no longer does. The count hook is not the delivery mechanism any more: the
- * interpreter checks the interrupt flag at its own back edges -- backward jump,
+ * With luaext.hook_count=0 both limits are still enforced. The count hook is not
+ * the delivery mechanism: the interpreter checks the interrupt flag at its own
+ * back edges -- backward jump,
  * both 'for' loops, tail call -- so a runaway script is stopped whether or not a
  * hook is armed. The hook survives only as the fallback that reads the clock
  * when the watchdog thread could not be started.

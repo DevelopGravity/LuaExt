@@ -25,15 +25,18 @@ use DevelopGravity\LuaExt\VfsQuota;
 // What they assert is not the message -- that is only how the case is named --
 // but two things the message cannot say for itself:
 //
-//   NOTHING LEAKED. A debug PHP reports what the request never freed, and the
-//   io.open rows below reported three leaks before the path became Lua's to own.
-//   A release build reports nothing here, which is exactly why this file exists:
-//   it is the debug and sanitizer legs that read it.
+//   NOTHING LEAKED. A debug PHP reports what the request never freed. Every row
+//   must release its path on the unwind, including io.open, where the caller
+//   still holds the path when the raise lands. A release build reports nothing
+//   here, which is exactly why this file exists: it is the debug and sanitizer
+//   legs that read it.
 //
-//   NOTHING WAS READ AFTER IT WAS FREED. io.lines released the path and then
-//   formatted it into the very error it was raising. The path in that message is
-//   long and distinctive so a stale read shows up as wrong text rather than as
-//   the right text still lying around in freed memory.
+//   NOTHING WAS READ AFTER IT WAS FREED. Each entry point reads the path it
+//   reports before it releases that path, so a raised message is formatted from
+//   live memory. io.lines builds its message from the path, so the path is read
+//   back before the release. The path in that message is long and distinctive
+//   so a stale read shows up as wrong text rather than as the right text still
+//   lying around in freed memory.
 
 $run = static function (VfsQuota $quota, string $script, array $files = []): string {
 	$sandbox = new Sandbox(new SandboxConfig(
@@ -58,9 +61,9 @@ $run = static function (VfsQuota $quota, string $script, array $files = []): str
 	return $outcome;
 };
 
-// io.lines is the use-after-free: it released the path, then read it back to
-// build this message. The name is long enough that a freed buffer would have to
-// survive intact to pass by accident.
+// io.lines is the row that reads the path back into its message, so the path
+// must still be live at that point. The name is long enough that a freed buffer
+// would have to survive intact to pass by accident.
 printf("io.lines:   %s\n", $run(
 	new VfsQuota(),
 	'for line in io.lines("/a-deliberately-long-name-to-read-back.txt") do end',
@@ -80,8 +83,8 @@ printf("os.rename:  %s\n", $run(
 	'for i = 1, 50 do os.rename("/from" .. i .. ".txt", "/to" .. i .. ".txt") end',
 ));
 
-// io.open, the case that was found first: the handle cap raises from inside the
-// open, with the path still held by the caller.
+// io.open: the handle cap raises from inside the open, with the path still held
+// by the caller.
 printf("io.open:    %s\n", $run(
 	new VfsQuota(maxOpenHandles: 2),
 	'local kept = {} for i = 1, 8 do kept[i] = assert(io.open("/held" .. i .. ".txt", "w")) end',

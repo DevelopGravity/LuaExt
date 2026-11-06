@@ -18,8 +18,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
 // rename(2) onto the same file does nothing, and so does a case-insensitive
-// disk renaming /a to /A. Both probes see a file, but no file went away: thirty
-// of them used to leave thirty files under a three-file quota.
+// disk renaming /a to /A. Both probes see a file, but no file went away, so
+// neither may free a slot. Were thirty of them to, a three-file quota would hold
+// thirty files.
 final class NoOpRenameFileSystem implements FileSystem
 {
 	/** @var array<string, string> */

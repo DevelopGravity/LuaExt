@@ -24,9 +24,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
  * The sticky fatal latch (a breach stays fatal at every protected boundary) meets
- * the call-entry interrupt check (non-tail recursion is now stoppable). A memory
- * fatal is in flight, and a handler then runs a recursion only the call-entry
- * check can stop: the host must still see exactly one class, the first breach.
+ * the call-entry interrupt check, which stops non-tail recursion. A memory fatal
+ * is in flight, and a handler then runs a recursion only the call-entry check
+ * can stop: the host sees exactly one class, the first breach.
  * The mirror case (CPU first, then a memory refusal) must report CPU.
  *
  * Every case is repeated so a race between the two breaches would show.

@@ -33,12 +33,14 @@ function attempt(string $label, string $script): void
 }
 
 // 100k references to one empty table: the Lua side is one table and a 1.6 MB
-// array, the PHP side was 100k arrays charged only for their parent's bucket.
+// array, and the PHP side is 100k arrays. Charging only their parent's bucket
+// would let those go unbilled.
 attempt('empty', 'local e = {} local t = {} for i = 1, 100000 do t[i] = e end return t');
 
 // rawlen is a border, and a 1024-slot array part with only its last slot set
-// reports 1024 once a length query has left the hint on the last slot. array_init_size() reserved that many slots per table while the
-// charge covered the one element present.
+// reports 1024 once a length query has left the hint on that slot.
+// array_init_size() reserves that many slots per table, so the charge must
+// cover the reserved slots, not just the one element present.
 attempt('reserved', 'local s = {} for i = 1, 1024 do s[i] = true end local _ = #s '
 	. 'for i = 1, 1023 do s[i] = nil end '
 	. 'local t = {} for i = 1, 2000 do t[i] = s end return t');
@@ -46,8 +48,8 @@ attempt('reserved', 'local s = {} for i = 1, 1024 do s[i] = true end local _ = #
 // Hash-shaped tables allocate far more than one bucket per entry: the data
 // block is rounded up to eight slots, a hash carries a 2*size index, the
 // table doubles as it grows, and every string key is its own zend_string.
-// Two entries per table under a doubling DAG used to be charged a quarter of
-// that, so the peak ran at about four times the budget.
+// Charging only the two entries per table under a doubling DAG covers a quarter
+// of that, and the peak runs at about four times the budget.
 attempt('hash-dag', 'local t = {} for i = 1, 25 do t = {a = t, b = t} end return t');
 attempt('sparse-dag', 'local t = {[1000] = 1} for i = 1, 25 do t = {a = t, b = t} end return t');
 attempt('sparse-int-keys', 'local t = {[1000] = 1} for i = 1, 25 do t = {[5] = t, [9] = t} end return t');
@@ -55,7 +57,7 @@ attempt('small-hash-refs', 'local e = {x = 1} local t = {} for i = 1, 400000 do 
 
 // ZendMM rounds a block above 3 KiB up to whole 4 KiB pages: a 129-element
 // packed array is a 4104-byte data block that really takes 8192, so charging
-// the raw size let this peak at about 1.7x the budget.
+// the raw size would let this peak at about 1.7x the budget.
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024)));
 memory_reset_peak_usage();
 $before = memory_get_usage();
@@ -72,7 +74,8 @@ printf("page-rounding: peak growth under 1.25x budget: %s\n",
 	var_export(memory_get_peak_usage() - $before < 10 * 1024 * 1024, true));
 
 // A 4073-byte string is a 4098-byte request that ZendMM serves from two pages
-// (8192 bytes); charging the raw size let this peak at about 1.4x the budget.
+// (8192 bytes); charging the raw size would let this peak at about 1.4x the
+// budget.
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024)));
 memory_reset_peak_usage();
 $before = memory_get_usage();
@@ -89,7 +92,7 @@ printf("string-page-boundary: peak growth under 1.25x budget: %s\n",
 	var_export(memory_get_peak_usage() - $before < 10 * 1024 * 1024, true));
 
 // Every visit to a function makes a handle object, however often the same
-// function recurs; uncharged, this converted at about 1.14x the budget.
+// function recurs; uncharged, this would convert at about 1.14x the budget.
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 32 * 1024 * 1024)));
 memory_reset_peak_usage();
 $before = memory_get_usage();

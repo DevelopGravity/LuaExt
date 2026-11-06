@@ -18,10 +18,10 @@ use DevelopGravity\LuaExt\Limits;
 
 // A ranged write hands the backend a host-side COPY of the script's bytes,
 // anchored in a tiny Lua userdata. Lua's collector sees only the userdata, so a
-// loop of 1 MB writes left hundreds of megabytes of copies waiting for a
-// collection that never came (the Lua heap stayed near 144 KB while PHP's peak
-// reached 1.7 GB). The copy is now billed to memoryBytes and dropped as soon
-// as the crossing returns.
+// loop of 1 MB writes would leave hundreds of megabytes of copies waiting for a
+// collection that never comes: without the charge, the Lua heap stays near
+// 144 KB while PHP's peak reaches 1.7 GB. The copy is billed to memoryBytes and
+// dropped as soon as the crossing returns.
 final class DiscardingRangedFileSystem implements RangedFileSystem
 {
 	public function exists(string $path): bool { return true; }
