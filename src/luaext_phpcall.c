@@ -196,13 +196,10 @@ static const char *luaext_phpcall_label(const luaext_phpcall_ud *slot)
  */
 static int luaext_phpcall_push_result(lua_State *L)
 {
-	if (!lua_islightuserdata(L, 1) || !lua_islightuserdata(L, 2)) {
-		return luaL_error(L, "luaext: an internal function, not callable from a script");
-	}
-
 	luaext_sandbox *sandbox = (luaext_sandbox *)lua_touserdata(L, 1);
 	zval *result = (zval *)lua_touserdata(L, 2);
 
+	LUAEXT_INTERNAL_ONLY(L, 2);
 	lua_settop(L, 0);
 	luaext_convert_push_zval(sandbox, L, result);
 
@@ -799,7 +796,9 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * everywhere else.
 		 */
 		LUAEXT_NO_RAISE_END(L);
+		const void *armed = luaext_internal_arm(sandbox, &result);
 		status = lua_pcall(L, 2, 1, 0);
+		luaext_internal_disarm(sandbox, armed);
 		LUAEXT_NO_RAISE_BEGIN(L);
 	}
 
@@ -957,10 +956,7 @@ static int luaext_phpcall_build_closure(lua_State *L)
 	luaext_phpcall_build *build;
 	luaext_phpcall_ud *slot;
 
-	if (!lua_islightuserdata(L, 1)) {
-		return luaL_error(L, "luaext: an internal function, not callable from a script");
-	}
-
+	LUAEXT_INTERNAL_ONLY(L, 1);
 	build = (luaext_phpcall_build *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 	luaL_checkstack(L, LUAEXT_PHPCALL_SLOTS, "luaext: no stack to build a host callback");
@@ -1081,7 +1077,11 @@ bool luaext_phpcall_push(luaext_sandbox *sandbox, lua_State *L, zval *callable, 
 	lua_pushcfunction(L, luaext_phpcall_build_closure);
 	lua_pushlightuserdata(L, &build);
 
-	if (luaext_pcall_internal(sandbox, L, 1, 1) != LUA_OK) {
+	const void *armed = luaext_internal_arm(sandbox, &build);
+	int status = luaext_pcall_internal(sandbox, L, 1, 1);
+	luaext_internal_disarm(sandbox, armed);
+
+	if (status != LUA_OK) {
 		luaext_phpcall_throw_lua_failure(L, "expose a PHP callable to Lua as", name);
 		return false;
 	}
@@ -1115,10 +1115,7 @@ static int luaext_phpcall_build_table(lua_State *L)
 	zend_string *key;
 	zval *entry;
 
-	if (!lua_islightuserdata(L, 1)) {
-		return luaL_error(L, "luaext: an internal function, not callable from a script");
-	}
-
+	LUAEXT_INTERNAL_ONLY(L, 1);
 	build = (luaext_phpcall_table *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 	luaL_checkstack(L, LUAEXT_PHPCALL_SLOTS, "luaext: no stack to build a library table");
@@ -1241,7 +1238,11 @@ bool luaext_phpcall_register_table(luaext_sandbox *sandbox, const char *name, si
 	lua_pushcfunction(L, luaext_phpcall_build_table);
 	lua_pushlightuserdata(L, &build);
 
-	if (luaext_pcall_internal(sandbox, L, 1, 0) != LUA_OK) {
+	const void *armed = luaext_internal_arm(sandbox, &build);
+	int status = luaext_pcall_internal(sandbox, L, 1, 0);
+	luaext_internal_disarm(sandbox, armed);
+
+	if (status != LUA_OK) {
 		luaext_phpcall_throw_lua_failure(L, "register the Lua library", name);
 		return false;
 	}

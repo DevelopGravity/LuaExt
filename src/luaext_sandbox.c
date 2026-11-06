@@ -1282,6 +1282,7 @@ static int luaext_sandbox_push_cache_and_key(lua_State *L)
 	const char *chunk_name = (const char *)lua_touserdata(L, 1);
 	const zend_string *code = (const zend_string *)lua_touserdata(L, 2);
 
+	LUAEXT_INTERNAL_ONLY(L, 2);
 	lua_settop(L, 0);
 
 	luaext_sandbox_push_chunk_cache(L);
@@ -1298,10 +1299,12 @@ static int luaext_sandbox_push_cache_and_key(lua_State *L)
  * unwind reaches the panic function and ends the request, turning a budget
  * refusal into a fatal error for a store that is only ever an optimisation.
  *
- * Stack: [cache][key][chunk], and the chunk is left on top for the caller.
+ * Stack: [cache][key][chunk][token], and the chunk is left on top for the caller.
  */
 static int luaext_sandbox_cache_store(lua_State *L)
 {
+	LUAEXT_INTERNAL_ONLY(L, 4);
+
 	lua_pushvalue(L, 2); /* [cache][key][chunk][key] */
 	lua_pushvalue(L, 3); /* [cache][key][chunk][key][chunk] */
 	lua_rawset(L, 1);	 /* cache[key] = chunk */
@@ -1344,7 +1347,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 		lua_pushlightuserdata(L, (void *)(uintptr_t)resolved_name);
 		lua_pushlightuserdata(L, (void *)code);
 
-		if (luaext_pcall_internal(sandbox, L, 2, 2) != LUA_OK) {
+		const void *armed = luaext_internal_arm(sandbox, code);
+		int key_status = luaext_pcall_internal(sandbox, L, 2, 2);
+		luaext_internal_disarm(sandbox, armed);
+
+		if (key_status != LUA_OK) {
 			lua_pop(L, 1);
 			zend_throw_exception(luaext_ce_memory_limit_error,
 								 "Cannot evaluate a chunk: its cache key does not fit in the "
@@ -1391,13 +1398,18 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 				 * leaves [cache][key][chunk] intact below it, and a store
 				 * that did not happen is not counted.
 				 */
-				if (lua_checkstack(L, 5)) {
+				if (lua_checkstack(L, 6)) {
 					lua_pushcfunction(L, luaext_sandbox_cache_store);
 					lua_pushvalue(L, -4); /* cache */
 					lua_pushvalue(L, -4); /* key   */
 					lua_pushvalue(L, -4); /* chunk */
+					lua_pushlightuserdata(L, sandbox);
 
-					if (luaext_pcall_internal(sandbox, L, 3, 0) == LUA_OK) {
+					const void *armed = luaext_internal_arm(sandbox, sandbox);
+					int store_status = luaext_pcall_internal(sandbox, L, 4, 0);
+					luaext_internal_disarm(sandbox, armed);
+
+					if (store_status == LUA_OK) {
 						sandbox->cached_chunks++;
 					}
 				}
@@ -1669,6 +1681,7 @@ static int luaext_sandbox_clear_global(lua_State *L)
 {
 	const char *name = (const char *)lua_touserdata(L, 1);
 
+	LUAEXT_INTERNAL_ONLY(L, 1);
 	lua_settop(L, 0);
 
 	/* Raw, like every host-side write into the globals table: a script-
@@ -1725,7 +1738,9 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, unregister)
 	lua_pushcfunction(L, luaext_sandbox_clear_global);
 	lua_pushlightuserdata(L, (void *)ZSTR_VAL(name));
 	luaext_fatal_scope_enter(sandbox, &latch_scope);
+	const void *armed = luaext_internal_arm(sandbox, ZSTR_VAL(name));
 	status = lua_pcall(L, 1, 0, 0);
+	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
 		luaext_error_throw_from_lua(sandbox, L, status);

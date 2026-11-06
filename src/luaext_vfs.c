@@ -675,6 +675,7 @@ static int luaext_vfs_adopt_alloc(lua_State *L)
 	int count = (int)lua_tointeger(L, 2);
 	int index;
 
+	LUAEXT_INTERNAL_ONLY(L, 1);
 	lua_settop(L, 0);
 
 	for (index = 0; index < count; index++) {
@@ -725,7 +726,9 @@ static void luaext_vfs_anchor_adopt_boxes(lua_State *L, luaext_sandbox *sandbox,
 	lua_pushcfunction(L, luaext_vfs_adopt_alloc);
 	lua_pushlightuserdata(L, sandbox);
 	lua_pushinteger(L, count);
+	const void *armed = luaext_internal_arm(sandbox, sandbox);
 	status = lua_pcall(L, 2, count, 0);
+	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
 		/* The refusal is already on the stack; the strings leave first, and

@@ -1675,9 +1675,7 @@ static bool luaext_convert_freelist_push(luaext_sandbox *sandbox, int ref)
  */
 static int luaext_convert_ref_store(lua_State *L)
 {
-	if (lua_gettop(L) != 2 || !lua_isinteger(L, 2)) {
-		return luaL_error(L, "luaext: an internal function, not callable from a script");
-	}
+	LUAEXT_INTERNAL_ONLY(L, 3);
 
 	(void)luaext_convert_refs_table(LUAEXT_SB(L), L, true);
 
@@ -1734,8 +1732,11 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 	lua_pushcfunction(L, luaext_convert_ref_store);
 	lua_pushvalue(L, index);
 	lua_pushinteger(L, (lua_Integer)ref);
+	lua_pushlightuserdata(L, &ref);
 
-	int status = luaext_pcall_internal(sandbox, L, 2, 0);
+	const void *armed = luaext_internal_arm(sandbox, &ref);
+	int status = luaext_pcall_internal(sandbox, L, 3, 0);
+	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
 		const char *message = lua_tostring(L, -1);

@@ -660,6 +660,12 @@ struct luaext_sandbox {
 	uint32_t ref_freelist_len;
 	uint32_t ref_freelist_cap;
 
+	/*
+	 * The one argument pointer the interpreter-side trampoline currently being
+	 * called under a host lua_pcall will accept. See luaext_internal_arm().
+	 */
+	const void *internal_call_token;
+
 	/* Reported by stats(). */
 	uint64_t lua_calls_in;
 	uint64_t php_calls_out;
@@ -711,6 +717,59 @@ static zend_always_inline luaext_sandbox *luaext_sandbox_from_obj(zend_object *o
 
 /* Reads the owning sandbox out of any state's extra space, main or coroutine. */
 #define LUAEXT_SB(L) (*(luaext_sandbox **)lua_getextraspace(L))
+
+/*
+ * Authorising the calls a host helper makes to its own trampolines.
+ *
+ * Some host helpers run their allocating half as a light C function under
+ * lua_pcall and hand it a pointer to their own context. That function is a
+ * value in the interpreter like any other, and its argument is trusted, so it
+ * must run only when the helper that pushed it is the one calling it. The
+ * helper records the context pointer it is about to pass in the sandbox
+ * (luaext_internal_arm), the trampoline refuses unless its argument is exactly
+ * that pointer (LUAEXT_INTERNAL_ONLY), and the helper puts the previous record
+ * back afterwards (luaext_internal_disarm). The previous record is restored
+ * rather than cleared because the trampoline's own work can run a nested
+ * helper. The check is made on entry, so a nested record never affects it.
+ *
+ * What this relies on: the token is a pointer no script can obtain as a light
+ * userdata, and it is armed only for the duration of the helper's own
+ * lua_pcall. Getting the function (getinfo and getlocal are blind to C frames)
+ * is not enough to call it, and a light userdata the script does hold
+ * (debug.upvalueid) is some other address.
+ */
+static zend_always_inline const void *luaext_internal_arm(luaext_sandbox *sandbox,
+														  const void *token)
+{
+	const void *previous = sandbox->internal_call_token;
+
+	sandbox->internal_call_token = token;
+
+	return previous;
+}
+
+static zend_always_inline void luaext_internal_disarm(luaext_sandbox *sandbox, const void *previous)
+{
+	sandbox->internal_call_token = previous;
+}
+
+static zend_always_inline bool luaext_internal_authorised(lua_State *L, int index)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+	return sandbox != NULL && sandbox->internal_call_token != NULL &&
+		   lua_islightuserdata(L, index) &&
+		   lua_touserdata(L, index) == sandbox->internal_call_token;
+}
+
+/* First statement of a trampoline: refuse unless `index` carries the armed token. */
+#define LUAEXT_INTERNAL_ONLY(L, index)                                                             \
+	do {                                                                                           \
+		if (!luaext_internal_authorised((L), (index))) {                                           \
+			lua_pushliteral((L), "luaext: an internal function, not callable from a script");      \
+			return lua_error(L);                                                                   \
+		}                                                                                          \
+	} while (0)
 
 /* -------------------------------------------------------------------------
  * LuaFunction handle

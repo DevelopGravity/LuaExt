@@ -218,10 +218,7 @@ static int luaext_exec_push_trampoline(lua_State *L)
 	const luaext_exec_values *request;
 	uint32_t index;
 
-	if (!lua_islightuserdata(L, 1)) {
-		return luaL_error(L, "luaext: an internal function, not callable from a script");
-	}
-
+	LUAEXT_INTERNAL_ONLY(L, 1);
 	request = (const luaext_exec_values *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 
@@ -280,7 +277,11 @@ static bool luaext_exec_push_values(luaext_sandbox *sandbox, zval *values, uint3
 	lua_pushlightuserdata(L, &request);
 
 	luaext_fatal_scope_enter(sandbox, &latch_scope);
-	status = lua_pcall(L, 1, (int)count, handler);
+	{
+		const void *armed = luaext_internal_arm(sandbox, &request);
+		status = lua_pcall(L, 1, (int)count, handler);
+		luaext_internal_disarm(sandbox, armed);
+	}
 
 	if (status != LUA_OK) {
 		luaext_error_throw_from_lua(sandbox, L, status);
@@ -668,10 +669,7 @@ static int luaext_exec_path_reader(lua_State *L)
 	const luaext_exec_path *request;
 	size_t cursor = 0;
 
-	if (!lua_islightuserdata(L, 1)) {
-		return luaL_error(L, "luaext: an internal function, not callable from a script");
-	}
-
+	LUAEXT_INTERNAL_ONLY(L, 1);
 	request = (const luaext_exec_path *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 	lua_pushglobaltable(L);
@@ -740,7 +738,11 @@ bool luaext_exec_push_path(luaext_sandbox *sandbox, const char *path, size_t pat
 	lua_pushlightuserdata(L, &request);
 
 	luaext_fatal_scope_enter(sandbox, &latch_scope);
-	status = lua_pcall(L, 1, 1, handler);
+	{
+		const void *armed = luaext_internal_arm(sandbox, &request);
+		status = lua_pcall(L, 1, 1, handler);
+		luaext_internal_disarm(sandbox, armed);
+	}
 
 	if (status != LUA_OK) {
 		luaext_error_throw_from_lua(sandbox, L, status);
@@ -762,10 +764,7 @@ static int luaext_exec_path_writer(lua_State *L)
 	const luaext_exec_path *request;
 	size_t cursor = 0;
 
-	if (!lua_islightuserdata(L, 1)) {
-		return luaL_error(L, "luaext: an internal function, not callable from a script");
-	}
-
+	LUAEXT_INTERNAL_ONLY(L, 1);
 	request = (const luaext_exec_path *)lua_touserdata(L, 1);
 	lua_settop(L, 2);
 	lua_pushglobaltable(L);
@@ -856,7 +855,11 @@ bool luaext_exec_assign_path(luaext_sandbox *sandbox, const char *path, size_t p
 	lua_pushvalue(L, value_index);
 
 	luaext_fatal_scope_enter(sandbox, &latch_scope);
-	status = lua_pcall(L, 2, 0, handler);
+	{
+		const void *armed = luaext_internal_arm(sandbox, &request);
+		status = lua_pcall(L, 2, 0, handler);
+		luaext_internal_disarm(sandbox, armed);
+	}
 
 	if (status != LUA_OK) {
 		luaext_error_throw_from_lua(sandbox, L, status);

@@ -922,6 +922,7 @@ static int luaext_proxy_plant_table(lua_State *L)
 	zend_string *name;
 	zend_function *method;
 
+	LUAEXT_INTERNAL_ONLY(L, 1);
 	lua_settop(L, 0);
 	luaL_checkstack(L, 8, "luaext: no stack to build a class table");
 
@@ -1743,7 +1744,9 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 		lua_pushcfunction(L, luaext_proxy_plant_table);
 		lua_pushlightuserdata(L, record);
 		luaext_fatal_scope_enter(sandbox, &latch_scope);
+		const void *armed = luaext_internal_arm(sandbox, record);
 		status = lua_pcall(L, 1, 0, 0);
+		luaext_internal_disarm(sandbox, armed);
 
 		if (status != LUA_OK) {
 			luaext_error_throw_from_lua(sandbox, L, status);

@@ -592,6 +592,7 @@ static int luaext_openlibs_build(lua_State *L)
 	luaext_sandbox *sandbox = (luaext_sandbox *)lua_touserdata(L, 1);
 	size_t index;
 
+	LUAEXT_INTERNAL_ONLY(L, 1);
 	lua_settop(L, 0);
 	luaL_checkstack(L, LUAEXT_OPENLIBS_SLOTS, "luaext: no stack to install the standard library");
 
@@ -716,7 +717,9 @@ bool luaext_openlibs_install(luaext_sandbox *sandbox)
 	lua_pushcfunction(L, luaext_openlibs_build);
 	lua_pushlightuserdata(L, sandbox);
 
+	const void *armed = luaext_internal_arm(sandbox, sandbox);
 	status = lua_pcall(L, 1, 0, 0);
+	luaext_internal_disarm(sandbox, armed);
 
 	lua_pushvalue(L, globals);
 	lua_rawseti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);

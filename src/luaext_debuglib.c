@@ -32,7 +32,9 @@
  *   nothing, on every thread. This is a rule about every C frame, not a list of
  *   trampolines, so one added later is covered. A C function named by value
  *   (getinfo(print, "f")) is unaffected: the script already holds it. Level 0
- *   is the running getinfo itself, so its `func` is nil as well.
+ *   is the running getinfo itself, so its `func` is nil as well. The
+ *   trampolines additionally refuse any call that did not arm them (see
+ *   luaext_internal_arm in luaext_types.h).
  *
  *   debug.debug is withheld at every capability level. It is an interactive
  *   REPL that reads from stdin.

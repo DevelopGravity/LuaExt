@@ -918,10 +918,12 @@ static int luaext_require_call(lua_State *L)
  * preloadModule
  * ---------------------------------------------------------------------- */
 
-/* Arguments: the loader, then the module name. Runs under the protected call
+/* Arguments: the loader, the module name, then the arming token. Runs under the protected call
  * below, so a memory error building the table unwinds there. */
 static int luaext_require_preload_store(lua_State *L)
 {
+	LUAEXT_INTERNAL_ONLY(L, 3);
+
 	luaext_require_push_table(L, &luaext_key_preload);
 	lua_pushvalue(L, 2); /* name */
 	lua_pushvalue(L, 1); /* loader */
@@ -965,8 +967,13 @@ bool luaext_require_preload(lua_State *L, luaext_sandbox *sandbox, const char *n
 	lua_pushcfunction(L, luaext_require_preload_store);
 	lua_insert(L, -2); /* [store, loader] */
 	lua_pushlstring(L, name, name_len);
+	lua_pushlightuserdata(L, sandbox);
 
-	if (luaext_pcall_internal(sandbox, L, 2, 0) != LUA_OK) {
+	const void *armed = luaext_internal_arm(sandbox, sandbox);
+	int store_status = luaext_pcall_internal(sandbox, L, 3, 0);
+	luaext_internal_disarm(sandbox, armed);
+
+	if (store_status != LUA_OK) {
 		const char *message = lua_tostring(L, -1);
 
 		zend_throw_exception_ex(luaext_ce_memory_limit_error, 0, "Cannot preload \"%s\": %s", name,
