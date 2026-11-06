@@ -10,6 +10,7 @@ max_execution_time=30
 declare(strict_types=1);
 
 use DevelopGravity\LuaExt\Exception\RuntimeError;
+use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\OutputMode;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
@@ -42,9 +43,9 @@ var_dump($catchable->eval('
 $catchable->close();
 echo "calls=", count($calls), "\n";
 
-// 2. Anything else is fatal: the script stops and the host gets the object.
+// 2. Anything else is fatal: the script stops and the host gets the object. A
+// statement that ran afterwards would raise a different error and fail the catch.
 $broken = new LogicException('the sink is misconfigured');
-$ran = [];
 $fatal = new Sandbox(new SandboxConfig(
 	outputMode: OutputMode::Callback,
 	outputCallback: static function (string $chunk) use ($broken): never {
@@ -87,6 +88,28 @@ var_dump($writer->eval('
 '));
 $writer->close();
 
+// 4. When the write that changed channel also overruns the memory budget, the
+// callback's exception still wins over the budget error.
+$memoryFailures = 0;
+$tight = new Sandbox(new SandboxConfig(
+	outputMode: OutputMode::Callback,
+	outputCallback: static function (string $chunk) use (&$memoryFailures): void {
+		if ($memoryFailures++ === 0) {
+			throw new RuntimeError('refused before the budget');
+		}
+	},
+	outputChunkBytes: 4000000,
+	limits: new Limits(memoryBytes: 3000000, outputBytes: 0),
+));
+
+var_dump($tight->eval('
+	local big = string.rep("x", 1200000)
+	io.stderr:write("e")
+	local ok, err = pcall(io.write, big)
+	return ok, tostring(err)
+'));
+$tight->close();
+
 ?>
 --EXPECT--
 array(4) {
@@ -107,4 +130,10 @@ array(2) {
   bool(false)
   [1]=>
   string(7) "refused"
+}
+array(2) {
+  [0]=>
+  bool(false)
+  [1]=>
+  string(25) "refused before the budget"
 }

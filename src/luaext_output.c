@@ -560,14 +560,13 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 	 * Without this a print() followed by an io.stderr:write() would arrive as
 	 * one chunk carrying one flag, and whichever flag it carried would be wrong
 	 * about the other half.
+	 *
+	 * A throwing callback leaves its exception pending. The new bytes are still
+	 * recorded below, as they are when the flush after an append fails, but
+	 * nothing more is handed to the callback while the exception is
+	 * outstanding; it is raised at this write instead.
 	 */
 	if (is_stderr != out->buffered_is_stderr && smart_str_get_len(&out->buf) > 0) {
-		/*
-		 * A throwing callback leaves its exception pending. The new bytes are
-		 * still recorded below, as they are when the flush after an append
-		 * fails, but nothing more is handed to the callback while the
-		 * exception is outstanding; it is raised at this write instead.
-		 */
 		flush_failed = !luaext_output_flush(sandbox, true);
 	}
 
@@ -610,6 +609,14 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 			 * is the point of the tri-state: the two limits are tuned
 			 * separately, and a single false would blame the output budget. */
 			out->truncated = true;
+
+			/* The callback's exception is the older and more specific
+			 * failure, so it is the one the host sees. */
+			if (flush_failed) {
+				luaext_output_report_exception(sandbox);
+				return LUAEXT_OUTPUT_REFUSED_BUDGET;
+			}
+
 			return LUAEXT_OUTPUT_REFUSED_MEMORY;
 		}
 
