@@ -349,6 +349,18 @@ static PHP_MINIT_FUNCTION(luaext)
 	luaext_function_startup();
 	luaext_entry_gate_install();
 
+#ifdef LUAEXT_DEBUG
+	/* A test probe, registered under no module so the extension's own function list
+	 * (empty by contract) is unchanged. */
+	{
+		zend_module_entry *current_module = EG(current_module);
+
+		EG(current_module) = NULL;
+		zend_register_functions(NULL, luaext_debug_functions, NULL, MODULE_PERSISTENT);
+		EG(current_module) = current_module;
+	}
+#endif
+
 	if (!luaext_seal_startup()) {
 		return FAILURE;
 	}
@@ -371,6 +383,7 @@ static PHP_MSHUTDOWN_FUNCTION(luaext)
 	 * only appears under load.
 	 */
 	luaext_timers_shutdown();
+	luaext_entry_gate_shutdown();
 
 	UNREGISTER_INI_ENTRIES();
 

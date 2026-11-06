@@ -506,7 +506,15 @@ void luaext_sandbox_startup(void)
  * The re-entry gate
  * ---------------------------------------------------------------------- */
 
-static int luaext_entry_gate_handle = -1;
+/*
+ * The handlers the gate replaced, keyed by the method's zend_function. A table of
+ * our own rather than the function's reserved[] slots: those are a small shared
+ * pool (zend_get_resource_handle() answers -1 once extensions have used it up),
+ * and an unchecked slot would be written and called through. Filled once at
+ * startup and only read afterwards.
+ */
+static HashTable luaext_entry_gate_originals;
+static bool luaext_entry_gate_ready = false;
 
 /* The sandbox a method call is made on, or NULL for a static call or an object
  * that carries none. */
@@ -532,8 +540,8 @@ static luaext_sandbox *luaext_entry_gate_sandbox(const zval *self)
 
 static void luaext_entry_gate(zend_execute_data *execute_data, zval *return_value)
 {
-	zif_handler original =
-		(zif_handler)EX(func)->internal_function.reserved[luaext_entry_gate_handle];
+	zif_handler original = (zif_handler)zend_hash_index_find_ptr(&luaext_entry_gate_originals,
+																 (zend_ulong)(uintptr_t)EX(func));
 	luaext_sandbox *sandbox = luaext_entry_gate_sandbox(&EX(This));
 	bool reentry = sandbox != NULL && sandbox->in_lua > 0;
 
@@ -555,7 +563,8 @@ void luaext_entry_gate_install(void)
 	zend_class_entry *classes[] = {luaext_ce_sandbox, luaext_ce_lua_function};
 	zend_function *method;
 
-	luaext_entry_gate_handle = zend_get_resource_handle("luaext");
+	zend_hash_init(&luaext_entry_gate_originals, 64, NULL, NULL, 1);
+	luaext_entry_gate_ready = true;
 
 	for (size_t index = 0; index < sizeof(classes) / sizeof(classes[0]); index++) {
 		ZEND_HASH_MAP_FOREACH_PTR(&classes[index]->function_table, method)
@@ -564,13 +573,46 @@ void luaext_entry_gate_install(void)
 				continue;
 			}
 
-			method->internal_function.reserved[luaext_entry_gate_handle] =
-				(void *)method->internal_function.handler;
+			zend_hash_index_add_ptr(&luaext_entry_gate_originals, (zend_ulong)(uintptr_t)method,
+									(void *)method->internal_function.handler);
 			method->internal_function.handler = luaext_entry_gate;
 		}
 		ZEND_HASH_FOREACH_END();
 	}
 }
+
+void luaext_entry_gate_shutdown(void)
+{
+	if (luaext_entry_gate_ready) {
+		zend_hash_destroy(&luaext_entry_gate_originals);
+		luaext_entry_gate_ready = false;
+	}
+}
+
+#ifdef LUAEXT_DEBUG
+/*
+ * Debug builds only, for the test that pins the gate: how many gated re-entries are
+ * open on this sandbox right now. Not a method, so it is not gated itself and reports
+ * the depth of whoever called it.
+ */
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_luaext_debug_host_entry_depth, 0, 1, IS_LONG, 0)
+ZEND_ARG_OBJ_INFO(0, sandbox, DevelopGravity\\LuaExt\\Sandbox, 0)
+ZEND_END_ARG_INFO()
+
+static ZEND_FUNCTION(luaext_debug_host_entry_depth)
+{
+	zval *sandbox_zv;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+	Z_PARAM_OBJECT_OF_CLASS(sandbox_zv, luaext_ce_sandbox)
+	ZEND_PARSE_PARAMETERS_END();
+
+	RETURN_LONG(Z_LUAEXT_SANDBOX_P(sandbox_zv)->host_entry_depth);
+}
+
+const zend_function_entry luaext_debug_functions[] = {
+	ZEND_FE(luaext_debug_host_entry_depth, arginfo_luaext_debug_host_entry_depth) ZEND_FE_END};
+#endif
 
 /* -------------------------------------------------------------------------
  * Lifecycle methods

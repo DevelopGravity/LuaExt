@@ -19,12 +19,12 @@
  * it might one day do something.
  */
 
-#include "luaext_timers.h"
 #include "luaext_iolib.h"
 
 #include "luaext_error.h"
 #include "luaext_openlibs.h"
 #include "luaext_output.h"
+#include "luaext_timers.h"
 #include "luaext_vfs.h"
 #include "luaext_vfs_path.h"
 

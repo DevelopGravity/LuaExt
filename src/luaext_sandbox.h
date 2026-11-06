@@ -26,6 +26,11 @@ void luaext_sandbox_startup(void);
  * where the host can catch it. Call after both classes are registered.
  */
 void luaext_entry_gate_install(void);
+void luaext_entry_gate_shutdown(void);
+
+#ifdef LUAEXT_DEBUG
+extern const zend_function_entry luaext_debug_functions[];
+#endif
 
 /*
  * Release the interpreter and drop the sandbox from the per-thread live list.

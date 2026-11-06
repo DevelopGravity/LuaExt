@@ -145,7 +145,6 @@ foreach ($cases as [$trigger, $entry, $reenter, $finaliser]) {
 	Cycle::$ranWhere = '';
 	Cycle::$caught = [];
 
-
 	try {
 		(void) $sandbox->eval("probe = 'never ran'\nsetmetatable({}, {__gc = function() probe = 'started' $finaliser probe = 'finished' end})\nhost.queue()\n" . $triggers[$trigger] . "\nlocal garbage for i = 1, 400000 do garbage = {i} end", '=outer');
 		$outcome = 'returned';

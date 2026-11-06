@@ -1784,8 +1784,10 @@ int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_co
 
 	/*
 	 * Only a memory latch this call's own allocation set is this call's to clear. One
-	 * a finaliser set belongs to the call that owns the finaliser; none runs here (an
-	 * internal call made while one is running is gated), and the count says so.
+	 * a finaliser set belongs to the call that owns the finaliser. Most internal calls
+	 * are made from a gated method, where none runs, but one reached from a C function
+	 * Lua called in the outermost window is not gated and a finaliser can start in it:
+	 * the count says so, and the latch is then kept, which fails closed.
 	 */
 	if (status == LUA_ERRMEM && !latched_before && sandbox->fatal.set &&
 		sandbox->finalizer_starts == finalizers_before &&
