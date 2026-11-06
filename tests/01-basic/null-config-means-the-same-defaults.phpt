@@ -15,8 +15,8 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// THE DEFAULTS ARE APPLIED BY TWO SEPARATE PIECES OF CODE, and nothing compared
-// them until this test.
+// THE DEFAULTS ARE APPLIED BY TWO SEPARATE PIECES OF CODE, and this test
+// enforces that they agree.
 //
 // Both read the same LUAEXT_DEFAULT_* macros, so the macros themselves are one
 // source of truth and tests/01-basic/config-defaults.phpt already catches a
@@ -31,9 +31,9 @@ use DevelopGravity\LuaExt\VfsQuota;
 // one list and not the other -- or pointed at the wrong constant -- diverges
 // silently, in the configuration nearly every host uses.
 //
-// Verified to catch exactly that: pointing default_limits()'s maxCallDepth at a
-// literal while leaving the constructor alone fails this test and passes
-// config-defaults.phpt. The two are complementary, not redundant.
+// Pointing default_limits()'s maxCallDepth at a literal, with the constructor
+// left alone, fails this test and passes config-defaults.phpt. The two are
+// complementary, not redundant.
 
 $fromNull = new Sandbox(new SandboxConfig(limits: null));
 $fromExplicit = new Sandbox(new SandboxConfig(limits: new Limits()));

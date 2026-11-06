@@ -1399,10 +1399,10 @@ void luaext_watchdog_arm(luaext_watch_slot *slot)
 	 * MEASUREMENT IS NOT GATED ON has_limits; only enforcement is. The
 	 * segments open on every outermost entry so that stats()->cpuSeconds and
 	 * ->wallClockSeconds describe what the sandbox actually spent, limits or
-	 * none -- a no-limit sandbox that reported 0.0 forever was handing
-	 * billing pipelines a lie. The cost on the no-limit path is this slot's
-	 * lock and two clock reads per outermost eval()/call(), the same price
-	 * every limit-armed call already paid; what stays gated is the watchdog
+	 * none. A stat that stayed at 0.0 for a no-limit sandbox would misreport
+	 * its spend to any billing pipeline reading it. The cost on the no-limit path
+	 * is this slot's lock and two clock reads per outermost eval()/call(), the
+	 * same price every limit-armed call already paid; what stays gated is the watchdog
 	 * thread, which a sandbox with nothing to enforce never starts.
 	 */
 	if (slot == NULL || slot->armed) {
@@ -1547,11 +1547,10 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 		/*
 		 * Evaluated at the moment of resumption rather than left to the next
 		 * wakeup. A budget that is already spent must trip NOW: waiting would
-		 * hand the script a whole extra budget, which is exactly the hole the
-		 * old "expired while paused" reconstruction existed to paper over.
-		 * Nothing expires while paused here, because while paused nothing is
-		 * measured -- but time billed BEFORE the pause still counts. All of it
-		 * is enforcement, so a slot measuring without limits skips it.
+		 * hand the script a whole extra budget. Nothing expires while paused here,
+		 * because while paused nothing is measured -- but time billed BEFORE the
+		 * pause still counts. All of it is enforcement, so a slot measuring
+		 * without limits skips it.
 		 */
 		if (slot->has_limits) {
 			spent = luaext_watch_evaluate(slot);
@@ -1724,10 +1723,10 @@ bool luaext_watchdog_self_check(luaext_watch_slot *slot)
  * Delivery through the watchdog thread is a race the thread can lose. A script
  * that crosses its deadline shortly before returning can be back in PHP before
  * the thread's next wakeup, and the boundary then disarms the slot -- so the
- * wakeup finds nothing to service and a measured breach reports success. A
- * contended macOS runner lost exactly that race, with the artifact to show for
- * it: 0.151s of CPU billed against a 0.10s limit, no error. Sampling once at
- * the boundary makes the verdict deterministic, whatever the thread's latency.
+ * wakeup finds nothing to service and a measured breach reports success. On a
+ * contended machine that race is real: a script can bill 0.151s of CPU against
+ * a 0.10s limit with no error. Sampling once at the boundary makes the verdict
+ * deterministic, whatever the thread's latency.
  */
 bool luaext_watchdog_final_check(luaext_watch_slot *slot)
 {

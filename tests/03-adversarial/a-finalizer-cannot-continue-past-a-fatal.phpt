@@ -12,8 +12,8 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // GCTM turns any finaliser error into a warning and the script runs on, so a
 // finaliser could probe policy by whether the code after the sweep ran. The
-// final class was already right (the latch is delivered at the end of the call);
-// what matters here is that host.mark() after the sweep never runs.
+// latch is delivered at the end of the call instead, so host.mark() after the
+// sweep never runs.
 
 $stored = new LogicException('the host broke');
 

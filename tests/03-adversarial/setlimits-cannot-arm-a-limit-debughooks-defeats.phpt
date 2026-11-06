@@ -15,9 +15,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // A sandbox granted debugHooks cannot also be bounded in time: the script can
 // call debug.sethook() and displace the hook that turns the watchdog's flag
-// into a stopped script. Construction refuses the pair -- but setLimits() is a
-// second door into the same state, and it used to walk straight through,
-// leaving a sandbox that reports a CPU limit no script has to respect.
+// into a stopped script. Construction refuses the pair, and setLimits() refuses
+// it too: it is a second door into the same state, which would otherwise leave
+// a sandbox that reports a CPU limit no script has to respect.
 
 // The constructor's refusal, as the baseline this must match.
 try {

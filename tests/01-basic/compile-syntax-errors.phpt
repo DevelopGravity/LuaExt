@@ -49,14 +49,14 @@ try {
 	printf("%s\n", $error->getMessage());
 }
 
-// A parse failure never produced a Lua stack, and this file used to conclude
-// from that the structured accessors must stay null -- leaving the single most
-// useful line number in the extension reachable only by parsing getMessage().
+// A parse failure never produced a Lua stack, so the structured accessors are
+// synthesised rather than left null: otherwise the most useful line number in
+// the extension would be reachable only by parsing getMessage().
 //
-// It is now synthesised instead. The chunk name is known, because the caller
-// passed it in, and the line is taken from the message by stripping that known
-// name rather than splitting on the first ':' -- which would read the wrong
-// number for a chunk name that contains one.
+// The frame is synthesised from the chunk name, which is known because the
+// caller passed it in. The line is taken from the message by stripping that
+// known name rather than splitting on the first ':' -- which would read the
+// wrong number for a chunk name that contains one.
 try {
 	$sandbox->compile('return (', '=probe');
 } catch (SyntaxError $error) {
@@ -88,10 +88,10 @@ try {
 }
 
 // A refusal that never reached the parser has no line, and must not be given
-// one. It is also not a SyntaxError at all any more -- nothing is wrong with
-// the chunk, it is simply larger than this sandbox accepts -- so it arrives as
-// a SourceLimitError, and this file's subject is chunks that DO reach the
-// parser. Caught here only to prove the two no longer overlap.
+// one. It is not a SyntaxError either: nothing is wrong with the chunk, it is
+// simply larger than this sandbox accepts, so it arrives as a SourceLimitError.
+// This file's subject is chunks that DO reach the parser, so the catch below
+// only confirms that the two classes are disjoint.
 $bounded = new Sandbox(new SandboxConfig(limits: new Limits(maxSourceBytes: 8)));
 
 try {

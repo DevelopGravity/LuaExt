@@ -12,13 +12,12 @@ declare(strict_types=1);
  * releasing a host reference is safe: no Lua execution is in progress. But the
  * release runs a __destruct, and __destruct is arbitrary host code -- with
  * in_lua already back to zero, nothing stops it calling close(), which
- * lua_close()es the interpreter. The frame doing the draining was still holding
- * that lua_State * and still had a stack to settle and results to convert
- * through it.
+ * lua_close()es the interpreter. If the frame doing the draining still held
+ * that lua_State *, with a stack to settle and results to convert through it,
+ * that would be a use-after-free.
  *
- * The drain now happens after the last use of the state rather than before it,
- * so a destructor that closes is an ordinary thing to do rather than a
- * use-after-free.
+ * The drain happens after the last use of the state, so a destructor that
+ * closes is an ordinary thing to do.
  *
  * Like its neighbour destructor-does-not-run-in-collector.phpt, this asserts
  * ordering and survival rather than a crash: undefined behaviour is free to

@@ -12,9 +12,9 @@ use DevelopGravity\LuaExt\Sandbox;
 // The running counter behind this field is a high-water mark: it only
 // re-syncs with the weak tracking table when maxLiveCoroutines is actually
 // hit. Read mid-run from a host callback -- which the SandboxStats docblock
-// explicitly invites -- it used to count every coroutine that had already
-// finished and been collected. The stat now judges each tracked thread by
-// its status, so a dead-but-uncollected thread does not count either.
+// explicitly invites -- the stat judges each tracked thread by its status, so
+// a finished thread does not count, whether or not the collector has already
+// taken it.
 $sandbox = new Sandbox();
 
 $sandbox->registerLibrary('host', [

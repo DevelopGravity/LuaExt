@@ -196,11 +196,9 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 	 *
 	 * _lc() rather than lowering a zend_string ourselves: it hashes the name
 	 * case-insensitively straight off the C string, so this allocates nothing at
-	 * all. The version that did allocate leaked one zend_string PER VFS CALL --
-	 * zend_string_tolower_ex() does not take ownership of its argument, so
-	 * releasing only its result freed the copy and never the original. Invisible
-	 * to a release build and to macOS `leaks`; PHP's debug allocator reported 48
-	 * of them in a single test.
+	 * all. Any code that lowers a zend_string with zend_string_tolower_ex() must
+	 * release both strings: that call does not take ownership of its argument,
+	 * so releasing only its result frees the copy and leaks the original.
 	 */
 	fn = zend_hash_str_find_ptr_lc(&Z_OBJCE(sandbox->filesystem_zv)->function_table, method,
 								   strlen(method));
@@ -398,18 +396,18 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
  * call leaks it, on precisely the paths that only execute when something has
  * already gone wrong.
  *
- * That is not a hazard someone might one day hit. It has been found twice:
+ * That is not a hazard someone might one day hit: it is easy to reproduce on
+ * the refusal paths. For example, a frame that holds the canonical path of
+ * io.open() leaks it on every maxOpenHandles, maxFiles and maxOperations
+ * refusal, and a frame that holds the COPY of the bytes a ranged file:write()
+ * hands writeRange() leaks a copy of script-sized payload on every refusal
+ * (a loop writing 1 MB chunks leaks a megabyte per refusal).
  *
- *   - io.open() leaked its canonical path on every maxOpenHandles, maxFiles and
- *     maxOperations refusal;
- *   - a ranged file:write() leaked the COPY of the bytes it hands writeRange(),
- *     which is script-sized -- a loop writing 1 MB chunks leaked a megabyte on
- *     every refusal.
- *
- * Both were silent in a release build and under macOS `leaks`, which sees the
- * request arena freed wholesale and calls it clean. PHP's debug allocator is the
- * only thing that reports them, which is why this file's tests earn their place
- * on the debug and sanitizer legs rather than here.
+ * A release build does not detect this, and neither does macOS `leaks`, which
+ * sees the request arena freed wholesale and calls it clean. Only PHP's debug
+ * allocator reports the leak, which is why the tests that exercise these
+ * refusal paths run on the debug and sanitizer legs rather than in the release
+ * build.
  *
  * Handing the string to Lua ends the whole class instead of one instance of it.
  * The box lives in the calling C function's own stack frame, so an unwind of any
@@ -689,11 +687,12 @@ static int luaext_vfs_adopt_alloc(lua_State *L)
 /*
  * The shared body of the two adopt entry points. THE CONTRACT IS THAT NOTHING
  * STRANDS: every path that raises releases the caller's string(s) first, which
- * is the whole reason adopting exists — push_box raising after ownership
- * transferred was the same frame-holds-allocation-across-a-raise leak this
- * API closes for its callers. The non-raising checks run bare with a release
- * before each refusal; the userdata allocation, which can only raise, runs
- * under lua_pcall so the refusal comes back as a status instead.
+ * is the whole reason adopting exists. Once ownership has transferred, a
+ * push_box that raises would strand the strings in a frame that then unwinds,
+ * so every raising path must have released them first. The non-raising checks
+ * run bare with a release before each refusal; the userdata allocation, which
+ * can only raise, runs under lua_pcall so the refusal comes back as a status
+ * instead.
  */
 static void luaext_vfs_anchor_adopt_boxes(lua_State *L, luaext_sandbox *sandbox,
 										  zend_string **strings, int count)
@@ -1636,8 +1635,8 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 
 		/*
 		 * Ownership first, then the zval goes, then the charge -- which raises.
-		 * Charging while still holding `result` leaked it on every refusal,
-		 * since the raise longjmps past the dtor.
+		 * `result` must not be held across the charge: the raise longjmps past
+		 * the dtor, so a zval still held at that point leaks on every refusal.
 		 */
 		luaext_vfs_note_bytes(sandbox, Z_STRLEN(result));
 		handle->buffer = zend_string_copy(Z_STR(result));
@@ -1828,10 +1827,10 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 	 * reasons: a flush below can re-enter the sandbox through its backend,
 	 * and a handle opened mid-sweep (refused anyway, see the open path) must
 	 * not insert into the table lua_next is walking. Clearing the registry
-	 * slot is a write; the empty table the old rebuild allocated here was
-	 * this frame's one raising call, and a full ledger turned it into an
-	 * unprotected panic that killed the whole request. The next open rebuilds
-	 * the slot lazily, from protected context.
+	 * slot is a write. The registry table is not rebuilt here: rebuilding it
+	 * allocates, and an allocation in this frame is a raising call that is not
+	 * protected, so a full ledger would turn it into a panic that kills the whole
+	 * request. The next open rebuilds the slot lazily, from protected context.
 	 */
 	sandbox->vfs_sweeping = true;
 

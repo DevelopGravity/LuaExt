@@ -13,8 +13,8 @@
 # from anywhere that would fail) but is missing a subsystem. The Unix side of the
 # same mistake is worse still: macOS links extensions with `-undefined suppress`,
 # so an omitted file becomes a null pointer call at runtime rather than a link
-# error -- which is exactly what happened once already, and is why
-# tools/check-linkage.sh exists.
+# error. tools/check-linkage.sh catches that symptom in the built module; this
+# script catches the omission in the lists themselves.
 #
 # This is the check one level up from that: not "did every symbol resolve" but
 # "does every file anyone added actually get compiled, everywhere".

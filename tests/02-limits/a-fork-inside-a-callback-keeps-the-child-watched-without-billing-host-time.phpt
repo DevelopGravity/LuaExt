@@ -25,10 +25,10 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
  * With the default billHostTime: false, the callback boundary pauses the clocks
- * and the return resumes them. In a forked child the resume used to stamp a
- * queued deadline the (absent) watchdog thread never received, and every later
- * arm saw that stale entry as covering the slot, so nothing was ever queued and
- * the child's loops ran until an outside alarm killed them.
+ * and the return resumes them. In a forked child, the resume must not stamp a
+ * queued deadline the (absent) watchdog thread never receives: every later arm
+ * would see that stale entry as covering the slot, so nothing would ever be
+ * queued and the child's loops would run until an outside alarm killed them.
  */
 
 const BOUND_SECONDS = 3.0;

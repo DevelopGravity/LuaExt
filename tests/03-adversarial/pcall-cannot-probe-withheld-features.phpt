@@ -12,7 +12,7 @@ use DevelopGravity\LuaExt\Exception\FeatureNotGrantedError;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// FeatureNotGrantedError is fatal by decision: a script must not discover
+// FeatureNotGrantedError is fatal by design: a script must not discover
 // policy by probing calls, so the error survives everything the limit errors
 // survive. The supported in-script probe is truthiness on tier-1 libraries
 // (`if coroutine then`), which never touches the nil; everything below tries

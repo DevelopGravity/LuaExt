@@ -17,8 +17,9 @@ use DevelopGravity\LuaExt\VfsQuota;
 
 // Turning a number into a string allocates a Lua string and may run a
 // collection, and a collection runs script finalisers in the middle of
-// file:write. One that closes the file releases its buffer; the buffered write
-// used to judge the handle before the conversion and then splice into NULL.
+// file:write. One that closes the file releases its buffer, so the buffered
+// write must judge the handle after the conversion, not before it, or it
+// splices into NULL.
 final class EmptyFileSystem implements FileSystem
 {
 	public function exists(string $path): bool { return false; }

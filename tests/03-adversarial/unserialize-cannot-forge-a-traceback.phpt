@@ -13,16 +13,15 @@ use DevelopGravity\LuaExt\Sandbox;
 
 // The Lua context is stored under engine-mangled keys naming a class that does
 // not exist ("\0luaext\0luaTrace"), so no PHP SYNTAX can write one. unserialize()
-// is not PHP syntax: it writes straight into the property table, and before the
-// serialization handlers existed the forged value was read back and rendered as
-// a working traceback.
+// is not PHP syntax: it writes straight into the property table, so a payload can
+// plant a value under any key, mangled ones included.
 //
-// The fix is not to refuse serialization -- sandbox exceptions have to survive a
-// queue -- but to own the unserialize path. What that buys, precisely:
+// Refusing serialization is not an option -- sandbox exceptions have to survive a
+// queue -- so the unserialize path is owned instead. What that buys, precisely:
 //
-//   - The MANGLED key is dead. __unserialize() reads the plain "luaTrace" data
-//     key and nothing else, so the original direct-property attack writes a
-//     property nothing ever reads.
+//   - The MANGLED key is never read. __unserialize() reads the plain "luaTrace"
+//     data key and nothing else, so a direct-property write under the mangled
+//     name lands in a property nothing reads.
 //   - Through the PLAIN key, only a payload shaped exactly like a genuine
 //     capture is stored; every malformed shape is dropped whole.
 //   - A payload that IS shaped exactly right gets stored, deliberately: it is
@@ -32,10 +31,9 @@ use DevelopGravity\LuaExt\Sandbox;
 //     lost more than a traceback.
 //
 // The shape cases below use the PLAIN key, because that is the code path with
-// branches to drive. An earlier version of this file sent every one of them
-// through the mangled key, where they all "passed" without the validator
-// running at all -- proven by the extra-keys case, which the validator of the
-// day accepted and the test still called refused.
+// branches to drive. Through the mangled key the validator never runs: every
+// shape reports trace=null whether or not it would be valid, so a case sent
+// there proves nothing about the validator.
 
 $mangled = static function (string $name): string {
 	return "\0luaext\0" . $name;
@@ -75,8 +73,8 @@ $report = static function (string $label, string $payload): void {
 	);
 };
 
-// The original attack: a well-formed frame under the MANGLED key. Dead because
-// nothing reads that key any more, not because the shape was judged.
+// A well-formed frame under the MANGLED key. Refused because nothing reads that
+// key, not because the shape was judged.
 $report('mangled-key forgery', $forge(RuntimeError::class, [
 	$mangled('luaTrace') => [[
 		'source' => '@totally-real.lua',
@@ -102,8 +100,8 @@ $report('plain-key well-formed', $forge(RuntimeError::class, [
 	]],
 ]));
 
-// Everything below is the surface the handler ADDS by accepting input at all.
-// A type confusion here would be a worse bug than the forgery it closes, so each
+// Everything below is the surface the handler adds by accepting input at all.
+// A type confusion here would be as serious as a forged traceback, so each
 // shape is driven explicitly -- through the plain key, where the validator
 // actually runs.
 $report('trace is a string', $forge(RuntimeError::class, ['luaTrace' => 'not a trace']));
@@ -118,10 +116,9 @@ $report('line is an array', $forge(RuntimeError::class, [
 ]));
 
 // Keys the capture path never emits are refused even when their values are
-// well-typed. The validator used to allow "lastLineDefined" and "isTailCall"
-// on the strength of lua_getinfo() knowing them -- but nothing here has ever
-// written either, and a validator built on "refuse what capture does not emit"
-// has to mean it.
+// well-typed. lua_getinfo() can report "lastLineDefined" and "isTailCall", but
+// capture never writes either, so the validator refuses them too: "refuse what
+// capture does not emit" applies to every key, including ones Lua knows about.
 $report('unemitted keys', $forge(RuntimeError::class, [
 	'luaTrace' => [[
 		'source' => '@x.lua',
@@ -148,8 +145,8 @@ $report('forged sandbox key', $forge(RuntimeError::class, [
 	$mangled('sandbox') => ['not', 'a', 'sandbox'],
 ]));
 
-// And the genuine article still works, which is the whole point of not simply
-// marking the class unserializable.
+// Genuine exceptions still round-trip: the class stays serializable so that
+// sandbox exceptions can survive a queue.
 $sandbox = new Sandbox();
 
 try {
@@ -174,8 +171,8 @@ try {
 
 $sandbox->close();
 
-// A host-misuse exception carries no Lua context and must keep round-tripping
-// exactly as it does today -- it is not part of this hierarchy's problem.
+// A host-misuse exception carries no Lua context, so it round-trips unchanged and
+// is outside the scope of the Lua trace handling.
 try {
 	throw new ConfigurationError('plain host error', 7);
 } catch (ConfigurationError $error) {

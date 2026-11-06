@@ -14,7 +14,7 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 // Which members are REAL is the whole security property of this library. The
-// names no longer vary with the capabilities -- a withheld member is a gate
+// names do not vary with the capabilities -- a withheld member is a gate
 // stub that raises FeatureNotGrantedError -- so membership listings prove
 // nothing and every claim below is made by CALLING. The two that read like
 // introspection but are filed under debugMutate -- getmetatable and

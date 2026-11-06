@@ -7,7 +7,7 @@
  * header owns the registry of registered classes; the proxy userdata itself,
  * its metatables and its dispatch closures build on these records.
  *
- * Trust model, restated from the spec so nobody widens it by accident:
+ * Trust model, kept narrow on purpose so nobody widens it by accident:
  * registration is the grant, is per sandbox, and is one-way for the sandbox's
  * lifetime. Attributes on a class are configuration carriers, never grants.
  */

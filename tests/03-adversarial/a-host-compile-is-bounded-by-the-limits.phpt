@@ -23,10 +23,11 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
- * The host parses outside any script, so the parse used to run with no timer
- * armed: 900 KB of `a and a and ...` took 16 s under a 0.1 s limit and
- * returned. validate() must PROPAGATE the limit error rather than report the
- * chunk as invalid: its filter only absorbs SyntaxError and SourceLimitError.
+ * The host parses outside any script, so the parse is timed by the limits in
+ * its own right. Without that timer, 900 KB of `a and a and ...` took 16 s under
+ * a 0.1 s limit and returned. validate() propagates the limit error rather than
+ * report the chunk as invalid: its filter only absorbs SyntaxError and
+ * SourceLimitError.
  *
  * No elapsed-time assertion; the harness timeout is the safety net.
  */

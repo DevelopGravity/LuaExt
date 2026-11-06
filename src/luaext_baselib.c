@@ -183,9 +183,9 @@ static int luaext_baselib_pcall(lua_State *L)
  * breach as an ordinary catchable error. `xpcall(f, function() return "oops" end)`
  * is the whole attack, and it is one line.
  *
- * The fix is not to run the handler and then rethrow: by then the substitution
- * has already happened. The handler is skipped entirely, and the error value is
- * returned exactly as it arrived.
+ * Running the handler and then rethrowing would be too late: by then the
+ * substitution has already happened. The handler is skipped entirely, and the
+ * error value is returned exactly as it arrived.
  *
  * A latched breach counts as a fatal even when the value in flight is not one:
  * a handler that ran after a breach would be script code running after a fatal.
@@ -194,8 +194,8 @@ static int luaext_baselib_pcall(lua_State *L)
  * message handler must be able to promise: it runs on a stack that has already
  * failed once.
  *
- * The one visible cost is a frame. `xpcall(f, debug.traceback)` now runs the
- * script's handler one C frame further out than upstream would, so a traceback
+ * The one visible cost is a frame. `xpcall(f, debug.traceback)` runs the
+ * script's handler one C frame further out than upstream does, so a traceback
  * taken inside it carries an extra "[C]" line. That is the price of deciding
  * fatality before the handler sees the value, and it is the right way round: a
  * cosmetic frame against a marker that can be laundered.
@@ -250,8 +250,9 @@ static int luaext_baselib_xpcall(lua_State *L)
  * see the line a script printed, not each of its fields and the tabs between
  * them as separate calls.
  *
- * luaL_tolstring is what upstream uses too, and it is what patch 0006 fixed: a
- * table prints as "table: (address hidden)" rather than as a heap address.
+ * luaL_tolstring is what upstream uses too. Patch 0006 hides the address it
+ * prints, so a table shows as "table: (address hidden)" rather than as a heap
+ * address.
  */
 static int luaext_baselib_print(lua_State *L)
 {
@@ -325,8 +326,8 @@ static int luaext_baselib_print(lua_State *L)
  * a property of the sandbox rather than of which libraries it happened to open.
  * A bare lua_newstate() already defaults the warning function to NULL -- the
  * stderr writer belongs to luaL_newstate(), which this extension never calls --
- * so this pins the property against gaining lauxlib's writer by any other
- * door rather than displacing a default that no longer exists. The interpreter
+ * so this pins the property against lauxlib's writer arriving by any other
+ * route, instead of relying on that default. The interpreter
  * does warn by itself: an error inside a __gc metamethod is reported exactly
  * this way, into whatever function stands here.
  *
@@ -703,11 +704,11 @@ static int luaext_baselib_load(lua_State *L)
 	 * IN PRACTICE IT HAS NOT BEEN REACHABLE. Every attempt to drive a parser-side
 	 * refusal produced a fatal MemoryLimitError instead, because the allocator's
 	 * refusal unwinds before load() can turn it into a return value.
-	 * tests/03-adversarial/pcall-cannot-catch-a-memory-breach.phpt now pins that
-	 * as its `load` case, so if a change to the error path ever does turn a limit
+	 * tests/03-adversarial/pcall-cannot-catch-a-memory-breach.phpt pins that as
+	 * its `load` case, so if a change to the error path ever turns a limit
 	 * breach back into a value here, it fails rather than going unnoticed. The
-	 * hazard is left described because the reasoning still holds; what changed is
-	 * that it is now guarded twice over.
+	 * hazard is described here because the reasoning holds; the phpt file is a
+	 * second guard against it.
 	 */
 	if (lua_gettop(L) == 2 && lua_isnil(L, 1) &&
 		(luaext_error_is_fatal(L, 2) || luaext_fatal_pending(L))) {

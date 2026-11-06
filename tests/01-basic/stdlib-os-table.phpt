@@ -13,7 +13,7 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 // loslib.c is not compiled, so this table has no upstream ancestor to filter --
-// every member is one we wrote or ported. The table's NAMES no longer vary
+// every member is one we wrote or ported. The table's NAMES do not vary
 // with capabilities: a withheld member is a gate stub that raises
 // FeatureNotGrantedError when called, so the question a preset answers is not
 // "what exists" but "what runs". Classified by calling, which is the only
@@ -97,7 +97,7 @@ var_dump($sandbox->eval(
 
 // The functions that reach outside the sandbox never arrive at all -- not even
 // as gates, because no capability could ever grant them. os.remove, os.rename
-// and os.getenv are deliberately NOT in this list any more: they exist as gate
+// and os.getenv are deliberately left out of this list: they exist as gate
 // stubs so a call can say which capability is missing.
 $absent = $sandbox->eval(<<<'LUA'
 	local names = {"execute", "exit", "tmpname", "setlocale"}

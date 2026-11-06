@@ -24,10 +24,11 @@ use DevelopGravity\LuaExt\Sandbox;
 //   HOLDING every handle, where growth must appear. One run says reuse works;
 //   the pair says the instrument works too.
 //
-// This used to create 200000 handles and assert an absolute byte ceiling. That
-// passed everywhere, including under valgrind -- it just took two minutes there
-// to demonstrate something two runs of 5000 demonstrate better, because the
-// claim is about the SHAPE of the growth rather than its size.
+// The claim is about the SHAPE of the growth rather than its size, so the
+// checks below compare two runs of HANDLES handles with a run that holds them
+// all at once. An
+// absolute byte ceiling would need 200000 handles and minutes under valgrind to
+// show the same thing.
 const HANDLES = 5000;
 
 $sandbox = new Sandbox();

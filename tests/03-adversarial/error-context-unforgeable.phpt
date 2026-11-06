@@ -19,9 +19,9 @@ use DevelopGravity\LuaExt\Exception\RuntimeError;
 // name: writing the obvious names from outside creates unrelated dynamic
 // properties and changes nothing. Declared, not hand-mangled dynamic keys,
 // because the engine's access control short-circuits to success for a
-// dynamic property whose name starts with NUL -- the old scheme let
-// get_object_vars() from ANY scope read the trace and the live sandbox out
-// of a thrown exception.
+// dynamic property whose name starts with NUL. A dynamic key of that shape
+// would let get_object_vars() from ANY scope read the trace and the live
+// sandbox out of a thrown exception.
 
 function report(string $label, LuaThrowable $error): void
 {

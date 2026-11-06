@@ -12,8 +12,8 @@ use DevelopGravity\LuaExt\LuaOperator;
 use DevelopGravity\LuaExt\Operator;
 use DevelopGravity\LuaExt\Sandbox;
 
-// The gate was landed on the callable boundary; every proxy dispatch site
-// routes through the same core, and this pins that none of them bypasses it.
+// The gate sits on the callable boundary; every proxy dispatch site must pass
+// through the same core, and this pins that none of them bypasses it.
 final class Meter
 {
 	#[LuaMethod]

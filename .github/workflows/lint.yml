@@ -144,9 +144,8 @@ jobs:
   # -------------------------------------------------------------------
   # Generated-artifact drift: anything checked in that's derived from a
   # pinned upstream source must match what re-deriving it produces.
-  # vendor-lua.sh and audit-stdlib.php belong to other workstreams (Wave 1
-  # vendoring, Phase 3 library policy) and are tolerated as "not landed
-  # yet" so this workflow doesn't fail on day one of an empty repo.
+  # tools/check-generated.sh runs every such check and fails when a check
+  # tool is missing, so a gate that cannot run never reports as passed.
   # -------------------------------------------------------------------
   drift-checks:
     name: Generated-artifact drift checks
@@ -198,9 +197,8 @@ jobs:
           set -euo pipefail
           php tools/check-docs-api.php
 
-      # The playground drifted the very first time a new Limits field shipped
-      # (billHostTime), and the miss surfaced as a user report. Same stub
-      # source of truth, same job.
+      # The playground must cover every config field the stubs declare, so the
+      # stub source of truth is checked here, in the same job.
       - name: Playground covers the config surface
         run: |
           set -euo pipefail
@@ -250,9 +248,7 @@ jobs:
         run: |
           # Derived from needs.* rather than an explicit list, so adding a job
           # to `needs:` above is enough to make it required. Naming each one
-          # again here is how a job silently stops being checked -- exactly
-          # what happened once already, when a documentation check was added to
-          # `needs:` but not to the list, and its failures reported green.
+          # again here is how a job silently stops being checked.
           echo '${{ toJSON(needs) }}'
 
           if ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}; then

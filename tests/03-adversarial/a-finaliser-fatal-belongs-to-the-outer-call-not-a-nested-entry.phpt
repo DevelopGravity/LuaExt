@@ -70,11 +70,12 @@ final class ReenteringFileSystem implements FileSystem
 /*
  * A host callback that runs a nested eval()/compile() in try/catch is an ordinary
  * "render a sub-template" shape. The outer script holds a finaliser that probes a
- * withheld feature. Before the fix the nested entry released the finaliser, its
- * FeatureNotGrantedError latched on the nested call's scope and was delivered to
- * (and swallowed by) the host's catch, so the outer call returned normally having
- * learned the capability is withheld. Finalisers now wait until the callback has
- * returned into the outer window, where the fatal belongs to the outer call.
+ * withheld feature. If the nested entry released the finaliser, its
+ * FeatureNotGrantedError would latch on the nested call's scope and be delivered
+ * to (and swallowed by) the host's catch, so the outer call would return normally
+ * having learned the capability is withheld. Finalisers must wait until the
+ * callback has returned into the outer window, where the fatal belongs to the
+ * outer call.
  */
 foreach (['eval', 'compile'] as $entry) {
 	$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(

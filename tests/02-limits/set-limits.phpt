@@ -11,12 +11,9 @@ use DevelopGravity\LuaExt\Exception\ConfigurationError;
 use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 
-// There were three setters here once -- setMemoryLimit, setCpuLimit and
-// setWallClockLimit -- and between them they reached three of the fourteen
-// limits a Limits object carries. The other eleven were read live off the policy
-// the whole time, so they were always changeable and simply had no door.
-//
-// Now there is one door, taking the same object the constructor takes.
+// Sandbox::setLimits() is the single entry point for changing limits. It takes the
+// same Limits object the constructor takes, so every limit that object carries can
+// be changed through it, under the same validation.
 
 $sandbox = new Sandbox();
 
@@ -37,15 +34,14 @@ printf(
 $sandbox->setLimits($defaults->with(memoryBytes: 64 * 1024 * 1024));
 var_dump($sandbox->stats()->memoryBytes === $usage);
 
-// Null lifts it. So does 0 -- which the old setter refused, for no reason a
-// caller could have discovered: the constructor accepted the same 0 and read it
-// the same way. One number, one meaning, whichever door it comes through.
+// Null lifts it. So does 0, which the constructor reads the same way: setLimits()
+// shares the constructor's rules, so one number has one meaning.
 $sandbox->setLimits($defaults->with(memoryBytes: null));
 var_dump($sandbox->limits()->memoryBytes === null);
 $sandbox->setLimits($defaults->with(memoryBytes: 0));
 var_dump($sandbox->limits()->memoryBytes === null);
 
-// A field the old API could not reach at all, changed and read back.
+// maxCallDepth and maxCachedChunks, changed and read back.
 $sandbox->setLimits($defaults->with(maxCallDepth: 7, maxCachedChunks: 3));
 printf(
 	"reachable now: callDepth=%d cachedChunks=%d\n",

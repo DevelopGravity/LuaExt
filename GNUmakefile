@@ -11,11 +11,11 @@
 #          find . -name \*.lo -o -name \*.o -o -name \*.dep | xargs rm -f
 #
 #      from the repository root, with no idea that .gitignore exists. It walks
-#      into .tools/, .venv/, a worktree, anything parked in the tree -- and it
-#      deleted a 300 MB php-src build here once. Makefile.global is a file the
-#      PHP installation owns, it offers no clean-local hook, and editing the
-#      generated ./Makefile does not survive the next ./configure. Shadowing the
-#      target is the only durable fix.
+#      into .tools/, .venv/, a worktree and anything else parked in the tree,
+#      deleting the object files of a full php-src build kept there too.
+#      Makefile.global is a file the PHP installation owns, it offers no
+#      clean-local hook, and editing the generated ./Makefile does not survive
+#      the next ./configure. Shadowing the target is the only durable fix.
 #
 # The generated Makefile is still there and still authoritative for the build
 # itself; every target below that needs it calls it with an explicit -f Makefile.
@@ -28,18 +28,17 @@
 include Makefile.dev
 
 # EVERYTHING NOT NAMED IN Makefile.dev MUST STILL REACH THE GENERATED MAKEFILE,
-# and this rule is not a convenience -- it is a bug fix.
+# and this rule is required, not a convenience.
 #
-# Shadowing was meant to override ONE target. What it actually did was hide every
-# target php-src generates, `install` among them, and a bare `make install` is
-# precisely what PIE runs after ./configure. Installing the extension from the
-# published package therefore failed with
+# Shadowing overrides ONE target, but a rule set that names only Makefile.dev's
+# targets hides every target php-src generates, `install` among them. A bare
+# `make install` is precisely what PIE runs after ./configure, and without this
+# rule it stops with
 #
 #     make: *** No rule to make target `install'.  Stop.
 #
-# on a Makefile that had an install target the whole time. `make` itself worked,
-# which is what let it ship: Makefile.dev sets .DEFAULT_GOAL and forwards the
-# build, so only the second half of the install broke.
+# even though the generated Makefile defines that target. Makefile.dev sets
+# .DEFAULT_GOAL and forwards the build, so a bare `make` still works.
 #
 # .DEFAULT catches any target no rule here defines and forwards it unchanged.
 # That keeps the override list exactly as long as Makefile.dev's target list and

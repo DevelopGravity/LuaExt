@@ -8,8 +8,7 @@ luaext
 // assertion below runs an unbounded loop to prove the CPU limit stops it. On a
 // build where features() says the limit cannot be enforced at all, running an
 // infinite loop to demonstrate that it is not enforced is pure waste -- and the
-// harness would have to time each one out. The build that reports Unsupported
-// is covered by tests/02-limits/hook-count-zero-voids-limits.phpt instead.
+// harness would have to time each one out.
 use DevelopGravity\LuaExt\LimitSupport;
 use DevelopGravity\LuaExt\Sandbox;
 

@@ -20,13 +20,15 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// A charged path box was left on the stack under a catchable raise, and only the
-// box's own finaliser returns its charge -- which an emergency collection never
-// runs. About 7.7 KB per refused call stayed on the ledger until a full
-// collection. The collector is stopped here so only an explicit release can
-// return the charge; the ledger may grow by the Lua heap (a few hundred bytes a
-// call), never by the path box. (A refused require also builds a chunk name
-// and an error text of path size in the Lua heap, so its allowance is wider.)
+// The charged path box is released before a catchable raise, so the ledger is
+// not left holding it. Only the box's own finaliser would otherwise return its
+// charge, and an emergency collection never runs that finaliser: without the
+// explicit release, each refused call keeps about 7.7 KB on the ledger until a
+// full collection. The collector is stopped here so only that explicit release
+// can return the charge; the ledger may grow by the Lua heap (a few hundred
+// bytes a call), never by the path box. (A refused require also builds a chunk
+// name and an error text of path size in the Lua heap, so its allowance is
+// wider.)
 $segment = str_repeat('a', 150);
 $directory = '/' . implode('/', array_fill(0, 40, $segment));
 
@@ -113,7 +115,8 @@ run('require-too-long', <<<'LUA'
 	return refused .. (growth < 100 * 2000 and " flat" or " grew " .. growth)
 LUA, [$directory . '/m.lua' => 'return ' . str_repeat('1', 9000)], 8500);
 
-// io.lines checked its format count after the path box was charged.
+// io.lines checks its format count before the path box is charged, so a refused
+// format count leaves no charge behind.
 run('lines-too-many-formats', <<<'LUA'
 	collectgarbage("stop")
 	local path = directory .. "/a"

@@ -43,7 +43,7 @@ try {
 
 // Detection must not leave the array marked as recursive behind it: PHP's own
 // recursion protection lives on the same structure, and a stale flag would
-// make print_r report a cycle that is no longer there.
+// make print_r report a cycle that is not there.
 print_r($direct['name']);
 echo "\n";
 var_dump(json_encode(['level' => $outer['level'], 'down' => $outer['down']['level']]));

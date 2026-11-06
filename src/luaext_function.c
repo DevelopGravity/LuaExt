@@ -433,9 +433,9 @@ ZEND_METHOD(DevelopGravity_LuaExt_LuaFunction, dump)
 	 * Always sealed, in whichever way the sandbox is configured for -- an
 	 * unkeyed checksum by default, an HMAC when the host supplied a key.
 	 *
-	 * Producing bytecode was never the dangerous half, so there is no gate on
-	 * this path. Sealing unconditionally is what makes a dump loadable again
-	 * without an operator opening luaext.allow_raw_bytecode: what comes back
+	 * Producing bytecode is not the dangerous half, so there is no gate on
+	 * this path. Sealing unconditionally is what makes a dump loadable without
+	 * an operator opening luaext.allow_raw_bytecode: what comes back
 	 * can be vouched for, so it does not need the escape hatch meant for blobs
 	 * that cannot.
 	 */

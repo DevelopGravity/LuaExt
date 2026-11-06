@@ -26,9 +26,9 @@
 # script generates in stubs/ and then copies each "*_arginfo.h" into src/
 # under the same basename.
 #
-# The repo settled on two stubs -- luaext.stub.php for the API and
-# luaext_exceptions.stub.php for the error hierarchy -- so two arginfo
-# headers land in src/.
+# Two stubs are maintained: luaext.stub.php for the API and
+# luaext_exceptions.stub.php for the error hierarchy, so two arginfo headers
+# land in src/.
 #
 # stubs/ is also the root of the published stub package. release.yml runs
 # `git subtree split --prefix=stubs` and pushes the result to

@@ -15,7 +15,8 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // write() is a crossing into PHP, and eval() is not refused mid-call, so the
 // backend can close (or write) the very handle whose buffer it was just handed.
-// Flush and close used to read that handle again afterwards: a use after free.
+// Flush and close read that handle again afterwards, so each must recheck it
+// first: reading a handle the backend has already freed is a use after free.
 final class ReenteringFileSystem implements FileSystem
 {
 	public ?Sandbox $sandbox = null;

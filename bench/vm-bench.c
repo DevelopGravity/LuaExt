@@ -153,14 +153,15 @@ static const benchmark benchmarks[] = {
 #if LUAEXT_BENCH_HOOK
 
 /*
- * The mechanism this design REPLACED, kept so the cost of it stays quotable.
+ * The comparison baseline: the cost of checking the interrupt flag from a
+ * LUA_MASKCOUNT hook instead of from the patched VM.
  *
- * A LUA_MASKCOUNT hook whose body does what ours did: read the interrupt flag
- * and return. The body is almost free -- and that is the point. The expense is
- * not here at all. Any non-zero 'hookmask' forces 'ci->u.l.trap', and a set
- * trap makes 'vmfetch' call 'luaG_traceexec' on EVERY instruction, which is
- * why raising the count barely helps: the count throttles this function, not
- * the per-instruction call that reaches it.
+ * The hook body reads the interrupt flag and returns. It is almost free, and
+ * that is the point: the expense is not here at all. Any non-zero 'hookmask'
+ * forces 'ci->u.l.trap', and a set trap makes 'vmfetch' call
+ * 'luaG_traceexec' on EVERY instruction, which is why raising the count barely
+ * helps: the count throttles this function, not the per-instruction call that
+ * reaches it.
  */
 static void bench_count_hook(lua_State *L, lua_Debug *ar)
 {

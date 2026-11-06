@@ -86,8 +86,8 @@ for ($iteration = 0; $iteration < 8; $iteration++) {
 	$sandbox->setLimits($original);
 }
 
-// Eight stranded replies would be eight megabytes; a fixed build holds the
-// request arena flat to within noise.
+// Each refused reply is released. Stranded replies would add up to eight
+// megabytes here; the request arena stays flat to within noise.
 var_dump(memory_get_usage() - $before < 2 * 1048576);
 
 $sandbox->close();

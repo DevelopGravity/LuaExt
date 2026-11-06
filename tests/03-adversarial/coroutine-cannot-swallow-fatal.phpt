@@ -9,7 +9,7 @@ luaext
 // build where features() says the limit cannot be enforced at all, running an
 // infinite loop to demonstrate that it is not enforced is pure waste -- and the
 // harness would have to time each one out. The build that reports Unsupported
-// is covered by tests/02-limits/hook-count-zero-voids-limits.phpt instead.
+// is covered by the feature-report tests in tests/02-limits instead.
 use DevelopGravity\LuaExt\LimitSupport;
 use DevelopGravity\LuaExt\Sandbox;
 
@@ -36,7 +36,7 @@ use DevelopGravity\LuaExt\SandboxConfig;
  * Both need the sandbox's own coroutine wrapper, which caps live coroutines and
  * refuses to let resume swallow a fatal. Upstream's luaopen_coroutine does
  * neither, which is why LUAEXT_LIB_CORO stays clear even for a trusted sandbox
- * and why these two cannot pass until the wrapper lands.
+ * and why these two cannot pass until that wrapper is in place.
  *
  * They are here rather than in fatal-error-uncatchable.phpt because that test
  * is the one that says "no Lua construct can swallow this" for the constructs

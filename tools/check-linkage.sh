@@ -10,9 +10,9 @@
 # translation unit becomes a jump through a null stub.
 #
 # The result is a module that compiles cleanly, loads cleanly, reports its
-# version cleanly, and segfaults the moment one of those functions is called --
-# which cost an hour of bisecting a crash that looked like memory corruption in
-# code that was never actually compiled.
+# version cleanly, and segfaults the moment one of those functions is called.
+# A crash of that shape looks like memory corruption, but the code behind it
+# was never compiled at all, so the missing symbol has to fail the build here.
 #
 # An undefined luaext_* symbol is never legitimate: every one of them is defined
 # in this extension. Symbols from PHP, Lua's vendored tree and libc are resolved

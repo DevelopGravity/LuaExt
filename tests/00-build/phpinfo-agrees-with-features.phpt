@@ -9,14 +9,11 @@ declare(strict_types=1);
 
 use DevelopGravity\LuaExt\Sandbox;
 
-// phpinfo() is where someone deploying this looks first, and it spent the whole
-// project reporting "CPU limit enforcement: not implemented yet" -- long after
-// the limit was real and the suite was asserting it. Nothing noticed, because
-// nothing compared the two.
-//
-// Both now read luaext_limit_support_name() over the same probes. This is the
-// check that keeps it that way: it fails if the strings drift, whichever side
-// moves, and it fails on a platform where the probes disagree with themselves.
+// phpinfo() is where someone deploying this looks first, so its enforcement
+// rows must match what the limits actually do. Both phpinfo() and features()
+// read luaext_limit_support_name() over the same probes. This check keeps them
+// in step: it fails if the strings drift, whichever side moves, and it fails on
+// a platform where the probes disagree with themselves.
 
 ob_start();
 phpinfo(INFO_MODULES);
@@ -50,7 +47,7 @@ printf("wall agrees:       %s\n", var_export($wall === $features['wallClockLimit
 // phpinfo() rather than by grepping php.ini.
 printf("bytecode row:      %s\n", var_export($row('Unsealed bytecode'), true));
 
-// The specific string this test was written to make unrepeatable.
+// No enforcement row may fall back to the "not implemented yet" placeholder.
 printf("no stale claim:    %s\n", var_export(!str_contains($info, 'not implemented yet'), true));
 
 // And the value is one of the three the enum actually has, rather than whatever

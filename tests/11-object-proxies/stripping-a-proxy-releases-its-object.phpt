@@ -27,9 +27,9 @@ final class Held
 
 // A userdata is finalised through the metatable it wears at collection time,
 // so stripping a proxy's metatable under debugMutate detaches the __gc its
-// PHP reference rides on -- the object used to leak for the whole request.
-// The strip itself must settle the payload: reference deferred, live count
-// down, destructor at the next boundary drain.
+// PHP reference rides on. The strip itself must settle the payload instead:
+// reference deferred, live count down, destructor at the next boundary drain.
+// Otherwise the object leaks for the whole request.
 $mutate = new Sandbox(new SandboxConfig(
 	capabilities: new Capabilities(debugMutate: true),
 ));
@@ -43,8 +43,8 @@ var_dump($mutate->stats()->liveObjectProxies);
 var_dump(Held::$destroyed);
 var_dump($mutate->stats()->liveObjectProxies);
 
-// The stripped shell is inert: still a userdata the script may hold, no
-// longer one of ours.
+// The stripped shell is inert: still a userdata the script may hold, but
+// not one of ours.
 var_dump($mutate->eval('return type(s)')[0]);
 
 $mutate->close();

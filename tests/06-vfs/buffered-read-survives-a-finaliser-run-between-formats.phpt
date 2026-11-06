@@ -19,8 +19,9 @@ use DevelopGravity\LuaExt\VfsQuota;
 
 // Each format pushes a long Lua string, which may run a collection, and a
 // collection runs script finalisers in the middle of the multi-format read.
-// One that closes the file releases its buffer; the next line format used to
-// slice it as NULL.
+// One that closes the file releases its buffer, so every format re-checks the
+// handle before it touches the buffer, and a closed handle raises a catchable
+// error rather than slicing NULL.
 final class TwoHundredLines implements FileSystem
 {
 	public function exists(string $path): bool { return true; }

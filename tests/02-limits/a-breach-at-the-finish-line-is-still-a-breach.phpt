@@ -16,20 +16,19 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // thread wakes at the deadline and sets the sticky flag; the flag is read at
 // interpreter back edges and at the call boundaries. A script that crosses its
 // deadline just before returning can be back in PHP before the thread's next
-// wakeup -- and the return boundary used to read ONLY the flag, then disarm
-// the slot, so the late wakeup found nothing to service and a measured breach
-// reported success.
+// wakeup. The return boundary therefore samples the deadline itself, so a late
+// wakeup cannot leave a measured breach looking like success.
 //
 // This arranges that race on purpose: the overshoot happens inside a PHP
 // callback, where no back edge runs, and the return path is a straight line of
 // Lua with no back edge either. The only things standing between a breach and
-// a clean return are the two boundary checks -- which now sample the deadline
-// directly instead of trusting the thread to have won.
+// a clean return are the two boundary checks, which sample the deadline
+// directly rather than trusting the thread to have won.
 //
 // One iteration is a coin flip on thread scheduling, so it runs a hundred:
 // with the boundary sampling every one reports the breach, deterministically.
-// Without it, an idle development machine escaped 60 of 200 -- the chance of
-// an unfixed build passing a hundred straight is (~0.7)^100.
+// Without the boundary sample, an idle development machine escaped 60 of 200 --
+// so an unsampled build passes a hundred straight with probability (~0.7)^100.
 
 $escapes = 0;
 $caught = 0;

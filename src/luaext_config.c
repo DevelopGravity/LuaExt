@@ -251,10 +251,6 @@ static uint32_t luaext_config_open_libs(uint32_t caps)
 	 * a full coroutine table and Sandbox::features() reports the capability as
 	 * granted. This bitset says which UPSTREAM openers to run, and the answer for
 	 * coroutines is none of them.
-	 *
-	 * (This comment used to say a sandbox had no coroutine table at all and that
-	 * features() reported the capability unimplemented. Both were true before the
-	 * wrapper landed and neither has been true for several waves.)
 	 */
 
 	/*
@@ -567,8 +563,8 @@ static bool luaext_config_vfs_quota(zend_object *quota, luaext_vfs_quota *out)
  * limit state through different doors and describe it differently -- raw
  * configuration zvals on one side, a parsed luaext_limits and resolved
  * capability bits on the other -- so what they share is the decision and the
- * message rather than the inputs. setLimits() used to skip the check entirely,
- * which let a host reach by the second door a configuration the first refuses.
+ * message rather than the inputs. setLimits() must run the same check too:
+ * without it, the second door would accept a configuration the first refuses.
  */
 bool luaext_config_refuse_hooks_with_limits(bool debug_hooks, bool has_cpu_limit,
 											bool has_wall_limit)

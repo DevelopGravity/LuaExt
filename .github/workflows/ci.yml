@@ -29,10 +29,10 @@ jobs:
   # Main build/test matrix: phpize && ./configure && make && make test
   # ---------------------------------------------------------------------
   # Linux and macOS are SEPARATE first-layer jobs, calling the same reusable
-  # workflow. They used to be one matrix, and that made every dependent hostage
-  # to the flakiest platform: GitHub cannot depend on part of a matrix, so a
-  # single macOS leg failing failed the whole job and SKIPPED Windows, the
-  # sanitizers and the PIE install. Windows had never once compiled as a result.
+  # workflow. GitHub cannot make a dependent job wait on part of a matrix, so
+  # each platform gets its own job: a macOS leg failing fails only the macOS
+  # job, and does not skip Windows, the sanitizers or the PIE install, which
+  # all depend on the Linux build or on nothing at all.
   #
   # Split, a macOS failure costs macOS.
   build:
@@ -64,13 +64,11 @@ jobs:
   # there from a tagged release, so it cannot be exercised before one exists.
   # release.yml covers that path.
   # ---------------------------------------------------------------------
-  # Split by platform for the same reason `build` and `build-macos` are, and to
-  # fix the bug that split did not reach: this was one job with a four-runner
-  # matrix and `needs: build`, where `build` is the LINUX caller. The macOS legs
-  # hung off the Linux build and ran even when the macOS build had failed --
-  # install-testing a platform that had just failed to compile.
+  # Split by platform for the same reason `build` and `build-macos` are: each
+  # caller depends only on the build of its own platform, so an install test
+  # never runs against a platform that failed to compile.
   #
-  # `needs: [build, build-macos]` would fix the gating and reintroduce the
+  # `needs: [build, build-macos]` would gate on both builds and reintroduce the
   # hostage problem, so each caller depends on its own platform instead.
   pie-install:
     name: PIE Linux
@@ -142,9 +140,9 @@ jobs:
             # both for php-src and for the extension below.
             php_src_configure_extra: 'CC=clang CXX=clang++ CFLAGS="-fsanitize=thread" CXXFLAGS="-fsanitize=thread" LDFLAGS="-fsanitize=thread"'
             extension_cc: 'clang'
-            # The watchdog thread is the prime TSan target; scope the (expensive,
-            # clang+TSan-built-PHP) run to tests/02-limits/ per the project plan
-            # rather than the full suite.
+            # The watchdog thread is the prime TSan target, so this leg runs only
+            # tests/02-limits/ rather than the full suite: a clang+TSan-built PHP
+            # is expensive to run. The other sanitizer legs run the full suite.
             test_scope: 'tests/02-limits'
           # Same build as asan-ubsan, run through run-tests.php's --asan mode,
           # which turns PHP's request allocator OFF. ZendMM sub-divides request
@@ -251,9 +249,9 @@ jobs:
 
       - name: make test
         working-directory: luaext
-        # A scoped run falls back to the full suite while the scoped directory
-        # does not exist yet; pointing run-tests at a missing path would fail
-        # this required gate on every PR until that test phase lands.
+        # A scoped run falls back to the full suite when the scoped directory is
+        # absent; pointing run-tests at a missing path would fail this required
+        # gate on every PR.
         env:
           REPORT_EXIT_STATUS: '1'
           NO_INTERACTION: '1'
@@ -305,12 +303,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-asan removed. It linked an ASan-instrumented extension
-          # against a stock, non-instrumented PHP, so the module could not
-          # load at all and all 47 tests failed on every run -- a permanently
-          # red job that teaches people to ignore red. Real sanitizer coverage
-          # lives in sanitize-linux, which now runs on arm64 as well as x64
-          # and builds php-src with matching instrumentation.
+          # There is no macOS ASan leg. An ASan-instrumented extension linked
+          # against a stock, non-instrumented PHP cannot load, so every test
+          # fails, and a permanently red job teaches people to ignore red. Real
+          # sanitizer coverage lives in sanitize-linux, which runs on x64 and
+          # arm64 and builds php-src with matching instrumentation.
           - name: valgrind
             os: ubuntu-latest
     steps:
@@ -353,8 +350,8 @@ jobs:
           # Read by tests/02-limits/pause-resume-matrix.phpt's --SKIPIF--, which
           # explains itself there. Short version: memcheck's instrumented
           # execution decouples wall time from the thread CPU clock, so every row
-          # that has to accumulate CPU reported "no/short" -- the one failure this
-          # leg has ever produced, against 0 leaks found.
+          # that has to accumulate CPU reports "no/short". This leg's signal is
+          # memory errors, not timing.
           LUAEXT_SKIP_TIMING_TESTS: '1'
 
       - name: Upload logs
@@ -377,34 +374,34 @@ jobs:
   # ---------------------------------------------------------------------
   windows:
     name: Windows (PR validation)
-    # NO needs:. This is the whole point of the split above -- the DLL had never
-    # compiled once, because it was skipped every time an unrelated platform
-    # failed first. It builds from a checkout, so it depends on nothing here.
+    # NO needs:. This is the whole point of the split above: an unrelated
+    # platform's failure must not skip this job. It builds from a checkout, so
+    # it depends on nothing here.
     uses: ./.github/workflows/windows-build.yml
     with:
       php-version-list: '8.5'
       arch-list: 'x64'
       ts-list: 'nts, ts'
-      # The DLL compiles now, so Windows finally runs something -- but only
-      # tests/10-lua/, and the scope is the point.
+      # The Windows DLL is built here and runs only tests/10-lua/; the scope is
+      # the point.
       #
       # That directory is platform-neutral BY CONSTRUCTION: it asserts what Lua
       # computes, never how long anything takes, and every string.pack check
       # names an explicit width and byte order rather than inheriting the
-      # machine's. So it is the one part of the suite that can be expected to
-      # pass here on the first run, and a failure in it means a real difference
-      # between this build and the others rather than a property of the runner.
+      # machine's. So it is the one part of the suite expected to pass unguarded
+      # on this runner, and a failure in it means a real difference between this
+      # build and the others rather than a property of the runner.
       #
-      # The rest stays out for now. A release build did run the whole suite
-      # here once, which is the real output that guesswork was waiting on:
-      # 158 of 162 passed, and exactly four did not --
+      # The rest stays out. A release build of the whole suite, run once on this
+      # runner, passed 158 of 162 tests; the four that did not are
+      # timing-sensitive, with these causes:
       #
       #   02-limits/cpu-limit-not-refunded, 02-limits/usage-accounting
-      #     the ~15.6 ms scheduler tick, as predicted
+      #     the ~15.6 ms scheduler tick
       #   03-adversarial/os-env-allow-list-bound
       #     a different environment, not a different sandbox
       #   03-adversarial/host-exit-is-not-cancelled-by-the-sandbox
-      #     exit handling, and the one worth actually investigating
+      #     exit handling
       #
       # Widening this means guarding those four, not the suite.
       run-tests: true
@@ -423,9 +420,7 @@ jobs:
         run: |
           # Derived from needs.* rather than an explicit list, so adding a job
           # to `needs:` above is enough to make it required. Naming each one
-          # again here is how a job silently stops being checked -- exactly
-          # what happened once already, when a documentation check was added to
-          # `needs:` but not to the list, and its failures reported green.
+          # again here is how a job silently stops being checked.
           echo '${{ toJSON(needs) }}'
 
           if ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}; then

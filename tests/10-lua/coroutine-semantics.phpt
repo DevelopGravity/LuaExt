@@ -101,11 +101,11 @@ conformance(<<<'LUA'
 	row('resume dead again', coroutine.resume(dead))
 
 	-- RESUMING ITSELF. The refusal must arrive as `false, message` like every
-	-- other refusal -- and it did not, until this file was written: resume moved
-	-- the error across with lua_xmove, which is a no-op when the source and
-	-- destination are the same stack, so the false landed on top of the message
-	-- and the pair came back reversed. Only reachable when a coroutine resumes
-	-- itself, which is why nothing else caught it.
+	-- other refusal. Self-resume is the one path where the source and
+	-- destination are the same stack: lua_xmove is a no-op there, so moving
+	-- the error across must not rely on it, or the false lands on top of the
+	-- message and the pair comes back reversed. Only reachable when a
+	-- coroutine resumes itself, so no other case in this file covers it.
 	local selfresume
 	selfresume = coroutine.create(function ()
 		local ok, err = coroutine.resume(selfresume)

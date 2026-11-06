@@ -37,10 +37,9 @@ $sandbox->close();
 // past the ceiling. The Lua string itself fits; three copies of it in the
 // output buffer do not.
 //
-// The refusal is a MEMORY error, and this line used to expect OutputLimitError:
-// outputBytes is 0 here -- unbounded -- so "written all the output it is
-// allowed" was never the truth about this refusal. What ran out is the memory
-// budget, and the error now says so.
+// The refusal is a MEMORY error. outputBytes is 0 here -- unbounded -- so
+// memoryBytes is the only budget that can refuse the write, and the error
+// names it as such.
 $tight = new Sandbox(new SandboxConfig(limits: new Limits(
 	memoryBytes: 700000,
 	outputBytes: 0,

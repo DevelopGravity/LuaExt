@@ -17,9 +17,9 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// The payload used to be copied and charged before the range check ran, so a
-// 2 MB write refused for exceeding maxFileBytes raised a fatal MemoryLimitError
-// under a 3 MiB budget instead of the VfsError a script can pcall.
+// The range check runs before the payload is copied or charged, so a 2 MB write
+// refused for exceeding maxFileBytes raises a VfsError a script can pcall, even
+// under a 3 MiB budget that could not hold the payload's copy.
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true),
 	filesystem: new RangedMemoryFileSystem(),

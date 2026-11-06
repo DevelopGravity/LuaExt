@@ -9,7 +9,7 @@ luaext
 // build where features() says the limit cannot be enforced at all, running an
 // infinite loop to demonstrate that it is not enforced is pure waste -- and the
 // harness would have to time each one out. The build that reports Unsupported
-// is covered by tests/02-limits/hook-count-zero-voids-limits.phpt instead.
+// is covered by the feature-report tests in tests/02-limits instead.
 use DevelopGravity\LuaExt\LimitSupport;
 use DevelopGravity\LuaExt\Sandbox;
 
@@ -60,9 +60,9 @@ function bounded(): Sandbox
 		limits: (new Limits())->with(
 			cpuSeconds: CPU_SECONDS,
 			// A backstop an order of magnitude above the CPU limit. If the
-			// finaliser ever becomes unstoppable again this fails in half a
-			// second with the wrong exception class rather than hanging CI
-			// forever, which is how it used to fail.
+			// finaliser ever becomes unstoppable again, this fails in half a
+			// second with the wrong exception class. Without the backstop,
+			// that hangs CI forever.
 			wallClockSeconds: WALL_BACKSTOP_SECONDS,
 		),
 	));
@@ -165,8 +165,8 @@ var_dump($survivor->stats()->memoryBytes > 0);
 
 // Closes cleanly, and in bounded time. Teardown deliberately runs with the
 // interrupt RAISED: lua_close() runs every pending finaliser with nothing left
-// measuring anything, so leaving the flag down here is what used to make close()
-// hang forever on exactly the objects this test creates.
+// measuring anything, so leaving the flag down here would make close() hang
+// forever on exactly the objects this test creates.
 $survivor->close();
 var_dump($survivor->isClosed());
 

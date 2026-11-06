@@ -19,10 +19,10 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // failure path instead, which releases both", and every other failure in that
 // function does exactly that by way of the `failed:` label.
 //
-// The interrupt check did not. It returned directly, handing its caller a live
-// half-built array on a `false` return -- and both callers are written to the
-// contract that a false return has nothing left to release. The inner array
-// was dropped on the floor.
+// The interrupt check must unwind through the `failed:` label like the others.
+// Returning directly hands its caller a live half-built array on a `false`
+// return, and both callers are written to the contract that a false return has
+// nothing left to release, so the inner array is dropped on the floor.
 //
 // Reproducing it needs the flag PENDING but NOT YET DELIVERED when the walk
 // starts, which sounds like a race with the watchdog thread and is not:
@@ -39,9 +39,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // The table is nested because the leak is the INNER array: the outer one is
 // released by the caller either way, and only the inner is orphaned.
 //
-// Verified to catch it: against the unfixed build this reports ~401 KB of
-// growth over 20 runs, ~20 KB per run, which is the 1022 entries the inner
-// walk had converted when the check fired.
+// Without the release on the interrupt path, this reports ~401 KB of growth
+// over 20 runs, ~20 KB per run, which is the 1022 entries the inner walk had
+// converted when the check fired.
 
 final class TrippingFileSystem implements FileSystem
 {

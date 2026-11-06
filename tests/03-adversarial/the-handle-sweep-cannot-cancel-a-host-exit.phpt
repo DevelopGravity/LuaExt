@@ -8,11 +8,11 @@ luaext
 declare(strict_types=1);
 
 // host-exit-is-not-cancelled-by-the-sandbox.phpt pins the plain path. This one
-// arms the trap that used to re-break it: the end-of-call handle sweep flushes
-// dirty handles and clears whatever exception the flush raised -- and it used
-// to clear an exception that was ALREADY PENDING when it started, including
-// exit()'s unwind sentinel. A host that exits with unflushed writes must still
-// exit; the flush is forfeited, not the exit.
+// arms the trap a handle sweep could fall into: the end-of-call sweep flushes
+// dirty handles and clears whatever exception the flush raised. It clears only
+// that exception, never one ALREADY PENDING when it starts, including exit()'s
+// unwind sentinel. A host that exits with unflushed writes must still exit; the
+// flush is forfeited, not the exit.
 
 $inc = realpath(__DIR__ . '/../06-vfs/memory-filesystem.inc');
 

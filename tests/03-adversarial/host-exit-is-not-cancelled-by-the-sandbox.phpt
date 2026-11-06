@@ -16,14 +16,12 @@ use DevelopGravity\LuaExt\Sandbox;
 // zend_create_unwind_exit() -- an object that implements nothing, whose only job
 // is to unwind the VM.
 //
-// This extension treated any pending exception as a host exception: it retained
-// the object on the Lua error value, called zend_clear_exception(), and re-threw
-// it on the way out. Two things went wrong, and the second is the serious one:
-//
-//   1. The re-throw reported "Cannot throw objects that do not implement
-//      Throwable", which is nonsense and was ours.
-//   2. zend_clear_exception() CANCELLED THE EXIT. A host that called exit()
-//      did not exit, and the exit status was lost with it.
+// The sandbox passes a pending unwind or graceful exit through untouched. It is
+// not a host exception, so it is never retained on the Lua error value and never
+// cleared. Clearing it would cancel the exit, and re-throwing it would fail,
+// because the sentinel is not a Throwable: PHP reports "Cannot throw objects that
+// do not implement Throwable". A host that calls exit() must exit, and its exit
+// status must survive the sandbox.
 //
 // The status is what this test really pins. A message can be argued about; an
 // exit code of 3 either survives the sandbox or it does not.

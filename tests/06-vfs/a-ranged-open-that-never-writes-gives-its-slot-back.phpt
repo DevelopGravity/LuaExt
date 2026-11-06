@@ -15,10 +15,11 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// The slot a ranged open of a missing file takes used to stay taken when the
-// handle closed without writing, so with the count at cap-1 every such open
-// pushed it to the cap and the next one walked the whole namespace again --
-// uncharged. (The one walk is the first count.) Two hundred ghost opens made about 129 backend calls each.
+// A ranged open of a missing file takes a slot, and the handle gives that slot
+// back when it closes without writing. Were the slot kept, a count at cap-1 would
+// push every such open to the cap, and the next one would walk the whole
+// namespace again, uncharged. (The one walk is the first count.) Without the
+// release, each of two hundred ghost opens makes about 129 backend calls.
 function walks(RangedMemoryFileSystem $backend): int
 {
 	return count(array_filter($backend->calls, static fn(string $call): bool => $call === 'list(/)'));

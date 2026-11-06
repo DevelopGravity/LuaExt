@@ -14,9 +14,8 @@ use DevelopGravity\LuaExt\Sandbox;
 
 // The attribute's argument is a constant expression referencing a PRIVATE
 // constant through self::. It must be evaluated in the scope of the class
-// that declared the method -- registering a subclass used to hand the
-// registering class as the scope, where the parent's private constant does
-// not resolve.
+// that declared the method. The registered subclass is not that scope: there,
+// the parent's private constant does not resolve.
 abstract class VectorBase
 {
 	private const ADD_SLOT = Operator::Add;

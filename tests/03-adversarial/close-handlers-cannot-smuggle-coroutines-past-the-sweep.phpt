@@ -12,14 +12,14 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // The call-scope sweep walks the coroutine tracking table and closes every
 // thread, and closing a thread runs its <close> handlers -- script code. A
-// handler that created coroutines mid-sweep inserted into the very table
-// lua_next was walking; the rehash skipped entries, and a skipped suspended
-// coroutine survived into the next call, resumable, while liveCoroutines read
-// zero. Measured before the fix: 45 of 50 iterations of this exact shape
-// leaked one. Run in a loop, because a single iteration can pass on rehash
+// handler that creates coroutines mid-sweep inserts into the very table
+// lua_next is walking; the rehash skips entries, and a skipped suspended
+// coroutine survives into the next call, resumable, while liveCoroutines reads
+// zero. Without the sweep's guard, 45 of 50 iterations of this exact shape
+// leak one. Run in a loop, because a single iteration can pass on rehash
 // luck.
 //
-// The sweep now detaches the table before walking it and refuses coroutine
+// The sweep detaches the table before walking it and refuses coroutine
 // creation for its duration -- the call is over, and new suspended state at
 // teardown is precisely what the sweep exists to end.
 

@@ -57,10 +57,10 @@ sort($reported);
 var_dump($toggles === $reported);
 var_dump(array_reduce($features['capabilities'], static fn ($carry, $v) => $carry && is_bool($v), true));
 
-// Every capability this build implements is now implemented, so this list is
-// empty. It stays asserted rather than deleted: adding a capability without its
-// subsystem must show up here as a name appearing, which is the under-reporting
-// direction and the one worth failing a build over.
+// This list holds the capabilities this build does not implement, and it is
+// empty by design. It stays asserted rather than deleted: adding a capability
+// without its subsystem must show up here as a name appearing, which is the
+// under-reporting direction and the one worth failing a build over.
 var_dump(array_keys(array_filter($features['capabilities'], static fn (bool $v): bool => !$v)));
 
 ?>

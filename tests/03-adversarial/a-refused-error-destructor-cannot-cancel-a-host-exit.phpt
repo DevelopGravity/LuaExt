@@ -11,9 +11,8 @@ declare(strict_types=1);
 
 // A catchable host exception the memory budget cannot afford to retain is
 // dropped at the raise, and its destructor runs there. The drain that follows
-// used to clear whatever the release left pending -- including exit()'s unwind
-// sentinel -- so the request carried on. The exit must stand, and nothing after
-// the call may run.
+// must not clear whatever the release left pending, including exit()'s unwind
+// sentinel: the exit stands, and nothing after the call may run.
 
 $script = <<<'PHP'
 	use DevelopGravity\LuaExt\Exception\RuntimeError;

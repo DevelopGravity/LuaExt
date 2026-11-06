@@ -12,11 +12,11 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// Until now the only coverage this field had was a reflection walk over a
-// never-populated object, where every value is the PHP zero -- a test that
-// would keep passing if the counter were never wired up at all. This binds
-// the number to behavior: it climbs with real nesting, it is a high-water
-// mark rather than a per-call reading, and it cannot exceed the depth cap.
+// This binds the peak depth to behavior rather than to a reflection walk over
+// a never-populated object, where every value is the PHP zero and the test
+// would keep passing with the counter never wired up at all. It asserts that
+// the number climbs with real nesting, is a high-water mark rather than a
+// per-call reading, and cannot exceed the depth cap.
 
 $nest = <<<'LUA'
 	local function nest(n)

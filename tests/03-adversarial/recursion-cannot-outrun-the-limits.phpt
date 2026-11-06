@@ -30,16 +30,18 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
- * The interpreter checked the interrupt flag at backward jumps, 'for' back
- * edges and tail calls, on the premise that a script can only run forever by
- * returning somewhere it has already been. Exponential recursion refutes it:
- * 'fib' has no loop and no tail call, so the flag was never read and the
- * breach was reported only when the call finally returned (3.9 s under a 0.1 s
- * limit for fib(40); fib(45) takes ~40 s).
+ * The interpreter checks the interrupt flag at backward jumps, 'for' back edges
+ * and tail calls, and at the entry of every call. A script can only run forever
+ * by returning somewhere it has already been, which exponential recursion does
+ * not do: 'fib' has no loop and no tail call, so the only check left is the
+ * call-entry one. Without it, the flag is read only when the call returns, and
+ * the breach is reported only then (3.9 s under a 0.1 s limit for fib(40);
+ * fib(45) takes ~40 s).
  *
- * "stopped" is the message the interrupt path raises; an unfixed build reports
- * the same class with "reached the end of the call", after the work is done.
- * "quick" is the second, independent witness: fib(39) takes ~2.4 s unstopped.
+ * "stopped" is the message the interrupt path raises. Without the call-entry
+ * check, the same class is raised with "reached the end of the call", after the
+ * work is done. "quick" is the second, independent witness: fib(39) takes ~2.4 s
+ * unstopped.
  */
 
 const FIB = 'local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end ';

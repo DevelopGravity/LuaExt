@@ -15,7 +15,7 @@
  *
  * The second rule is that nothing degrades on the way out. A PHP callback that
  * throws has its exception object retained, not its message text, so the host
- * catches the class it threw rather than a string that used to be one.
+ * catches the class it threw rather than a string carrying only its message.
  */
 
 #include "luaext_error.h"
@@ -83,13 +83,13 @@
  * offset.
  *
  * Declared, because declared is what the engine's access control actually
- * covers. The previous scheme stored these under hand-mangled dynamic keys
- * naming a class that does not exist -- and zend_check_property_access()
- * short-circuits to SUCCESS for a dynamic property whose name starts with
- * NUL, so get_object_vars() from any scope returned both entries, live
- * Sandbox included, with NUL bytes embedded in the array keys. A real
- * private property is invisible outside its class, and PHP still has no
- * syntax that lets a host forge or strip one on these final classes.
+ * covers. Hand-mangled dynamic keys naming a class that does not exist get no
+ * such cover: zend_check_property_access() short-circuits to SUCCESS for a
+ * dynamic property whose name starts with NUL, so get_object_vars() from any
+ * scope returns both entries, live Sandbox included, with NUL bytes embedded
+ * in the array keys. A real private property is invisible outside its class,
+ * and PHP still has no syntax that lets a host forge or strip one on these
+ * final classes.
  */
 #define LUAEXT_KEY_TRACE "luaTrace"
 #define LUAEXT_KEY_TRACE_LEN (sizeof(LUAEXT_KEY_TRACE) - 1)
@@ -727,11 +727,10 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * zend_create_unwind_exit(), whose only job is to unwind the VM, and which
 	 * implements nothing.
 	 *
-	 * Treating it as a host exception went wrong twice over: it was retained on
-	 * the Lua error value and then re-thrown, giving the caller "Cannot throw
-	 * objects that do not implement Throwable" -- and, worse, the
-	 * zend_clear_exception() below CANCELLED the exit. A host that called exit()
-	 * did not exit.
+	 * It must not be treated as a host exception. Retaining it on the Lua error
+	 * value and re-throwing it fails with "Cannot throw objects that do not
+	 * implement Throwable", and clearing it with zend_clear_exception() below
+	 * would cancel the exit, so the host would not exit.
 	 *
 	 * So: unwind Lua, because the interpreter cannot be left mid-call, but leave
 	 * the sentinel exactly where it is. luaext_error_throw_from_lua() sees it
@@ -762,9 +761,9 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * The push allocates a userdata, and any Lua allocation can run a collector
 	 * step and with it a __gc finaliser. A finaliser that raises a fatal latches
 	 * it, and GCTM then re-throws instead of warning, so the push can longjmp out
-	 * of this frame. Whatever this frame owns at that moment is lost, which used
-	 * to be the refcounted message (uncapped, so up to the host's whole text),
-	 * once per call. So nothing refcounted is held across the push: the message,
+	 * of this frame. Whatever this frame owns at that moment is lost, so a held
+	 * refcounted message (uncapped, up to the host's whole text) would leak once
+	 * per call. So nothing refcounted is held across the push: the message,
 	 * the retention class and the charge are all decided after it. What can still
 	 * raise afterwards (the no-userdata fallback's push, the drain's exit re-raise)
 	 * does so only once this frame has given up everything it owns.
@@ -831,7 +830,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 		/*
 		 * Retain the object, not its text: this is the whole reason the host
 		 * gets its own exception class back on the other side rather than a
-		 * string that used to be one.
+		 * plain string.
 		 *
 		 * Who delivers decides who keeps it. A catchable exception is carried by
 		 * the userdata and charged against the sandbox's memory limit (message,
@@ -968,7 +967,7 @@ size_t luaext_string_limit(lua_State *L)
 }
 
 /*
- * Catchable, matching os.date's older, narrower check: nothing was allocated
+ * Catchable: nothing was allocated
  * and nothing is held, so a script that pcalls this and retries smaller has
  * defeated nothing.
  *
@@ -1365,7 +1364,7 @@ static zval *luaext_error_context_slot(zend_object *exception, const char *key, 
 	return OBJ_PROP(exception, info->offset);
 }
 
-/* Consumes `value`, exactly as the hash update it replaced did. */
+/* Consumes `value`: its reference moves into the slot, or is released. */
 static void luaext_error_store(zend_object *exception, const char *key, size_t key_len, zval *value)
 {
 	zval *slot = luaext_error_context_slot(exception, key, key_len);
@@ -2177,11 +2176,10 @@ static void luaext_return_lua_line(zval *this_zv, zval *return_value)
  * It cannot simply be allowed, either. The Lua context lives under mangled keys
  * that no PHP syntax can write, which is what stops a host forging a traceback
  * onto an exception it made itself -- but unserialize() is not PHP syntax. It
- * writes straight into the property table, so before these handlers existed a
- * crafted payload produced a working getLuaTrace(), getLuaLine() and rendered
- * traceback out of nothing.
+ * writes straight into the property table, so a crafted payload could produce a
+ * working getLuaTrace(), getLuaLine() and rendered traceback out of nothing.
  *
- * Owning both directions fixes both problems at once: __serialize decides what
+ * Owning both directions closes that: __serialize decides what
  * leaves, and __unserialize decides what is allowed back in. THE INPUT IS
  * HOSTILE. Every frame and every field is checked, and anything that does not
  * match the shape luaext_error_capture() produces is discarded WHOLE rather than
@@ -2256,14 +2254,14 @@ static bool luaext_ser_frame_ok(const zval *frame)
 			}
 		} else {
 			/*
-			 * Includes two keys this list used to allow, "lastLineDefined" and
-			 * "isTailCall": luaext_error_trace_to_zval() copies exactly the six
-			 * fields above and nothing has ever produced either, so accepting
-			 * them was a standing contradiction of the rule this function is
-			 * built on. Harmless in itself -- both were type-checked and nothing
-			 * reads them -- but a validator that documents "refuse what the
-			 * capture path does not emit" and then does not is how the next
-			 * stray key gets waved through on precedent.
+			 * Refuses "lastLineDefined" and "isTailCall" too:
+			 * luaext_error_trace_to_zval() copies exactly the six fields above
+			 * and nothing produces either, so accepting them would contradict
+			 * the rule this function is built on. Both are type-checked and
+			 * nothing reads them, so they are harmless in themselves, but a
+			 * validator that documents "refuse what the capture path does not
+			 * emit" and then does not is how the next stray key gets waved
+			 * through on precedent.
 			 */
 			return false;
 		}
@@ -2430,12 +2428,11 @@ static void luaext_error_unserialize(zval *this_zv, HashTable *data)
 	}
 
 /*
- * BOTH roots, through one macro, so they cannot drift. An earlier revision gave
- * only LuaException the serialize pair, reasoning that logic exceptions "never
- * carry a traceback or a sandbox" -- but one thrown from inside a host callback
- * crosses the Lua boundary like any other host exception and picks up both, at
- * which point the non-serializable Sandbox in $luaSandbox made serialize()
- * throw. The same redaction now applies to whichever root the exception has.
+ * BOTH roots, through one macro, so they cannot drift. Logic exceptions can
+ * carry a traceback and a sandbox too: one thrown from inside a host callback
+ * crosses the Lua boundary like any other host exception and picks up both,
+ * and the non-serializable Sandbox in $luaSandbox would make serialize() throw.
+ * The redaction therefore applies to whichever root the exception has.
  */
 LUAEXT_DEFINE_TRACE_ACCESSORS(DevelopGravity_LuaExt_Exception_LuaException)
 LUAEXT_DEFINE_TRACE_ACCESSORS(DevelopGravity_LuaExt_Exception_LuaLogicException)

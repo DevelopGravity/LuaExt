@@ -23,10 +23,9 @@ const STUB_FILES = [
  * Every prose file that may name the API.
  *
  * ADD A NEW DOC HERE THE MOMENT YOU WRITE ONE. A file missing from this list is
- * not checked, and nothing goes red to say so -- which is exactly what happened
- * when README's four reference tables were split into docs/: the rules below
- * still existed, matched nothing, and the tool reported success until it was
- * taught to say "a rule that matches no table is itself a failure".
+ * not checked, and nothing goes red to say so. The table rules below are the
+ * other half of that guard: a rule that matches no table is itself a failure,
+ * so a table moved out of a listed file is reported rather than passing.
  */
 const DEFAULT_DOCS = [
     __DIR__ . '/../README.md',
@@ -53,17 +52,16 @@ const DEFAULT_DOCS = [
  *
  * Falling back to the loaded extension would be worse than failing. What is
  * installed system-wide is whatever was last `make install`ed, which is not
- * necessarily this checkout: the copy loaded here was several waves behind and
- * would have reported the CURRENT documentation as wrong, naming methods this
- * checkout adds. The stubs are what the repository declares, so the stubs are
- * what the documentation is checked against.
+ * necessarily this checkout: an older build may be loaded here, and it would
+ * report the current documentation as wrong, naming methods this checkout adds.
+ * The stubs are what the repository declares, so the stubs are what the
+ * documentation is checked against.
  *
  * So: refuse, and say exactly how to fix it. `make check` passes -n already.
  *
- * This hid for a long time because CI runs on a clean PHP with no luaext, and
- * locally the check only ever ran while the module happened to be missing --
- * `make clean` deletes modules/luaext.so, so the load silently failed and the
- * stubs went in unopposed.
+ * CI runs on a clean PHP with no luaext, so the clash only shows up locally. There,
+ * the check passes whenever modules/luaext.so is absent: `make clean` deletes it,
+ * the load fails silently, and the stubs are declared unopposed.
  */
 function loadStubbedApi(): void
 {
@@ -302,9 +300,8 @@ const TABLE_RULES = [
     // not checked; column 2 is prose dense enough that policing it would cost
     // more in false positives than it catches.
     // docs/configuration.md: the VfsQuota table. Column 0 names a VfsQuota
-    // property. Added after two of its DEFAULTS were written from memory and
-    // both were wrong -- this cannot check a default, but it can check that the
-    // field being described still exists under that name.
+    // property. This cannot check a default, only that the field being described
+    // still exists under that name.
     'Field|Default|Bounds' => [
         0 => ['kind' => 'property', 'class' => 'VfsQuota'],
     ],
@@ -590,8 +587,8 @@ foreach ($documents as $document) {
 }
 
 // ---------------------------------------------------------------------------
-// Tables. README's migration section promises its names "match the stubs
-// exactly", which nothing enforced until now.
+// Tables. The migration guide's promise that its names "match the stubs
+// exactly" is enforced here, column by column.
 // ---------------------------------------------------------------------------
 
 $checkedCells = 0;

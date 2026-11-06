@@ -244,10 +244,12 @@ foreach ([
 printf("\n## Profiler\n\n");
 printf("| Workload | Off | On | |\n|---|---:|---:|---:|\n");
 
-// The profiler's cost is per INSTRUCTION DISPATCHED, so the workloads here have
-// to dispatch. $SIXTY_FUNCTIONS is the wrong shape for this table -- compiled
-// once and then calling one helper, it executes almost nothing and reports a
-// ratio of ~1.0 that says nothing about sampling.
+// The profiler's cost is per INSTRUCTION DISPATCHED, so the workloads in this
+// table must dispatch many instructions. The call-heavy workload is required:
+// it runs a function call on every iteration, which is the path the profiler's
+// per-call cost is measured on. A workload that only defines functions and
+// calls one of them executes almost nothing, and its ratio of ~1.0 says nothing
+// about sampling.
 $CALL_HEAVY = <<<'LUA'
     local function inner(value) return value + 1 end
     local total = 0

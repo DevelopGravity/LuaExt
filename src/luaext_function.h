@@ -2,8 +2,8 @@
  * luaext — the LuaFunction handle.
  *
  * A LuaFunction is a PHP-side reference to a Lua function held in the owning
- * sandbox's registry. Only the object plumbing lives here in Wave 1; compiling
- * and calling arrive with their own subsystems.
+ * sandbox's registry. Only the object plumbing lives here; compiling and
+ * calling are implemented by their own subsystems.
  */
 
 #ifndef LUAEXT_FUNCTION_H

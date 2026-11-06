@@ -18,8 +18,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 /*
  * The parse runs in a timed window, so a collection during it can run a finaliser
  * a previous call left queued. When that finaliser raises a fatal, the compile
- * fails with it. The chunk never ran, so a trace frame naming it ("(load): in main
- * chunk") was a fabrication; only a SyntaxError has compile context to attach.
+ * fails with it. The chunk never ran, so the trace of that fatal names no chunk:
+ * a frame such as "(load): in main chunk" would be fabricated. Only a SyntaxError
+ * carries compile context.
  */
 $trap = <<<'LUA'
 	armed = false

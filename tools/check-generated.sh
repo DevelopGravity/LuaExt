@@ -6,13 +6,10 @@
 # This is the single entry point lint.yml and `make check` use; it fans out to
 # the individual --check-capable tools so there is one thing to run.
 #
-# A MISSING TOOL IS A FAILURE, NOT A SKIP. Two of these used to print
-# "not present yet — skipping" from a time when the scripts were still being
-# written by parallel workstreams. Both have existed for many waves, so the
-# branches were dead -- but what they encoded was "if this gate's script
-# disappears, report success", which is the exact failure this repository has
-# been burned by before (see the note on ci-required's needs: list). A gate that
-# cannot run has not passed.
+# A MISSING TOOL IS A FAILURE, NOT A SKIP. A gate that prints "skipping" when its
+# script is absent reports success for a check that never ran, which is how
+# generated files drift unnoticed. A gate that cannot run has not passed. See
+# also the needs: list of the ci-required job in .github/workflows/ci.yml.
 #
 # Usage: tools/check-generated.sh
 #

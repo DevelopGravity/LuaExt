@@ -21,10 +21,11 @@ use DevelopGravity\LuaExt\VfsQuota;
 // keep what it is handed.
 //
 // That copy is live across the call, and the call raises when the operations
-// quota runs out. A raise longjmps, so the dtor on the next line never ran and
-// every refused write leaked its whole payload. The same shape as the path leak
-// in luaext_vfs.c, one file over, and with a script-controlled size: a loop
-// writing 1 MB chunks leaked a megabyte per refusal.
+// quota runs out. A raise longjmps past the dtor on the next line, so the copy
+// must be released on the raise path too, or every refused write leaks its whole
+// payload. The path box in luaext_vfs.c has the same shape, one file over, and
+// the payload's size is script-controlled: without that release, a loop writing
+// 1 MB chunks leaks a megabyte per refusal.
 //
 // A release build reports nothing here. This test earns its place on the debug
 // and sanitizer legs, which is where the leak is visible at all.
@@ -55,7 +56,7 @@ $sandbox->close();
 
 // The buffered backend reaches the same quota by a different route -- read()
 // and write() rather than writeRange() -- so both argument-building paths are
-// exercised rather than only the one that was wrong.
+// exercised, not only the ranged one.
 $buffered = new Sandbox(new SandboxConfig(
 	capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true),
 	filesystem: new MemoryFileSystem(),

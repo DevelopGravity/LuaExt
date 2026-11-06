@@ -9,7 +9,7 @@ luaext
 // build where features() says the limit cannot be enforced at all, running an
 // infinite loop to demonstrate that it is not enforced is pure waste -- and the
 // harness would have to time each one out. The build that reports Unsupported
-// is covered by tests/02-limits/hook-count-zero-voids-limits.phpt instead.
+// is covered by the feature-report tests in tests/02-limits instead.
 use DevelopGravity\LuaExt\LimitSupport;
 use DevelopGravity\LuaExt\Sandbox;
 
@@ -27,9 +27,9 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 // luaext_error_traceback_handler stringifies a non-userdata error value with
-// luaL_tolstring, which runs the script's own __tostring. A breach inside it was
-// "a secondary failure, which is noise", so the call reported the ORIGINAL error:
-// a RuntimeError with the message "Lua raised a table error value".
+// luaL_tolstring, which runs the script's own __tostring. A breach inside it is
+// the error the call reports, so the limit class reaches the host, and not a
+// RuntimeError for the original error ("Lua raised a table error value").
 
 $cases = [
 	'cpu loop' => 'error(setmetatable({}, {__tostring = function() while true do end end}))',

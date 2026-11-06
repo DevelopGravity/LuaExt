@@ -27,9 +27,10 @@ use DevelopGravity\LuaExt\SandboxConfig;
 /*
  * Every C-to-Lua boundary re-enters the interpreter through luaD_call, so the
  * call-entry check covers them all; these cases pin that. The first five have
- * no loop in a frame and were NOT stopped before the check existed. The last
- * two ('gsub', 'sort') were already stopped by the string and table library
- * loop checks and are here so a future refactor of those cannot reopen them.
+ * no loop in a frame, so only the call-entry check stops them. The last two
+ * ('gsub', 'sort') are stopped by the loop checks in the string and table
+ * libraries; they are here so a future refactor of those cannot let them run on
+ * unstopped.
  *
  * Each case gets its own sandbox because the CPU budget is a lifetime budget.
  * Sizes are chosen so an unstopped run takes ~1 s: long enough to be told from

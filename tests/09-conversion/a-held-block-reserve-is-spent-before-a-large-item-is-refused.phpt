@@ -99,9 +99,9 @@ for ($length = 2070000; $length <= 2090000; $length += 250) {
 
 printf("deep walk at the ceiling never a ConversionError: %s\n", var_export($wrong === 0, true));
 
-// A length over budget under per-item charging too (2078476 is the largest that
-// fits), so the refusal is genuine rather than an artifact of the held reserve.
-// The band just below it, which batching once refused, converts.
+// A length over budget with each item charged as it is converted (2078476 is
+// the largest that fits), so the refusal is genuine rather than an artifact of
+// the held reserve. The band just below it converts.
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
 
 try {

@@ -27,13 +27,13 @@ Trust is a single object, `Capabilities`, passed inside `SandboxConfig`. The def
 | `gcControl` | `false` | `true` | |
 | `warn` | `false` | `true` | |
 
-> **Every flag in this table gates real behaviour and is covered by tests.** That was not always true, so the map that says so is still worth asking:
+> **Every flag in this table gates real behaviour and is covered by tests.** To check what this build implements, ask the feature map:
 >
 > ```php
 > Sandbox::features()['capabilities']['vfs']; // true in this build
 > ```
 >
-> It covers every boolean capability and reports whether *this build implements it*, which is a different question from whether a `Capabilities` object will accept it. `vfs` and `vfsWrite` are still refused at construction without a `FileSystem` — that is a permanent rule about configuration, not a statement about what is built.
+> It covers every boolean capability and reports whether *this build implements it*, which is a different question from whether a `Capabilities` object will accept it. `vfs` and `vfsWrite` are refused at construction without a `FileSystem` — that is a rule about configuration, not a statement about what is built.
 
 `Limits` (defaults shown) caps resource use independent of trust level:
 
@@ -72,8 +72,8 @@ handle open, in code that never agreed to being stopped. So a callable that bloc
 `sleep()`, a slow query, an HTTP request without a timeout — always runs to completion,
 and the deadline is acted on at the first moment the sandbox is back in charge.
 
-PHP's own `max_execution_time` machinery *can* interrupt a blocking call, and it was
-considered: it delivers a `zend_bailout` that ends the entire request rather than the
+PHP's own `max_execution_time` machinery *can* interrupt a blocking call, but it is not
+used: it delivers a `zend_bailout` that ends the entire request rather than the
 script, cannot be scoped to one sandbox, and would fight the host over a setting the host
 owns. Every part of that is worse than letting trusted code finish.
 
@@ -85,8 +85,9 @@ the script itself spent, and a slow callback cannot trip a limit the script neve
 threatened. The host time is not invisible, though: `stats()` reports it separately in
 `phpWallClockSeconds`/`phpCpuSeconds` (and filesystem backends in
 `vfsWallClockSeconds`/`vfsCpuSeconds`), accumulated whether or not it was billed — so a
-slow callback still shows up in the numbers without becoming the script's problem. The nesting rules are `pauseTimers()`'s: Lua re-entered from a callback is
-always billed, and a callback that calls `resumeTimers()` opts its own frame back in.
+slow callback shows up in the numbers without becoming the script's problem. The
+nesting rules are `pauseTimers()`'s: Lua re-entered from a callback is always billed,
+and a callback that calls `resumeTimers()` opts its own frame back in.
 
 With `billHostTime: true`, host time is the script's time. Measured, with
 `wallClockSeconds: 0.5` and a callback that sleeps two seconds:

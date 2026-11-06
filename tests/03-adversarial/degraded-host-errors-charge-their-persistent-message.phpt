@@ -16,10 +16,10 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // Each kept error holds a persistent copy of its message: malloc memory that
 // memory_get_peak_usage() and memory_limit never see. A degraded error (the
-// budget refused its exception) used to keep up to 8 KiB of it for a ~120 byte
-// userdata, uncharged, so a 4 MiB sandbox pinned hundreds of MB. Degraded
-// errors now keep a short prefix and the persistent copy is billed to
-// memoryBytes, so stats() sees about the cost of the bytes the error holds.
+// budget refused its exception) keeps only a short prefix of the message, and
+// the persistent copy is billed to memoryBytes, so stats() sees about the cost
+// of the bytes the error holds. Were up to 8 KiB of message kept uncharged
+// behind a ~120 byte userdata, a 4 MiB sandbox could pin hundreds of MB.
 
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 4 * 1024 * 1024)));
 $sandbox->registerLibrary('host', [

@@ -15,10 +15,11 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // Converting a value for a host callback charges the memory ledger before the
 // PHP copy is built, and the caller discharges everything it accumulated when
-// the call unwinds. The accumulator used to count a REFUSED charge too, so the
-// unwind handed back bytes never taken -- after one refused conversion the
-// ledger under-reported real host memory by the refused amount, and every
-// budget decision after that was made against a fiction.
+// the call unwinds. The accumulator counts only the charges the budget accepts:
+// a refused charge is never added, so the unwind hands back exactly what was
+// taken. Counting a refused charge would hand back bytes never taken, and after
+// one refused conversion the ledger would under-report real host memory by the
+// refused amount, with every later budget decision made against a fiction.
 //
 // The observable: buffered output is real charged host memory. Park a megabyte
 // there, force a refused conversion charge, and the megabyte must still be on
@@ -65,9 +66,9 @@ try {
 
 $remaining = $sandbox->stats()->memoryBytes;
 
-// Measured on the unfixed tree the refusal took 2,097,249 bytes off the ledger
-// -- the entire parked buffer -- because the discharge is clamped to whatever
-// is charged, so bytes never taken are repaid out of somebody else's charge.
+// Without that rule, a refusal takes 2,097,249 bytes off the ledger -- the
+// entire parked buffer -- because the discharge is clamped to whatever is
+// charged, so bytes never taken are repaid out of somebody else's charge.
 printf("ledger     => %s\n",
 	$remaining >= 1024 * 1024
 		? 'output still on the books'

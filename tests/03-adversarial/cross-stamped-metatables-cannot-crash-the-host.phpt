@@ -20,7 +20,7 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // that ignores __metatable. So every finalising metatable this extension
 // interns is stampable onto every userdata a script can hold -- and each __gc
 // must prove the payload is its own before touching a byte, or it reads a
-// foreign struct: the file finaliser used to release an error value's bytes
+// foreign struct: the file finaliser must never release an error value's bytes
 // as if they were a path and a buffer.
 final class Remembered extends RuntimeError
 {
@@ -59,8 +59,9 @@ $sandbox->registerLibrary('host', [
 ]);
 
 // Every finalising metatable in the registry, stamped onto a fresh catchable
-// error value and a fresh open file handle, then a full collection. Pre-fix
-// this was a wild zend_string_release() inside the collector.
+// error value and a fresh open file handle, then a full collection. A __gc
+// that trusts the payload type without checking it turns such a stamp into a
+// wild zend_string_release() inside the collector.
 $counts = $sandbox->eval(<<<'LUA'
 	-- Warm up the lazily-created metatables so the enumeration sees them all.
 	io.open("/f.txt", "r"):close()

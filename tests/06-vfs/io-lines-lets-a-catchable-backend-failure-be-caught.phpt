@@ -31,10 +31,10 @@ final class OutageFileSystem implements FileSystem
 	public function list(string $path): array { return []; }
 }
 
-// docs/exceptions.md promises a RuntimeError from the backend is catchable
-// inside Lua. io.open keeps that promise; io.lines used to raise its own error
-// over the pending exception, which made the pcall boundary refuse to swallow
-// it and sent the backend's exception to the host instead.
+// docs/exceptions.md promises that a RuntimeError from the backend is catchable
+// inside Lua. io.open and io.lines both keep that promise: each lets the
+// backend's pending exception reach the pcall boundary, rather than raising its
+// own error over it, which would make the boundary refuse to swallow it.
 foreach (['io.open', 'io.lines'] as $function) {
 	$sandbox = new Sandbox(new SandboxConfig(
 		capabilities: (new Capabilities())->with(vfs: true),

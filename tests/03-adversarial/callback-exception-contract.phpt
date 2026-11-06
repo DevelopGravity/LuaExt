@@ -38,7 +38,7 @@ var_dump($sandbox->eval('local ok, err = pcall(host.reject) return ok, tostring(
 
 // Not catchable. pcall does not get a say, and what reaches the host is the
 // object the callback threw -- same class, same code, same previous exception --
-// rather than a string that used to be one.
+// rather than a string standing in for it.
 try {
 	(void) $sandbox->eval('local ok = pcall(host.fail) return "swallowed"', '=contract');
 	echo "HOST FAILURE SWALLOWED\n";

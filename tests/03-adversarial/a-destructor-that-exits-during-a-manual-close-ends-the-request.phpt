@@ -50,7 +50,7 @@ function run_child(string $script, int $deadlineSeconds = 15): array
 }
 
 // A PHP frame exists here, so exit() arrives as an unwind_exit exception rather than a
-// bailout. This passes without the fix: it pins the second exit() mechanism.
+// bailout. This case pins that second exit() mechanism; the bailout path is not exercised here.
 $script = <<<'PHP'
     use DevelopGravity\LuaExt\{Sandbox, SandboxConfig, Limits};
     use DevelopGravity\LuaExt\Exception\RuntimeError;

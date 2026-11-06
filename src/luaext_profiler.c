@@ -117,10 +117,10 @@ static void luaext_profiler_hook(lua_State *L, lua_Debug *ar)
 
 	/*
 	 * The activation record the hook was handed already names the function that
-	 * was running -- it only needs filling in. Walking to a level instead is the
-	 * mistake this replaced: lua_getstack(L, 1) is the CALLER, so every sample
-	 * landed on whatever invoked the hot function, and a whole profile collapsed
-	 * onto the main chunk.
+	 * is running, so it only needs filling in. Walking to a stack level instead
+	 * would name the caller: lua_getstack(L, 1) is the CALLER, so every sample
+	 * would land on whatever invoked the hot function, and a whole profile would
+	 * collapse onto the main chunk.
 	 */
 	if (lua_getinfo(L, "nS", ar) == 0) {
 		return;

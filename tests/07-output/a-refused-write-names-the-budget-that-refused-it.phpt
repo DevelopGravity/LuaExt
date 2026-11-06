@@ -13,17 +13,14 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // Two budgets can refuse an output write: outputBytes, and -- because the
 // buffer is host memory billed like anything else the script causes -- the
-// memory ceiling. They used to share one `false` on the way out of the sink,
-// so the caller had one message for both and every memory refusal was reported
-// as "The sandbox has written all the output it is allowed".
+// memory ceiling. Each refusal carries its own error: a write refused by the
+// memory ceiling raises MemoryLimitError, and only a write refused by
+// outputBytes raises OutputLimitError. The error class therefore names the
+// budget that ran out, and raising outputBytes does nothing for a memory
+// refusal.
 //
-// That sentence was not merely vague, it was false, and it was seen in the
-// wild: a host debugging an OutputLimitError against a 1 MiB outputBytes when
-// only kilobytes had been printed. The number that had actually run out was
-// memoryBytes, and no amount of raising outputBytes would have fixed it.
-//
-// The first sandbox reproduces exactly that shape: outputBytes is a limit the
-// script comes nowhere near, memoryBytes is the one that fills.
+// The first sandbox has outputBytes set far above anything the script emits,
+// so memoryBytes is the budget that fills.
 
 $sandbox = new Sandbox(new SandboxConfig(
 	limits: new Limits(memoryBytes: 65536, outputBytes: 1048576),
@@ -45,8 +42,8 @@ var_dump($sandbox->stats()->outputTruncated);
 
 $sandbox->close();
 
-// The other budget still answers with its own error: plenty of memory, a tiny
-// outputBytes, and the same message as always.
+// The other budget answers with its own error: plenty of memory, a tiny
+// outputBytes, and OutputLimitError.
 $small = new Sandbox(new SandboxConfig(
 	limits: new Limits(memoryBytes: 33554432, outputBytes: 4096),
 ));

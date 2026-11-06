@@ -98,10 +98,11 @@ $sandbox->close();
 
 // A module that does not COMPILE is a different path from one that fails while
 // running: the raise comes from inside the loader, before any chunk exists.
-// It is here so the valgrind leg walks it -- that raise is a longjmp, and the
-// source and chunk name held across it leaked until they were moved into
-// Lua-owned memory. An RSS assertion in a .phpt would be flaky on a shared
-// runner, so the sanitizer legs are the regression guard rather than this file.
+// It is here so the valgrind leg walks it -- that raise is a longjmp, so the
+// source and chunk name held across it are moved into Lua-owned memory first,
+// where the unwind cannot strand them. An RSS assertion in a .phpt would be
+// flaky on a shared runner, so the sanitizer legs are the regression guard
+// rather than this file.
 $sandbox = $make(['/broken.lua' => 'this is not ( valid lua']);
 
 try {

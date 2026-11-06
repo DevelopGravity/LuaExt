@@ -7,9 +7,8 @@
  *   THE OUTPUT HALF -- io.write, io.stdout, io.stderr -- is always present.
  *   These are the sandbox's stdout and stderr, and they go to the configured
  *   output sink like print() does. They need no filesystem: writing a partial
- *   line is not a storage operation, and an earlier draft of the docs required
- *   the vfs capability for them, which would have meant a script could not
- *   write without also being handed a backend.
+ *   line is not a storage operation, so requiring the vfs capability for them
+ *   would mean a script could not write without also being handed a backend.
  *
  *   THE FILESYSTEM HALF -- io.open, io.lines, io.close -- needs the vfs
  *   capability and a FileSystem behind it. Everything it does goes through
@@ -200,9 +199,8 @@ static zend_string *luaext_iolib_orphaned_refusal(void)
 /* `nil, message` -- the conventional Lua shape for a refusal a script may
  * handle. Owns the refusal string: adopted into a collector-owned box BEFORE
  * the push, because lua_pushlstring can raise LUA_ERRMEM and a longjmp runs
- * no cleanup -- held here instead, the message (backend-authored, so of no
- * bounded size) leaked on exactly the paths that only run when something has
- * already gone wrong. */
+ * no cleanup. The message is backend-authored and of no bounded size, so a
+ * bare zend_string held in C would leak on exactly the error paths. */
 static int luaext_iolib_refused(lua_State *L, zend_string *refusal)
 {
 	lua_pushnil(L);
@@ -436,11 +434,10 @@ static int luaext_iolib_read_line(lua_State *L, luaext_sandbox *sandbox, luaext_
 
 	/*
 	 * Each chunk arrives as a Lua string on the stack, and once the buffer
-	 * outgrows its inline array it keeps a box there too -- so the two
-	 * interleave, and only luaL_addvalue() knows how. Adding with
-	 * luaL_addlstring() and popping "the chunk" popped whichever was on top,
-	 * which after the first growth is the box: the buffer's own storage,
-	 * released while B->b still pointed into it.
+	 * outgrows its inline array it keeps a box there too, so the two
+	 * interleave. Only luaL_addvalue() pops the chunk correctly: with
+	 * luaL_addlstring() the pop would hit the box instead, releasing the
+	 * buffer's own storage while B->b still points into it.
 	 */
 	if (handle->orphaned) {
 		*refusal = luaext_iolib_orphaned_refusal();
@@ -517,11 +514,10 @@ static int luaext_iolib_read_one(lua_State *L, luaext_sandbox *sandbox, luaext_v
 {
 	*refusal = NULL;
 
-	/* Every format starts by judging the handle afresh. The previous format
-	 * pushed a Lua string, which may have run a collection, and a script
-	 * finaliser may have closed this file during it; the buffered line and
-	 * whole-file formats never pass through read_bytes, so this is their only
-	 * guard. */
+	/* Every format starts by judging the handle afresh. Pushing a Lua string
+	 * can run a collection, and a script finaliser may close this file during
+	 * it; the buffered line and whole-file formats never pass through
+	 * read_bytes, so this check is their only guard. */
 	if (handle->closed) {
 		luaL_error(L, "attempt to use a closed file");
 		return -1;
@@ -766,10 +762,10 @@ static int luaext_iolib_file_write(lua_State *L)
 			 * The payload is ANCHORED IN LUA, not owned here, and that is the
 			 * whole point. A borrowed ZVAL_STR is not an option -- the bytes are
 			 * Lua's and the backend may keep what it is handed -- so a copy has
-			 * to exist. It used to be made with ZVAL_STRINGL and released on the
-			 * next line, which never ran when luaext_vfs_call() raised: every
-			 * write refused by the operations quota leaked its whole payload, at
-			 * whatever size the script picked.
+			 * to exist, and it must be released on every path. luaext_vfs_call()
+			 * can raise when the operations quota refuses the write, which skips
+			 * any release placed after the call and would leak the whole payload,
+			 * at whatever size the script picked.
 			 */
 			was_ghost = handle->slot_charged;
 
@@ -1119,12 +1115,12 @@ static int luaext_iolib_open(lua_State *L)
  * Upvalue 1 is the handle, 2 whether reaching the end should close it, 3 how
  * many formats follow, and 4.. the formats themselves.
  *
- * THE FORMATS USED TO BE MISSING ENTIRELY. Both lines() functions accepted them
- * -- Lua's signature is `io.lines(filename, ...)` -- and then read a plain line
- * whatever was asked for, so `f:lines("L")` silently dropped the newline it was
- * specifically asked to keep. Silently: no error, just the wrong bytes. They go
- * through luaext_iolib_read_one() now, which is the same function :read() uses,
- * so the two cannot answer differently again.
+ * Both lines() functions accept formats -- Lua's signature is
+ * `io.lines(filename, ...)` -- and the iterator reads each one through
+ * luaext_iolib_read_one(), the same function :read() uses, so the two cannot
+ * answer differently. Ignoring the formats would silently return the wrong
+ * bytes: `f:lines("L")` would drop the newline it was asked to keep, with no
+ * error.
  */
 static int luaext_iolib_lines_iter(lua_State *L)
 {
@@ -1147,10 +1143,11 @@ static int luaext_iolib_lines_iter(lua_State *L)
 	 * finds them where it expects an argument, and its results land above.
 	 *
 	 * Room for both, therefore: the peak is the formats plus one result each,
-	 * not the formats alone. Reserving only the inputs left read_one() pushing
-	 * past the allocation once more than two formats were given, and nothing
-	 * objects in a release build -- api_check needs LUA_USE_APICHECK, which only
-	 * the debug configuration defines. LUAEXT_IOLIB_MAX_LINE_FORMATS bounds it.
+	 * not the formats alone. Without the results counted, read_one() would
+	 * push past the allocation once more than two formats were given, and
+	 * nothing objects in a release build -- api_check needs LUA_USE_APICHECK,
+	 * which only the debug configuration defines. LUAEXT_IOLIB_MAX_LINE_FORMATS
+	 * bounds it.
 	 */
 	lua_settop(L, 0);
 	luaL_checkstack(L, 2 * formats + 2, "too many formats for one lines() iterator");
@@ -1389,11 +1386,10 @@ bool luaext_iolib_install(lua_State *L, luaext_sandbox *sandbox)
 	/*
 	 * The filesystem half, only when there is a filesystem behind it.
 	 *
-	 * Gate stubs rather than gaps. These used to be simply absent so a script
-	 * could test io.open for storage; the classification decision reverses
-	 * that trade -- the stub is truthy but raises FeatureNotGrantedError
-	 * naming the capability, which cannot be confused with a backend that is
-	 * merely down (that is a catchable `nil, message` from a real io.open).
+	 * Gate stubs rather than gaps. The stub is truthy but raises
+	 * FeatureNotGrantedError naming the capability, which cannot be confused
+	 * with a backend that is merely down (that is a catchable `nil, message`
+	 * from a real io.open).
 	 */
 	if (luaext_vfs_available(sandbox)) {
 		luaext_iolib_install_file_mt(L);

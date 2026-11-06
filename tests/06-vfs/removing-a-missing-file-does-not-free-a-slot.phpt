@@ -17,9 +17,9 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// delete() of a missing path that returns quietly is a legal backend, and every
-// such os.remove used to decrement the count: forty of them and a three-file
-// quota held forty files.
+// delete() of a missing path that returns quietly is a legal backend, and the
+// sandbox must not count such an os.remove as freeing a slot. Were it to, forty
+// of them would leave a three-file quota holding forty files.
 final class IdempotentFileSystem implements FileSystem
 {
 	/** @var array<string, string> */

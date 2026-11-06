@@ -12,10 +12,10 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// The cap used to judge table MEMBERSHIP after a collection while the stat
-// judged status: eight coroutines that finished but were still referenced
-// counted as eight toward the cap and as zero in liveCoroutines, so the figure
-// a host watches could not predict the refusal. Both must describe the same
+// The cap and liveCoroutines must judge the same population, or the figure a
+// host watches cannot predict the refusal. The cap judges status, as the stat
+// does: eight coroutines that finished but are still referenced count as zero
+// in both, so the cap lets a ninth create() through. Both describe the same
 // population -- threads that can still run.
 
 $config = new SandboxConfig(limits: (new Limits())->with(maxLiveCoroutines: 8));

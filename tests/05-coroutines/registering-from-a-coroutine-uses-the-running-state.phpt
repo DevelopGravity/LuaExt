@@ -10,12 +10,12 @@ declare(strict_types=1);
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// Every host entry that runs Lua resolves "the state that is executing" --
-// registerLibrary()'s table-building pcall used to hardcode the main thread,
-// so a registration made from inside a coroutine's host callback ran on a
-// stack whose C-call budget lua_resume had lent to the coroutine. The library
-// must land, be reachable from the coroutine that asked for it, and survive
-// into later calls.
+// Every host entry that runs Lua resolves "the state that is executing", so
+// registerLibrary()'s table-building pcall runs on that state and never
+// hardcodes the main thread. A registration made from inside a coroutine's
+// host callback runs on a stack whose C-call budget lua_resume lent to the
+// coroutine. The library lands, is reachable from the coroutine that asked
+// for it, and survives into later calls.
 
 $sandbox = new Sandbox(new SandboxConfig());
 

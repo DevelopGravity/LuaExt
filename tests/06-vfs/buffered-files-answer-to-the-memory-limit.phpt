@@ -16,13 +16,12 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 use DevelopGravity\LuaExt\VfsQuota;
 
-// A buffered handle holds the whole file host-side, and that buffer is the
-// sandbox's memory as much as a Lua string is -- the docs have promised as
-// much all along. VfsQuota::$maxTotalBytes alone let eight megabytes of file
-// buffers sit inside a one-megabyte sandbox, invisible to memoryBytes and to
-// stats(). Also covered: the read-it-all path on a ranged backend with
-// maxFileBytes lifted, whose "everything" length used to narrow to -1 on its
-// way to readRange().
+// A buffered handle holds the whole file host-side, and that buffer is charged
+// against memoryBytes as much as a Lua string is -- the docs promise as much.
+// The charge is what keeps a large file from being buffered inside a small
+// memory budget, however generous VfsQuota::$maxTotalBytes is. Also covered:
+// the read-it-all path on a ranged backend with maxFileBytes lifted, where the
+// request passed to readRange() carries the "everything" length, never -1.
 
 $files = [
 	'/big.bin' => str_repeat('B', 4 * 1024 * 1024),

@@ -17,11 +17,10 @@ use DevelopGravity\LuaExt\ModuleSource;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// A shared host resource is the one channel two sandboxes have in common,
-// and the concrete bleed it could introduce is a shared require() cache: a
-// module table loaded in one sandbox surfacing in the other, or one
-// sandbox's loads spending the other's Limits::$maxModules. Nothing pinned
-// that down until now.
+// A shared host resource is the one channel two sandboxes have in common.
+// The concrete bleed it could introduce is a shared require() cache: a module
+// table loaded in one sandbox surfacing in the other, or one sandbox's loads
+// spending the other's Limits::$maxModules. This test pins that down.
 final class TalliedResolver implements ModuleResolver
 {
 	/** @var array<string, int> */

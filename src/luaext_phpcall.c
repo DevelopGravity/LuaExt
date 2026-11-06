@@ -6,9 +6,9 @@
  * this", so the script may catch it; a callback that throws anything else is a
  * failure the script had no part in and must not be able to swallow. Both
  * travel as the *exception object*, never as its message text, so the host
- * catches the class it threw rather than a string that used to be one. The
- * extension this replaces kept only the message, which is why a host could no
- * longer tell a database outage from a validation failure.
+ * catches the class it threw rather than a string that merely carries its
+ * message. Matching on message text cannot tell a database outage from a
+ * validation failure.
  *
  * The second rule is about unwinding. lua_error() is a longjmp: it runs no C
  * cleanup, so a frame holding a zval, an emalloc'd array or a borrowed
@@ -530,9 +530,8 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
  * directly. Exactly one of target->fcc / target->fn is set.
  *
  * One PHP return value becomes one Lua value: a string returns a string, an
- * array returns a table. The extension this replaces required a callback to
- * wrap even a single result in an array and warned if it did not, which made
- * the common case the awkward one; a script that genuinely wants several values
+ * array returns a table. A single result is not wrapped in an array, so the
+ * common case is the simple one; a script that genuinely wants several values
  * out of one call unpacks the table it was given.
  */
 int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *target)
@@ -690,10 +689,9 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 
 	if (converted && verdict == LUAEXT_PHPCALL_ARGS_OK) {
 		/*
-		 * The boundary counters. in_php is what lets a later wave stop charging
-		 * CPU to the script while the host works, and what makes a nested
-		 * callback's depth accounting correct; php_calls_out is what stats()
-		 * reports.
+		 * The boundary counters. in_php is the host nesting depth, which nested
+		 * callback depth accounting and the finaliser deferral in
+		 * luaext_timers.c both read; php_calls_out is what stats() reports.
 		 */
 		sandbox->php_calls_out++;
 		sandbox->in_php++;
@@ -770,9 +768,9 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * A poisoned-sandbox flag would have nothing to protect: a bailout ends
 		 * the request, so there is no later call to refuse.
 		 *
-		 * Measured rather than assumed, under a debug PHP with assertions on,
-		 * across six bailout shapes -- PHP's memory_limit and
-		 * max_execution_time, each with an open VFS handle, a suspended
+		 * Checked under a debug PHP with assertions on, across six bailout
+		 * shapes -- PHP's memory_limit and max_execution_time, each with an
+		 * open VFS handle, a suspended
 		 * coroutine, a nested Lua->PHP->Lua chain, and pending finalisers. All
 		 * end the request cleanly. exit() is a separate mechanism entirely and
 		 * is handled in luaext_error.c; it is not a bailout at all.
@@ -851,7 +849,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	 *
 	 * Gated on the call having run for a millisecond, because the sample is a
 	 * mutex and a clock syscall and this crossing is otherwise ~0.3us: sampling
-	 * unconditionally measured 2.9x on a trivial callback. A callback shorter
+	 * an unconditional sample costs 2.9x on a trivial callback. A callback shorter
 	 * than the gate cannot have overshot by more than the gate, and a breach
 	 * crossed inside one is still delivered at the next back edge or the return
 	 * boundary -- the same bounded lateness every VM instruction already has.
@@ -1119,11 +1117,10 @@ static int luaext_phpcall_build_table(lua_State *L)
 	lua_pushlstring(L, build->name, build->name_len);
 	lua_rawget(L, -2);
 
-	/* Adding to an existing table rather than replacing it. Registrations can
-	 * no longer repeat a name — the claim table upstream refuses that — so
-	 * the only table this can meet is one the host planted with setGlobal(),
-	 * which stays the deliberate free-form write; anything that is not a
-	 * table is replaced. */
+	/* Adding to an existing table rather than replacing it. The claim table
+	 * upstream refuses duplicate registrations, so the only table this can
+	 * meet is one the host planted with setGlobal(). That write stays
+	 * free-form by design; anything that is not a table is replaced. */
 	if (!lua_istable(L, -1)) {
 		lua_pop(L, 1);
 		lua_createtable(L, 0, (int)zend_hash_num_elements(build->functions));
@@ -1395,9 +1392,8 @@ static bool luaext_phpcall_collect_allowlist(HashTable *methods, zval *instance,
 		 *
 		 * _lc() because a function_table is keyed lowercase, and because it
 		 * hashes case-insensitively off the bytes rather than building a lowered
-		 * copy to throw away. The copy is where luaext_vfs.c's 48-per-test leak
-		 * came from -- this site released correctly, but the shape is the one
-		 * that goes wrong, and tools/check-banned-idioms.sh now refuses it.
+		 * copy to throw away. Building that copy is the shape
+		 * tools/check-banned-idioms.sh refuses, because it is easy to get wrong.
 		 */
 		method = (zend_function *)zend_hash_str_find_ptr_lc(
 			&ce->function_table, ZSTR_VAL(requested), ZSTR_LEN(requested));

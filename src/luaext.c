@@ -100,14 +100,13 @@ zend_class_entry *luaext_ce_lua_logic_exception;
  * ---------------------------------------------------------------------- */
 
 /*
- * luaext.hook_count feeds lua_sethook(), whose count parameter is an int. The
- * stock OnUpdateLong accepted 4294967296, stored it as a zend_long, and let
- * the consumer's cast truncate it to zero -- at which point
- * luaext_timers_hook_armed() still reported the fallback enforcer armed while
- * a base count of zero meant its hook could never fire. Negatives and
- * anything past INT_MAX are refused outright -- never silently repaired --
- * so the value ini_get() and phpinfo() report is always exactly what
- * lua_sethook() will receive.
+ * luaext.hook_count feeds lua_sethook(), whose count parameter is an int, so
+ * the handler range-checks it. Negatives and anything past INT_MAX are
+ * refused outright, never silently repaired: a value stored as a zend_long
+ * and then truncated by the consumer's cast can reach zero, and a base count
+ * of zero leaves luaext_timers_hook_armed() reporting the fallback enforcer
+ * armed while its hook can never fire. The value ini_get() and phpinfo()
+ * report is therefore always exactly what lua_sethook() receives.
  */
 static PHP_INI_MH(luaext_ini_update_hook_count)
 {
@@ -129,14 +128,14 @@ static PHP_INI_MH(luaext_ini_update_hook_count)
 
 /*
  * luaext.watchdog_resolution_us is multiplied by 1000 into a uint64_t on its
- * way to the watchdog. The stock OnUpdateLong accepted any zend_long, so a
- * large enough value wrapped that conversion into an unrelated floor -- and
- * even an unwrapped huge value is a floor of hours, parking every deadline far
- * past the limit it exists to deliver. Negatives and anything above one
- * second are refused rather than silently repaired, so the reported value is
- * always the effective one: one second is already an enormous overshoot
- * bound for a knob whose default is 500us, and small enough the conversion
- * can never wrap. The watchdog clamps to the same bound on its side
+ * way to the watchdog, so the handler caps it at one second. Negatives and
+ * anything above the cap are refused rather than silently repaired, so the
+ * reported value is always the effective one. Without the cap, a large enough
+ * value wraps that conversion into an unrelated floor, and even an unwrapped
+ * huge value is a floor of hours, parking every deadline far past the limit it
+ * exists to deliver. One second is already an enormous overshoot bound for a
+ * knob whose default is 500us, and small enough that the conversion can never
+ * wrap. The watchdog clamps to the same bound on its side
  * (LUAEXT_WATCH_MAX_FLOOR_NS) rather than trusting this one.
  */
 static PHP_INI_MH(luaext_ini_update_watchdog_resolution)
@@ -183,10 +182,10 @@ PHP_INI_ENTRY("luaext.watchdog_resolution_us", "500", PHP_INI_SYSTEM,
 	 *
 	 * Off by default, and that is the security posture rather than a
 	 * preference: Lua's loader checks the header and stops, so a corrupted
-	 * instruction stream reaches the VM intact. Measured by flipping one byte at
-	 * each position of a small chunk -- 57% refused, 33% ran anyway, 10% killed
-	 * the process. Sealed blobs are always allowed -- an unkeyed xxh128
-	 * checksum under the default SealMode::Checksum, tamper-evident but not
+	 * instruction stream reaches the VM intact. Flipping one byte at each position
+	 * of a small chunk, 57% of the corrupted chunks are refused, 33% run anyway,
+	 * and 10% kill the process. Sealed blobs are always allowed -- an unkeyed
+	 * xxh128 checksum under the default SealMode::Checksum, tamper-evident but not
 	 * authenticating; an HMAC only under SealMode::Authenticated -- and this
 	 * reopens the path for blobs nothing can vouch for at all.
 	 */
@@ -460,9 +459,9 @@ static PHP_MINFO_FUNCTION(luaext)
 #endif
 	/*
 	 * The same values Sandbox::features() reports, from the same probes, so the
-	 * two cannot disagree. This row claimed the limit was unimplemented long
-	 * after CPU limits were being enforced and asserted by the suite -- and
-	 * phpinfo() is the first place anyone deploying this looks.
+	 * two cannot disagree. phpinfo() is usually the first place an operator looks,
+	 * so each row states what the extension enforces, matching what features()
+	 * reports and what the test suite asserts.
 	 *
 	 * PLATFORM statements, like features(): whether a PARTICULAR limit degrades
 	 * because it was set near the clock's resolution is decided when it is set.

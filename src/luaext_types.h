@@ -185,16 +185,16 @@ typedef enum {
 	 LUAEXT_CAP_WARN)
 
 /*
- * LUAEXT_CAP_VFS_WRITE is deliberately NOT in the list above, and it used to be.
+ * LUAEXT_CAP_VFS_WRITE is deliberately NOT in the list above.
  *
  * Trusting a script to read the host's store is a different decision from
  * trusting it to modify it, and a preset is the wrong place to make the second
- * one: "trusted" describes the code's provenance, not whether this particular
- * sandbox should be able to overwrite anything the backend exposes. Rolling
- * write access into the preset meant every host that reached for trusted() got
- * it without ever typing the word, which is the same shape as the LUAEXT_LIB_*
- * confusions warned about below -- a capability satisfied as a side effect of a
- * coarser one.
+ * one: "trusted" describes how far the code can be relied on, not whether this
+ * particular sandbox should be able to overwrite anything the backend exposes.
+ * Putting write access into the preset would give every host that reached for
+ * trusted() that access without ever typing the word, which is the same shape
+ * as the LUAEXT_LIB_* confusions warned about below -- a capability satisfied as
+ * a side effect of a coarser one.
  *
  * A host that wants it asks for it: Capabilities::trusted()->with(vfsWrite: true).
  */
@@ -368,8 +368,8 @@ typedef struct {
 	 *
 	 * Off unless the host asks, because a cached chunk is an ordinary Lua object
 	 * charged against memoryBytes: switching it on moves a sandbox closer to its
-	 * own ceiling, and doing that to an existing caller silently is the failure
-	 * this project keeps finding rather than shipping.
+	 * own ceiling, and doing that to an existing caller silently is a failure the
+	 * default must rule out.
 	 */
 	bool cache_compiled_chunks;
 

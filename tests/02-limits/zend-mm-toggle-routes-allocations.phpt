@@ -21,10 +21,9 @@ declare(strict_types=1);
 
 use DevelopGravity\LuaExt\Sandbox;
 
-// This INI was registered, stored, displayed by phpinfo() and asserted by the
-// build tests -- and read by nothing. Flipping it changed nothing at all. It
-// now selects the allocator family at construction, so with it on the Lua
-// heap is visible to memory_get_usage() and answers to PHP's memory_limit.
+// luaext.use_zend_mm selects the allocator family when the Sandbox is
+// constructed. With it on, the Lua heap is visible to memory_get_usage() and
+// answers to PHP's memory_limit.
 // Allocated bytes, not reserved chunks: ZendMM keeps freed chunks around
 // for reuse, so the reserved figure would not shrink on close.
 $before = memory_get_usage();

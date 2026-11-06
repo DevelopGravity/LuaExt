@@ -20,9 +20,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 //
 // Both halves of the boundary are exercised: LuaFunction::call() (a handle the
 // host was given) and wrapCallable() (a closure the host builds mid-call). Both
-// shapes are individually covered elsewhere -- callback-reentrancy.phpt for the
-// re-entry, tests/05-coroutines/ for the coroutine -- so it is the combination
-// that was untested, and the combination is where the states diverge.
+// shapes are covered individually elsewhere -- callback-reentrancy.phpt for the
+// re-entry, tests/05-coroutines/ for the coroutine -- and the combination is
+// where the two states diverge, so this file tests the combination.
 //
 // The callbacks deliberately take NO Lua arguments: that is the shape where a
 // misresolved index leaves the API's own bounds rather than merely picking up

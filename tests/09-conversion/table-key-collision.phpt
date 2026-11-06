@@ -14,8 +14,8 @@ $sandbox = new Sandbox();
 
 /**
  * Lua table iteration order is not defined, so which of the two colliding keys
- * is reported is not either. What is fixed is that the conversion is refused
- * and that the message names a key.
+ * is reported is not either. The conversion is refused, and the message names
+ * a key.
  */
 function refuse(Sandbox $sandbox, string $chunk): void
 {

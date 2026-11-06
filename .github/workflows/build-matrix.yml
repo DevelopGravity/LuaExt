@@ -1,13 +1,13 @@
 # Build, test and package the extension across a set of runners.
 #
-# Extracted from ci.yml so that Linux and macOS can be SEPARATE first-layer
-# jobs. GitHub cannot express "depends on part of a matrix", so while every
-# platform shared one job, a single flaky macOS leg failed that job and skipped
-# every dependent -- Windows, the sanitizers and the PIE install all went
-# unrun. Splitting the callers is what lets a macOS failure cost only macOS.
+# Linux and macOS run as SEPARATE first-layer jobs. GitHub cannot express
+# "depends on part of a matrix", so if every platform shared one job, a single
+# flaky macOS leg would fail that job and skip every dependent -- Windows, the
+# sanitizers and the PIE install would all go unrun. Splitting the callers is
+# what lets a macOS failure cost only macOS.
 #
-# The steps themselves are unchanged; only where the runner list and the PHP
-# version come from moved, because a workflow-level env does not cross files.
+# The runner list and the PHP version come from the calling workflow, because a
+# workflow-level env does not cross files.
 
 name: Build matrix
 
@@ -77,9 +77,9 @@ jobs:
           make -j"$JOBS"
 
       # A debug leg that quietly builds release stays green while running none
-      # of the assertions it exists for -- which happened, when GNUmakefile's
-      # build target reconfigured over this job's flags. The generated Makefile
-      # carries -DLUAEXT_DEBUG=1 exactly when the flag survived.
+      # of the assertions it exists for. That happens when GNUmakefile's build
+      # target reconfigures over this job's flags. The generated Makefile carries
+      # -DLUAEXT_DEBUG=1 exactly when the flag survived.
       - name: Assert the configuration survived the build
         run: |
           if [ "${{ matrix.build_type }}" = "debug" ]; then
@@ -94,9 +94,9 @@ jobs:
             fi
           fi
 
-      # PIE delivers this extension with `make install`, which the matrix never
-      # ran -- so GNUmakefile hiding the install target passed every leg here
-      # and failed only at install time.
+      # PIE delivers this extension with `make install`, which the other steps
+      # never run. A GNUmakefile that hides the install target would pass every
+      # other step and fail only at install time, so this step runs it.
       - name: make install places the extension
         run: |
           rm -rf /tmp/luaext-install-probe
@@ -129,9 +129,8 @@ jobs:
           # per affected row (BURN_CEILING_SECONDS in pause-resume-matrix.phpt).
           # Several starved rows in one file approach 20s of mostly-idle waiting;
           # killing the test at that point converts "slow runner" into a failure
-          # the artifacts then blame on the wrong thing. Debug legs are also
-          # genuinely debug now (assertions, -O0-ish costs), which the old 20s
-          # never had to accommodate because those legs silently built release.
+          # the artifacts then blame on the wrong thing. Debug legs build with
+          # assertions and -O0-ish costs, so the limit has to cover that too.
           TEST_TIMEOUT: ${{ startsWith(matrix.os, 'macos') && '45' || '20' }}
 
       # Runs HERE rather than in lint.yml's drift-checks job, which sets PHP up
