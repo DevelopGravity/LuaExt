@@ -51,12 +51,12 @@ extern void luaext_note_memory_error(struct lua_State *L);
    error propagates instead of becoming a warning. Allocates nothing and never
    raises. */
 extern int luaext_fatal_pending(struct lua_State *L);
-/* Non-zero while the host is working outside a timed window (or inside a
-   host callback that paused the clocks). Defined by the extension
+/* Non-zero while the host is working outside a timed window, or while any host
+   frame (callback, filesystem, resolver) is open. Defined by the extension
    (src/luaext_timers.c). 'lgc.c' asks before calling a __gc finalizer: the
    collector keeps running and reclaiming, but a finalizer is script code and
-   must only ever run where the limits can stop it. Deferred finalizers stay
-   queued, exactly as in an emergency collection, and run at the next window. */
+   must only run where the limits can stop it, in the window of the call that
+   owns it. Deferred finalizers stay queued, as in an emergency collection. */
 extern int luaext_finalizers_deferred(struct lua_State *L);
 #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
 /* The hot-path load is relaxed: it only answers "is anything pending?", and

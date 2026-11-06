@@ -519,12 +519,18 @@ struct luaext_sandbox {
 
 	/*
 	 * Finalisers are deferred (the collector itself keeps running, vendored
-	 * patch 0015) whenever in_lua is zero and whenever a host callback has
-	 * paused the clocks, so a script finaliser can only run where the limits
-	 * can stop it.
+	 * patch 0015) whenever in_lua is zero, whenever a host callback has paused
+	 * the clocks, and whenever any host frame is open (in_php or in_host_service
+	 * above zero, billHostTime or not), so a script finaliser can only run where
+	 * the limits can stop it and in the outermost window, whose latch it sets.
 	 */
 	bool gc_parked;
 	int in_php; /* nesting depth of callbacks out to PHP */
+
+	/* Depth of FileSystem and module-resolver calls: host frames that are not
+	 * callbacks (they do not count against the callback depth limit) but can
+	 * re-enter the sandbox just the same. */
+	int in_host_service;
 
 	/*
 	 * Raising a Lua error longjmps past C cleanup, so it is only safe where no
