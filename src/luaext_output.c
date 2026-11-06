@@ -541,6 +541,7 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 	luaext_output *out;
 	size_t accepted;
 	bool overflowed;
+	bool flush_failed = false;
 
 	/* Teardown can still reach a print from a finaliser. Nothing to record and
 	 * nothing to report. */
@@ -561,11 +562,13 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 	 * about the other half.
 	 */
 	if (is_stderr != out->buffered_is_stderr && smart_str_get_len(&out->buf) > 0) {
-		if (!luaext_output_flush(sandbox, true)) {
-			/* An exception is pending; the caller reports it. ACCEPTED so no
-			 * second error is raised over the real one. */
-			return LUAEXT_OUTPUT_ACCEPTED;
-		}
+		/*
+		 * A throwing callback leaves its exception pending. The new bytes are
+		 * still recorded below, as they are when the flush after an append
+		 * fails, but nothing more is handed to the callback while the
+		 * exception is outstanding; it is raised at this write instead.
+		 */
+		flush_failed = !luaext_output_flush(sandbox, true);
 	}
 
 	out->buffered_is_stderr = is_stderr;
@@ -618,7 +621,7 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 	 * overflowed: the bytes accepted before the cap are still the script's
 	 * output and the host is still owed them in order.
 	 */
-	if (!luaext_output_flush(sandbox, false)) {
+	if (flush_failed || !luaext_output_flush(sandbox, false)) {
 		/* Normally raises the callback's own exception and never returns. The
 		 * cached fcc cannot be refused by the engine, so the exception-free
 		 * arrival here is the coroutine sweep declining to raise -- which
