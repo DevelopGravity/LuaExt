@@ -16,12 +16,13 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
  * The function that pushes a host callback's result runs under lua_pcall and
- * trusts two light userdata arguments. A finaliser the collector runs during
- * that conversion has that frame as its caller, so getinfo(2, "f").func used
- * to hand the script the trampoline itself; calling it with nil dereferenced
- * NULL. Finalisers fire on a collector step, so the garbage is built and the
- * collector tuned to make one land inside the conversion; the assertions are on
- * what the script was given, not on how often the step landed there.
+ * trusts its arguments. A finaliser the collector runs during that conversion
+ * has that frame as its caller, so what getinfo(2, "f") returns for it must not
+ * be the trampoline: a script that kept it and called it later would be calling
+ * internal code with arguments of its own choosing. Finalisers fire on a
+ * collector step, so the garbage is built and the collector tuned to make one
+ * land inside the conversion; the assertions are on what the script is given,
+ * not on how often the step landed there.
  */
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: Capabilities::untrusted()->with(debugIntrospect: true, gcControl: true),
