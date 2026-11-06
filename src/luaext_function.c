@@ -14,6 +14,7 @@
 
 #include "luaext_function.h"
 
+#include "luaext_alloc.h"
 #include "luaext_convert.h"
 #include "luaext_error.h"
 #include "luaext_exec.h"
@@ -204,7 +205,7 @@ static void luaext_function_invoke(zval *this_zv, zval *return_value, zval *args
  * a string for the host already honours.
  *
  * lua_dump itself is a different matter: it allocates inside the interpreter (a
- * table of the string constants it has already written, among other things), so
+ * table of the strings it has already written, among other things), so
  * the memory budget can refuse it and the refusal raises. It therefore runs
  * under lua_pcall, in luaext_function_dump_protected(); this struct lives in the
  * caller's frame, outside that call, so the raise never unwinds the buffer.
@@ -390,9 +391,18 @@ ZEND_METHOD(DevelopGravity_LuaExt_LuaFunction, dump)
 	 * that is actually executing. */
 	L = luaext_exec_state(sandbox);
 
-	/* The function, then the protected helper, its copy of the function and the
-	 * context. */
+	/* The function, the protected helper and the context, plus one spare. A
+	 * refusal while growing is the budget, not a stack limit, so it is reported
+	 * as the memory limit, as luaext_convert_ref does. */
+	size_t refusals_before = luaext_alloc_refusals(sandbox);
+
 	if (!lua_checkstack(L, 4)) {
+		if (luaext_alloc_refusals(sandbox) != refusals_before) {
+			zend_throw_exception(luaext_ce_memory_limit_error,
+								 "Cannot dump a LuaFunction: not enough memory", 0);
+			RETURN_THROWS();
+		}
+
 		zend_throw_exception(luaext_ce_runtime_error,
 							 "Cannot dump a LuaFunction: the interpreter stack cannot grow", 0);
 		RETURN_THROWS();
@@ -447,15 +457,18 @@ ZEND_METHOD(DevelopGravity_LuaExt_LuaFunction, dump)
 
 	if (call_status != LUA_OK) {
 		const char *message = lua_tostring(L, -1);
+		bool refused = call_status == LUA_ERRMEM;
 
 		smart_str_free(&ctx.buf);
 
+		if (message == NULL) {
+			message = refused ? "the interpreter ran out of memory" : "the interpreter failed";
+		}
+
 		/* Only the allocator can refuse here, so the class is the honest one;
 		 * anything else is reported as the interpreter failing, not as a limit. */
-		zend_throw_exception_ex(call_status == LUA_ERRMEM ? luaext_ce_memory_limit_error
-														  : luaext_ce_runtime_error,
-								0, "Cannot dump a LuaFunction: %s",
-								message != NULL ? message : "the interpreter ran out of memory");
+		zend_throw_exception_ex(refused ? luaext_ce_memory_limit_error : luaext_ce_runtime_error, 0,
+								"Cannot dump a LuaFunction: %s", message);
 		lua_pop(L, 1);
 		RETURN_THROWS();
 	}

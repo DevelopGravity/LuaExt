@@ -16,10 +16,10 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 // Lua 5.5's dumper allocates while it writes: a table of the string constants it
-// has already emitted grows once per distinct constant. A function with many of
+// has already emitted grows once per distinct string. A function with many of
 // them, dumped with the arena nearly full, makes the budget refuse an allocation
-// inside lua_dump itself. With nothing protecting that call the raise reached
-// the panic function and ended the request.
+// inside lua_dump itself. An unprotected raise here would reach the panic
+// function and end the request.
 $source = 'local constants = {}' . "\n";
 
 for ($index = 0; $index < 5000; $index++) {

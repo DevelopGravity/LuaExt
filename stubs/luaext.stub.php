@@ -1115,6 +1115,9 @@ final class LuaFunction
      * Serialise to precompiled bytecode.
      *
      * @throws Exception\CapabilityError if the dumpBytecode capability is not enabled.
+     * @throws Exception\ClosedSandboxError if the sandbox is closed or the handle no longer references a function.
+     * @throws Exception\MemoryLimitError if the memory budget refuses an allocation while dumping.
+     * @throws Exception\RuntimeError if the function wraps a PHP callable, or the dump exceeds Limits::$maxStringLength.
      */
     public function dump(bool $strip = true): string {}
 
