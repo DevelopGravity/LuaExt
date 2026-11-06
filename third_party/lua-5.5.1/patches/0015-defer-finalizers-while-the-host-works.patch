@@ -12,8 +12,10 @@ from a cycle. While it answers non-zero the cycle runs and frees everything
 it can, and the queued finalizers wait for the next collection, as in an
 emergency collection (which already skips them for the same reason). Close
 and an explicit collectgarbage("collect") from a script are unaffected: the
-extension answers zero inside a timed window, and lua_close() calls the
-finalizers directly.
+extension answers zero inside the outermost timed window, and lua_close() calls
+the finalizers directly. It answers non-zero for as long as a host frame is
+open (a callback, a filesystem or resolver call), nested entries included, so
+a finalizer only ever runs in the window whose fatal latch it sets.
 
 Behind LUAEXT_LUA_HOOKS, so a build without it is byte-identical to
 stock upstream Lua.
@@ -64,12 +66,12 @@ stock upstream Lua.
     error propagates instead of becoming a warning. Allocates nothing and never
     raises. */
  extern int luaext_fatal_pending(struct lua_State *L);
-+/* Non-zero while the host is working outside a timed window (or inside a
-+   host callback that paused the clocks). Defined by the extension
++/* Non-zero while the host is working outside a timed window, or while any host
++   frame (callback, filesystem, resolver) is open. Defined by the extension
 +   (src/luaext_timers.c). 'lgc.c' asks before calling a __gc finalizer: the
 +   collector keeps running and reclaiming, but a finalizer is script code and
-+   must only ever run where the limits can stop it. Deferred finalizers stay
-+   queued, exactly as in an emergency collection, and run at the next window. */
++   must only run where the limits can stop it, in the window of the call that
++   owns it. Deferred finalizers stay queued, as in an emergency collection. */
 +extern int luaext_finalizers_deferred(struct lua_State *L);
  #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
  /* The hot-path load is relaxed: it only answers "is anything pending?", and

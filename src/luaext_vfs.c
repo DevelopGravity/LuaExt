@@ -217,7 +217,10 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 
 	luaext_timers_span_begin(sandbox, &sandbox->vfs_span_depth, &host_span);
 
+	/* A host frame: finalisers wait until it has returned (luaext_finalizers_deferred). */
+	sandbox->in_host_service++;
 	zend_call_known_instance_method(fn, Z_OBJ(sandbox->filesystem_zv), result, argc, args);
+	sandbox->in_host_service--;
 
 	luaext_timers_span_end(sandbox, &sandbox->vfs_span_depth, &host_span,
 						   &sandbox->vfs_time_wall_ns, &sandbox->vfs_time_cpu_ns);

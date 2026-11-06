@@ -560,7 +560,10 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 
 		luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span);
 
+		/* A host frame: finalisers wait until it has returned (luaext_finalizers_deferred). */
+		sandbox->in_host_service++;
 		zend_call_known_instance_method(fn, Z_OBJ(sandbox->module_resolver_zv), &result, 2, args);
+		sandbox->in_host_service--;
 
 		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
 							   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);

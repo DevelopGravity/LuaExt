@@ -467,11 +467,23 @@ int luaext_finalizers_deferred(lua_State *L)
 	}
 
 	/*
-	 * A finaliser is about to run as script code. With billHostTime on, nothing
-	 * is parked across a callback, so host work inside a callback that forked can
-	 * reach this point in the child before the callback returns. This is the one
-	 * place every such finaliser passes; the epoch check restarts the watchdog
-	 * thread there (one relaxed load when no fork happened).
+	 * A host frame is open between the running Lua and the outermost call: a
+	 * callback (billHostTime: true parks nothing across it), or a FileSystem or
+	 * resolver call. Anything nested that the host enters from there opens its
+	 * own fatal scope, so a finaliser run in that window would latch its fatal
+	 * on the nested call and the host could catch it, leaving the outer script
+	 * to carry on. Finalisers wait until the frame has returned into the
+	 * outermost window, where they latch on the call that owns them.
+	 */
+	if (sandbox->in_php > 0 || sandbox->in_host_service > 0) {
+		return 1;
+	}
+
+	/*
+	 * A finaliser is about to run as script code, in the outermost window. The
+	 * epoch check restarts the watchdog thread here if a fork happened since the
+	 * slot last looked (one relaxed load when none did): cheap defence for a
+	 * window whose own return-from-callback check did not run.
 	 */
 	luaext_watchdog_host_returned(sandbox->slot);
 	luaext_timers_settle_enforcer(sandbox);
@@ -522,8 +534,12 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 			(void)luaext_watchdog_resume(sandbox->slot, frame->was_paused);
 			luaext_timers_settle_enforcer(sandbox);
 
-			/* The clocks are live again, so finalisers may run; leave_lua puts it back. */
-			luaext_timers_gc_unpark(sandbox);
+			/*
+			 * The collector stays parked: this entry sits inside a host frame, and
+			 * a finaliser that ran in this window would latch its fatal on this
+			 * nested call's scope instead of the outer call's. They run once the
+			 * frame has returned into the outermost window.
+			 */
 		} else {
 			/*
 			 * Nothing was paused (billHostTime), so resume() did not run. If the
@@ -637,7 +653,11 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask)
 	(void)luaext_watchdog_resume(sandbox->slot, mask);
 	luaext_timers_settle_enforcer(sandbox);
 
-	/* Only inside a window, and only once nothing is paused any more. */
+	/*
+	 * Only inside a window, and only once nothing is paused any more. Inside a
+	 * host frame the finaliser question is answered by luaext_finalizers_deferred
+	 * whatever this flag says.
+	 */
 	if (sandbox->in_lua > 0 && luaext_watchdog_pause_mask(sandbox->slot) == 0) {
 		luaext_timers_gc_unpark(sandbox);
 	}

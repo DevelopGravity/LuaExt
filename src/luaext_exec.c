@@ -189,9 +189,14 @@ bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len
 		luaext_error_throw_from_lua(sandbox, L, status);
 		luaext_fatal_scope_leave(sandbox, &latch_scope);
 
-		/* The chunk never ran, so there is no stack behind that error. This is
-		 * the only place that knows the name it was compiled under. */
-		luaext_error_attach_compile_context(chunk_name);
+		/* A syntax error means the chunk never ran, so there is no stack behind
+		 * it. This is the only place that knows the name it was compiled under.
+		 * Any other failure is a fatal a finaliser raised during the parse, which
+		 * has nothing to do with the chunk being compiled: no frame is invented. */
+		if (status == LUA_ERRSYNTAX) {
+			luaext_error_attach_compile_context(chunk_name);
+		}
+
 		return false;
 	}
 
@@ -587,9 +592,11 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
  * bracket, and that is a decision rather than an omission. Both run inside a
  * lua_pcall trampoline, so they do execute interpreter code -- but every lookup
  * is raw, no metamethod can run, and the work is bounded by the length of the
- * path. They also run with finalisers deferred (see luaext_timers_gc_park, which
- * covers a call from inside a callback that paused the clocks too), so no
- * finaliser can run either. Arming them would put a lock acquisition and
+ * path. They also run with finalisers deferred (the collector parks outside a
+ * window and while a callback has paused the clocks, and
+ * luaext_finalizers_deferred answers yes for as long as any host callback,
+ * FileSystem or resolver frame is open, billHostTime or not), so no finaliser
+ * can run either. Arming them would put a lock acquisition and
  * a clock read on every getGlobal() and setGlobal() to bound something that
  * cannot run away. The rawness and the deferred finalisers are what make that
  * safe: if a future change ever lets a metamethod run here, the bracket has to
