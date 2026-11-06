@@ -486,7 +486,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise(lua_State *L, luaext_err_kind ki
  * is about to release, and never releasing the scratch leaked the hooked
  * message on every raise.
  */
-static zend_string *luaext_error_exception_message(zend_object *exception)
+static zend_string *luaext_error_exception_message(luaext_sandbox *sandbox, zend_object *exception)
 {
 	zend_class_entry *scope =
 		instanceof_function(exception->ce, zend_ce_error) ? zend_ce_error : zend_ce_exception;
@@ -495,6 +495,9 @@ static zend_string *luaext_error_exception_message(zend_object *exception)
 	zend_string *copy = NULL;
 
 	ZVAL_UNDEF(&holder);
+
+	/* A hooked $message runs host PHP, and so does releasing what it returned. */
+	luaext_host_frame_enter(sandbox);
 	message = zend_read_property_ex(scope, exception, ZSTR_KNOWN(ZEND_STR_MESSAGE), true, &holder);
 
 	if (message != NULL && Z_TYPE_P(message) == IS_STRING) {
@@ -502,6 +505,7 @@ static zend_string *luaext_error_exception_message(zend_object *exception)
 	}
 
 	zval_ptr_dtor(&holder);
+	luaext_host_frame_leave(sandbox);
 
 	return copy;
 }
@@ -533,11 +537,15 @@ static size_t luaext_error_saturating_add(size_t left, size_t right)
  * An estimate that errs low is acceptable; one a script can drive unbounded
  * is not, so every walk here has a fixed ceiling and the sums saturate.
  */
-static size_t luaext_error_retained_cost(zend_object *exception, size_t message_len,
-										 size_t argument_bytes)
+static size_t luaext_error_retained_cost(luaext_sandbox *sandbox, zend_object *exception,
+										 size_t message_len, size_t argument_bytes)
 {
 	size_t cost = luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, message_len);
 	zend_object *current = exception;
+
+	/* Every property read below can run a hook, and releasing its result can run a
+	 * destructor: host PHP that may re-enter the sandbox. */
+	luaext_host_frame_enter(sandbox);
 
 	for (int link = 0; current != NULL && link <= LUAEXT_ERROR_RETAINED_PREVIOUS_LINKS; link++) {
 		zend_class_entry *scope =
@@ -632,6 +640,8 @@ static size_t luaext_error_retained_cost(zend_object *exception, size_t message_
 		zval_ptr_dtor(&holder);
 		current = next;
 	}
+
+	luaext_host_frame_leave(sandbox);
 
 	return cost;
 }
@@ -772,7 +782,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	error = luaext_error_push(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal, "", 0);
 	sandbox = LUAEXT_SB(L);
 
-	message = luaext_error_exception_message(exception);
+	message = luaext_error_exception_message(sandbox, exception);
 
 	if (message != NULL) {
 		message_length = ZSTR_LEN(message);
@@ -821,9 +831,10 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 				: luaext_fatal_latch_available(sandbox)	   ? LUAEXT_RETENTION_VIA_LATCH
 				: (sandbox != NULL && sandbox->in_lua > 0) ? LUAEXT_RETENTION_NONE
 														   : LUAEXT_RETENTION_CHARGED;
-	retained_cost = retention != LUAEXT_RETENTION_CHARGED
-						? 0
-						: luaext_error_retained_cost(exception, message_length, argument_bytes);
+	retained_cost =
+		retention != LUAEXT_RETENTION_CHARGED
+			? 0
+			: luaext_error_retained_cost(sandbox, exception, message_length, argument_bytes);
 
 	if (error != NULL) {
 		bool retain = false;
@@ -869,7 +880,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 			GC_ADDREF(exception);
 
 			/* From here the error travels as a Lua value. */
-			zend_clear_exception();
+			luaext_host_exception_clear(sandbox);
 		} else {
 			/*
 			 * The object is dropped, and released right here so its memory
@@ -1745,6 +1756,9 @@ void luaext_fatal_scope_enter(luaext_sandbox *sandbox, luaext_fatal_scope *scope
 	if (scope->nested) {
 		scope->outer = sandbox->fatal;
 		memset(&sandbox->fatal, 0, sizeof(sandbox->fatal));
+
+		/* Finalisers wait for this scope to close (luaext_finalizers_deferred). */
+		sandbox->nested_scope_depth++;
 	}
 }
 
@@ -1757,6 +1771,7 @@ void luaext_fatal_scope_leave(luaext_sandbox *sandbox, luaext_fatal_scope *scope
 	/* Whatever the inner call latched and did not deliver ends with it. */
 	luaext_fatal_clear(sandbox);
 	sandbox->fatal = scope->outer;
+	sandbox->nested_scope_depth--;
 }
 
 int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_count,

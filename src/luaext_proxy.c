@@ -19,6 +19,7 @@
 #include "luaext_exec.h"
 #include "luaext_phpcall.h"
 #include "luaext_sandbox.h"
+#include "luaext_timers.h"
 
 #include <lauxlib.h>
 #include <lua.h>
@@ -590,6 +591,7 @@ static int luaext_proxy_new_call(lua_State *L)
 	luaext_proxy_ud *slot;
 	zend_object *object;
 	zval instance;
+	zend_result init_status;
 
 	/* Before any read of the record: retirement revoked the anchor, and the
 	 * record a stale alias would name may already be reclaimed. */
@@ -627,7 +629,11 @@ static int luaext_proxy_new_call(lua_State *L)
 	 */
 	slot = luaext_proxy_push_shell(sandbox, L, cls);
 
-	if (object_init_ex(&instance, cls->ce) == FAILURE) {
+	luaext_host_frame_enter(sandbox);
+	init_status = object_init_ex(&instance, cls->ce);
+	luaext_host_frame_leave(sandbox);
+
+	if (init_status == FAILURE) {
 		/* The blank shell is collected as any garbage; zero magic no-ops its
 		 * finaliser. Nothing is owned. */
 		luaext_error_raise_from_exception(L);
@@ -675,8 +681,9 @@ static int luaext_proxy_new_call(lua_State *L)
 	object = Z_OBJ(instance);
 	luaext_proxy_bind(sandbox, slot, cls, object);
 
-	/* Lua owns it now; the local reference goes before anything can raise. */
-	zval_ptr_dtor(&instance);
+	/* Lua owns it now; the local reference goes before anything can raise. The drop
+	 * registers a collector root, and a full root buffer runs destructors here. */
+	luaext_host_zval_release(sandbox, &instance);
 
 	/* Stack: [arg1..argN, proxy] -> [proxy, arg1..argN], so the arguments sit
 	 * above first_arg and the proxy survives the call as slot 1. */

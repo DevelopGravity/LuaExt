@@ -38,6 +38,7 @@
 #include "luaext_alloc.h"
 #include "luaext_error.h"
 #include "luaext_proxy.h"
+#include "luaext_timers.h"
 
 #include <lauxlib.h>
 #include <lua.h>
@@ -1285,7 +1286,7 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 			size_t insert_cost = luaext_convert_insert_cost(target, &child, &transient);
 
 			if (!luaext_convert_account(ctx, insert_cost, transient, step)) {
-				zval_ptr_dtor(&element);
+				luaext_host_zval_release(ctx->sandbox, &element);
 				goto failed;
 			}
 		}
@@ -1301,7 +1302,7 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 
 failed:
 	lua_settop(L, top);
-	zval_ptr_dtor(out);
+	luaext_host_zval_release(ctx->sandbox, out);
 	ZVAL_NULL(out);
 
 	return false;
@@ -1536,7 +1537,9 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	luaext_convert_settle(&ctx);
 
 	if (!converted) {
+		luaext_host_frame_enter(sandbox);
 		zval_ptr_dtor(out);
+		luaext_host_frame_leave(sandbox);
 		array_init(out);
 	}
 

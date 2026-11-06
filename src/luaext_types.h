@@ -533,6 +533,16 @@ struct luaext_sandbox {
 	int in_host_service;
 
 	/*
+	 * Depth of open nested luaext_fatal_scope frames: entries into Lua made while
+	 * another call was already running. Each swaps the fatal latch, so a finaliser
+	 * of the outer script that ran inside one would latch its fatal on that nested
+	 * call, where the host can catch it. Counted here because a nested entry made
+	 * from host code that is not a callback frame (a destructor the engine runs
+	 * mid-construction) raises neither in_php nor in_host_service.
+	 */
+	int nested_scope_depth;
+
+	/*
 	 * Raising a Lua error longjmps past C cleanup, so it is only safe where no
 	 * frame holds an unreleased zval. Debug builds assert this is zero before
 	 * raising.

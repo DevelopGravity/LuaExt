@@ -483,6 +483,17 @@ int luaext_finalizers_deferred(lua_State *L)
 	}
 
 	/*
+	 * A nested scope is open whatever host code got us there. The engine runs
+	 * destructors of its own accord (the cycle collector fires when a reference
+	 * is dropped, an autoloader runs mid-instantiation), and one of them can
+	 * enter the sandbox with none of the frames above counted. The scope itself
+	 * is the one thing every nested entry that swaps the latch passes through.
+	 */
+	if (sandbox->nested_scope_depth > 0) {
+		return 1;
+	}
+
+	/*
 	 * A finaliser is about to run as script code, in the outermost window. The
 	 * epoch check restarts the watchdog thread here if a fork happened since the
 	 * slot last looked (one relaxed load when none did): cheap defence for a

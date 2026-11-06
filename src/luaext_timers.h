@@ -206,6 +206,30 @@ static inline void luaext_host_exception_clear(luaext_sandbox *sandbox)
 	sandbox->in_host_service--;
 }
 
+/*
+ * Brackets host PHP the engine may run of its own accord, where no zval of ours
+ * is being released and so luaext_host_zval_release does not fit: an
+ * instantiation that autoloads or evaluates class constants, or a property read
+ * that runs a hook. Anything that code does to the sandbox is a nested entry, and
+ * with no frame open the outer script's finalisers would run in its window
+ * (luaext_finalizers_deferred). A NULL sandbox is a no-op. Neither half can
+ * longjmp, and a zend_bailout between them strands the count, which only ever
+ * defers finalisers further.
+ */
+static inline void luaext_host_frame_enter(luaext_sandbox *sandbox)
+{
+	if (sandbox != NULL) {
+		sandbox->in_host_service++;
+	}
+}
+
+static inline void luaext_host_frame_leave(luaext_sandbox *sandbox)
+{
+	if (sandbox != NULL) {
+		sandbox->in_host_service--;
+	}
+}
+
 /* A callback that paused and forgot to resume does not get to keep the pause.
  * Called as a PHP callback returns. */
 void luaext_timers_php_returned(luaext_sandbox *sandbox);

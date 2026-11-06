@@ -548,6 +548,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	int index;
 	int status = LUA_OK;
 	bool converted = true;
+	bool arguments_gc_was_parked;
 	luaext_phpcall_args_verdict verdict = LUAEXT_PHPCALL_ARGS_OK;
 	char gate_message[384];
 	uint64_t call_started_ns = 0;
@@ -631,6 +632,18 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	 * given back. Without it a script can hand a callback a large string or
 	 * table and make the process hold a second copy that memoryBytes never saw.
 	 */
+	/*
+	 * Finalisers wait for the walk, as they do for a result's. Converting a
+	 * function or userdata argument creates the registry's refs table the first
+	 * time one crosses, and those Lua allocations are collector steps: a
+	 * finaliser that ran then could rehash the table being walked, and the
+	 * "invalid key to next" it provoked would raise past frames that own zvals
+	 * and memory charges. The prior state comes back afterwards, so a nested
+	 * call made from a callback stays parked as its enclosing frame left it.
+	 */
+	arguments_gc_was_parked = sandbox->gc_parked;
+	luaext_timers_gc_park(sandbox);
+
 	for (index = 0; index < argc && converted; index++) {
 		size_t billed = 0;
 
@@ -641,6 +654,8 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * already charged for the part it built. */
 		content_bytes += billed;
 	}
+
+	sandbox->gc_parked = arguments_gc_was_parked;
 
 	/*
 	 * The strict gate, between conversion and dispatch: arity and each

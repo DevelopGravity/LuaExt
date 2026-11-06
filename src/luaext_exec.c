@@ -595,11 +595,12 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
  * bracket, and that is a decision rather than an omission. Both run inside a
  * lua_pcall trampoline, so they do execute interpreter code -- but every lookup
  * is raw, no metamethod can run, and the work is bounded by the length of the
- * path. They also run with finalisers deferred (the collector parks outside a
- * window and while a callback has paused the clocks, and
- * luaext_finalizers_deferred answers yes for as long as any host callback,
- * FileSystem or resolver frame is open, billHostTime or not), so no finaliser
- * can run either. Arming them would put a lock acquisition and
+ * path. They also run with finalisers deferred, so no finaliser can run either:
+ * outside a window the collector is parked, and inside one each opens a nested
+ * fatal scope, which luaext_finalizers_deferred treats as a reason to wait
+ * however the host got there (a callback, a FileSystem or resolver call, or a
+ * destructor the engine ran of its own accord). Arming them would put a lock
+ * acquisition and
  * a clock read on every getGlobal() and setGlobal() to bound something that
  * cannot run away. The rawness and the deferred finalisers are what make that
  * safe: if a future change ever lets a metamethod run here, the bracket has to
