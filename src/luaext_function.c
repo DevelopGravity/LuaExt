@@ -203,6 +203,12 @@ static void luaext_function_invoke(zval *this_zv, zval *return_value, zval *args
  * (`limit`, 0 = unbounded) -- the same ceiling every other way of materialising
  * a string for the host already honours.
  *
+ * lua_dump itself is a different matter: it allocates inside the interpreter (a
+ * table of the string constants it has already written, among other things), so
+ * the memory budget can refuse it and the refusal raises. It therefore runs
+ * under lua_pcall, in luaext_function_dump_protected(); this struct lives in the
+ * caller's frame, outside that call, so the raise never unwinds the buffer.
+ *
  * The buffer is NOT charged against the memory limit, and that is the rule
  * rather than an oversight: the callback bridge bills and discharges because it
  * owns its zvals and frees them when the call returns, but a dump is handed to
@@ -215,7 +221,11 @@ static void luaext_function_invoke(zval *this_zv, zval *return_value, zval *args
 typedef struct {
 	smart_str buf;
 	size_t limit;
+	bool strip;
 	bool failed;
+
+	/* lua_dump's own return value, read once the protected call is back. */
+	int status;
 } luaext_function_dump_ctx;
 
 static int luaext_function_dump_writer(lua_State *L, const void *chunk, size_t size, void *ud)
@@ -240,6 +250,26 @@ static int luaext_function_dump_writer(lua_State *L, const void *chunk, size_t s
 	if (size > 0) {
 		smart_str_appendl(&ctx->buf, (const char *)chunk, size);
 	}
+
+	return 0;
+}
+
+/*
+ * Run lua_dump under lua_pcall.
+ *
+ * Argument 1: the function to dump.
+ * Argument 2: the luaext_function_dump_ctx, as a light userdata.
+ *
+ * Nothing owned by this frame survives a raise, so the only thing it holds is
+ * the context pointer; the buffer belongs to the caller.
+ */
+static int luaext_function_dump_protected(lua_State *L)
+{
+	luaext_function_dump_ctx *ctx = (luaext_function_dump_ctx *)lua_touserdata(L, 2);
+
+	/* lua_dump takes the function from the top of the stack. */
+	lua_settop(L, 1);
+	ctx->status = lua_dump(L, luaext_function_dump_writer, ctx, ctx->strip ? 1 : 0);
 
 	return 0;
 }
@@ -328,6 +358,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_LuaFunction, dump)
 	lua_State *L;
 	bool strip = true;
 	int status;
+	int call_status;
 
 	ZEND_PARSE_PARAMETERS_START(0, 1)
 	Z_PARAM_OPTIONAL
@@ -359,7 +390,9 @@ ZEND_METHOD(DevelopGravity_LuaExt_LuaFunction, dump)
 	 * that is actually executing. */
 	L = luaext_exec_state(sandbox);
 
-	if (!lua_checkstack(L, 2)) {
+	/* The function, then the protected helper, its copy of the function and the
+	 * context. */
+	if (!lua_checkstack(L, 4)) {
 		zend_throw_exception(luaext_ce_runtime_error,
 							 "Cannot dump a LuaFunction: the interpreter stack cannot grow", 0);
 		RETURN_THROWS();
@@ -395,13 +428,39 @@ ZEND_METHOD(DevelopGravity_LuaExt_LuaFunction, dump)
 		RETURN_THROWS();
 	}
 
-	/* The writer must not raise; it reports through ctx.failed instead. */
+	/*
+	 * lua_dump allocates inside the interpreter, and a refused allocation raises.
+	 * With no protected call underneath, that raise would reach the panic
+	 * function (a fatal error) from plain PHP, or unwind this frame and the
+	 * callback's PHP frames above it from inside a host callback. The writer
+	 * itself must not raise; it reports through ctx.failed instead.
+	 */
 	ctx.limit = sandbox->policy.limits.max_string_length;
-	LUAEXT_NO_RAISE_BEGIN(L);
-	status = lua_dump(L, luaext_function_dump_writer, &ctx, strip ? 1 : 0);
-	LUAEXT_NO_RAISE_END(L);
+	ctx.strip = strip;
+	ctx.status = 0;
 
-	lua_pop(L, 1);
+	lua_pushcfunction(L, luaext_function_dump_protected);
+	lua_insert(L, -2);
+	lua_pushlightuserdata(L, &ctx);
+
+	call_status = luaext_pcall_internal(sandbox, L, 2, 0);
+
+	if (call_status != LUA_OK) {
+		const char *message = lua_tostring(L, -1);
+
+		smart_str_free(&ctx.buf);
+
+		/* Only the allocator can refuse here, so the class is the honest one;
+		 * anything else is reported as the interpreter failing, not as a limit. */
+		zend_throw_exception_ex(call_status == LUA_ERRMEM ? luaext_ce_memory_limit_error
+														  : luaext_ce_runtime_error,
+								0, "Cannot dump a LuaFunction: %s",
+								message != NULL ? message : "the interpreter ran out of memory");
+		lua_pop(L, 1);
+		RETURN_THROWS();
+	}
+
+	status = ctx.status;
 
 	if (ctx.failed) {
 		smart_str_free(&ctx.buf);
