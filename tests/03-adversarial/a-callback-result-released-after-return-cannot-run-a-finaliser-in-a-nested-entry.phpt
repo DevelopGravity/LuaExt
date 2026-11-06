@@ -76,7 +76,12 @@ foreach ([false, true] as $billHostTime) {
 	}
 
 	printf("destructor's nested eval caught: %s\n", implode(', ', array_keys(Unregistered::$caught)) ?: 'nothing');
-	printf("probe advanced to GRANTED: %s\n", $sandbox->eval('return probe')[0] === 'GRANTED' ? 'yes' : 'no');
+	/* Read without entering Lua: the uncollected __gc object could run its finaliser inside a check eval(). */
+	try {
+		printf("probe advanced to GRANTED: %s\n", $sandbox->getGlobal('probe') === 'GRANTED' ? 'yes' : 'no');
+	} catch (Throwable $error) {
+		printf("probe check threw %s\n", (new ReflectionClass($error))->getShortName());
+	}
 	$sandbox->close();
 }
 ?>

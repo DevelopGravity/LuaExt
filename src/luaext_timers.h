@@ -36,6 +36,8 @@
 
 #include "luaext_types.h"
 
+#include <zend_exceptions.h>
+
 #include <lua.h>
 
 /* -------------------------------------------------------------------------
@@ -180,6 +182,27 @@ static inline void luaext_host_zval_release(luaext_sandbox *sandbox, zval *value
 {
 	sandbox->in_host_service++;
 	zval_ptr_dtor(value);
+	sandbox->in_host_service--;
+}
+
+/*
+ * Clears the pending host exception while still counting as a host frame. Dropping
+ * the last reference runs host PHP -- the exception's own __destruct, or one on an
+ * object it owns through getPrevious() or a property -- which can re-enter the
+ * sandbox; with no frame open that nested entry would let the outer script's
+ * finalisers run in its window and latch their fatal on the nested call
+ * (luaext_finalizers_deferred). The clear itself cannot longjmp. A NULL sandbox
+ * (none left to defer for) just clears.
+ */
+static inline void luaext_host_exception_clear(luaext_sandbox *sandbox)
+{
+	if (sandbox == NULL) {
+		zend_clear_exception();
+		return;
+	}
+
+	sandbox->in_host_service++;
+	zend_clear_exception();
 	sandbox->in_host_service--;
 }
 

@@ -267,7 +267,7 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 			zval_ptr_dtor(&scratch);
 		}
 
-		zend_clear_exception();
+		luaext_host_exception_clear(sandbox);
 
 		if (Z_TYPE_P(result) != IS_UNDEF) {
 			luaext_host_zval_release(sandbox, result);
@@ -1895,7 +1895,7 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 						zend_is_graceful_exit(EG(exception))) {
 						pending_on_entry = true;
 					} else {
-						zend_clear_exception();
+						luaext_host_exception_clear(sandbox);
 
 						/*
 						 * Clearing ran that exception's destructor, which may
