@@ -297,8 +297,9 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
 
 	sandbox->in_php--;
 
-	zval_ptr_dtor(&args[0]);
-	zval_ptr_dtor(&callback_result);
+	/* Still a host frame: the callback's result can carry a destructor. */
+	luaext_host_zval_release(sandbox, &args[0]);
+	luaext_host_zval_release(sandbox, &callback_result);
 
 	return EG(exception) == NULL;
 }

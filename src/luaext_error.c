@@ -22,6 +22,7 @@
 
 #include "luaext_alloc.h"
 #include "luaext_defer.h"
+#include "luaext_timers.h"
 
 #include <lauxlib.h>
 #include <lua.h>
@@ -888,7 +889,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 			 * LUAEXT_ERROR_DRAIN_LIMIT the next exception is left pending and
 			 * surfaces from the call like any other uncleared host exception.
 			 */
-			zend_clear_exception();
+			luaext_host_exception_clear(sandbox);
 
 			/*
 			 * A destructor that called exit() leaves PHP's unwind sentinel
@@ -899,7 +900,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 				 EG(exception) != NULL && drain < LUAEXT_ERROR_DRAIN_LIMIT &&
 				 !zend_is_unwind_exit(EG(exception)) && !zend_is_graceful_exit(EG(exception));
 				 drain++) {
-				zend_clear_exception();
+				luaext_host_exception_clear(sandbox);
 			}
 
 			/* Route it as the exit case above does: a fatal abort, so the script

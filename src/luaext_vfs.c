@@ -267,10 +267,10 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 			zval_ptr_dtor(&scratch);
 		}
 
-		zend_clear_exception();
+		luaext_host_exception_clear(sandbox);
 
 		if (Z_TYPE_P(result) != IS_UNDEF) {
-			zval_ptr_dtor(result);
+			luaext_host_zval_release(sandbox, result);
 			ZVAL_UNDEF(result);
 		}
 
@@ -284,7 +284,7 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 	 * through the boundary intact.
 	 */
 	if (Z_TYPE_P(result) != IS_UNDEF) {
-		zval_ptr_dtor(result);
+		luaext_host_zval_release(sandbox, result);
 		ZVAL_UNDEF(result);
 	}
 
@@ -945,7 +945,7 @@ bool luaext_vfs_probe_file(lua_State *L, luaext_sandbox *sandbox, zend_string *p
 		*is_file = !(flag != NULL && Z_TYPE_P(flag) == IS_TRUE);
 	}
 
-	zval_ptr_dtor(&result);
+	luaext_host_zval_release(sandbox, &result);
 
 	return true;
 }
@@ -1258,7 +1258,7 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 	zval_ptr_dtor(&args[0]);
 
 	if (Z_TYPE(result) != IS_ARRAY) {
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 		LUAEXT_NO_RAISE_END(L);
 		return true;
 	}
@@ -1310,13 +1310,13 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 				is_dir = flag != NULL && Z_TYPE_P(flag) == IS_TRUE;
 			}
 
-			zval_ptr_dtor(&stat_result);
+			luaext_host_zval_release(sandbox, &stat_result);
 		} else if (refusal != NULL) {
 			zend_string_release(refusal);
 		} else {
 			zval_ptr_dtor(&stat_args[0]);
 			smart_str_free(&child);
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 			LUAEXT_NO_RAISE_END(L);
 			return false;
 		}
@@ -1326,7 +1326,7 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 		if (is_dir) {
 			if (!luaext_vfs_count_files(L, sandbox, ZSTR_VAL(child.s), ceiling, depth + 1, count)) {
 				smart_str_free(&child);
-				zval_ptr_dtor(&result);
+				luaext_host_zval_release(sandbox, &result);
 				LUAEXT_NO_RAISE_END(L);
 				return false;
 			}
@@ -1338,7 +1338,7 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 	}
 	ZEND_HASH_FOREACH_END();
 
-	zval_ptr_dtor(&result);
+	luaext_host_zval_release(sandbox, &result);
 
 	LUAEXT_NO_RAISE_END(L);
 
@@ -1513,7 +1513,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 		}
 
 		exists = Z_TYPE(result) == IS_TRUE;
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 	}
 
 	if (!exists && !writable) {
@@ -1580,7 +1580,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 				return false;
 			}
 
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 		}
 
 		if (append && exists) {
@@ -1604,7 +1604,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 				}
 			}
 
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 		}
 
 		return true;
@@ -1625,7 +1625,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 		}
 
 		if (Z_TYPE(result) != IS_STRING) {
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 			luaext_vfs_handle_release(sandbox, handle);
 			luaext_vfs_handle_forget(L, -1);
 			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
@@ -1640,7 +1640,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 		 */
 		luaext_vfs_note_bytes(sandbox, Z_STRLEN(result));
 		handle->buffer = zend_string_copy(Z_STR(result));
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 
 		if (!luaext_vfs_charge_buffer_public(L, sandbox, handle, ZSTR_LEN(handle->buffer))) {
 			luaext_vfs_handle_release(sandbox, handle);
@@ -1725,7 +1725,7 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 		}
 
 		luaext_vfs_note_bytes(sandbox, sent);
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 
 		/* The file exists now, so a slot taken for it at open is spent. */
 		luaext_vfs_note_ghost_written(sandbox, handle, was_ghost);
@@ -1895,7 +1895,7 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 						zend_is_graceful_exit(EG(exception))) {
 						pending_on_entry = true;
 					} else {
-						zend_clear_exception();
+						luaext_host_exception_clear(sandbox);
 
 						/*
 						 * Clearing ran that exception's destructor, which may

@@ -799,13 +799,14 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		LUAEXT_NO_RAISE_BEGIN(L);
 	}
 
+	/* Still a host frame: a destructor these releases run can re-enter the sandbox. */
 	if (Z_TYPE(result) != IS_UNDEF) {
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 		ZVAL_UNDEF(&result);
 	}
 
 	for (index = 0; index < argc; index++) {
-		zval_ptr_dtor(&params[index]);
+		luaext_host_zval_release(sandbox, &params[index]);
 	}
 
 	/*
