@@ -542,6 +542,7 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 	size_t accepted;
 	bool overflowed;
 	bool flush_failed = false;
+	bool keep_bytes = true;
 
 	/* Teardown can still reach a print from a finaliser. Nothing to record and
 	 * nothing to report. */
@@ -565,12 +566,23 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 	 * recorded below, as they are when the flush after an append fails, but
 	 * nothing more is handed to the callback while the exception is
 	 * outstanding; it is raised at this write instead.
+	 *
+	 * The callback may also have written into this sandbox before it threw,
+	 * leaving bytes of the other channel pending. Joining them would relabel
+	 * those bytes, so the new bytes are counted but not kept; the pending ones
+	 * stay owed under their own channel.
 	 */
 	if (is_stderr != out->buffered_is_stderr && smart_str_get_len(&out->buf) > 0) {
 		flush_failed = !luaext_output_flush(sandbox, true);
+
+		if (flush_failed && smart_str_get_len(&out->buf) > 0) {
+			keep_bytes = false;
+		}
 	}
 
-	out->buffered_is_stderr = is_stderr;
+	if (keep_bytes) {
+		out->buffered_is_stderr = is_stderr;
+	}
 
 	/*
 	 * What fits. Reaching the cap exactly is not an overflow -- outputBytes is
@@ -603,7 +615,7 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 		out->truncated = true;
 	}
 
-	if (accepted > 0 && out->mode != (uint8_t)LUAEXT_OUTPUT_DISCARD) {
+	if (keep_bytes && accepted > 0 && out->mode != (uint8_t)LUAEXT_OUTPUT_DISCARD) {
 		if (!luaext_output_reserve(sandbox, accepted)) {
 			/* The memory budget, not the output budget, refused this. Saying so
 			 * is the point of the tri-state: the two limits are tuned
