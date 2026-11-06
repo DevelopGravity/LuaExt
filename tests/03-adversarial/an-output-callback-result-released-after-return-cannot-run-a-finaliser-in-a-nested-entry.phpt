@@ -68,7 +68,7 @@ foreach ([false, true] as $billHostTime) {
 	}
 
 	printf("destructor's nested eval caught: %s\n", implode(', ', array_keys(Reentering::$caught)) ?: 'nothing');
-	printf("probe advanced to GRANTED: %s\n", $sandbox->eval('return probe')[0] === 'GRANTED' ? 'yes' : 'no');
+	printf("probe advanced to GRANTED: %s\n", $sandbox->getGlobal('probe') === 'GRANTED' ? 'yes' : 'no');
 	$sandbox->close();
 }
 ?>
