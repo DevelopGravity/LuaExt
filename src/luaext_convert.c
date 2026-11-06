@@ -1577,7 +1577,8 @@ static int luaext_convert_refs_release_owner(lua_State *L)
 {
 	luaext_ref_owner *owner = (luaext_ref_owner *)lua_touserdata(L, 1);
 
-	if (owner == NULL || owner->sandbox == NULL) {
+	if (owner == NULL || lua_type(L, 1) != LUA_TUSERDATA ||
+		lua_rawlen(L, 1) != sizeof(luaext_ref_owner) || owner->sandbox == NULL) {
 		return 0;
 	}
 
@@ -1674,6 +1675,10 @@ static bool luaext_convert_freelist_push(luaext_sandbox *sandbox, int ref)
  */
 static int luaext_convert_ref_store(lua_State *L)
 {
+	if (lua_gettop(L) != 2 || !lua_isinteger(L, 2)) {
+		return luaL_error(L, "luaext: an internal function, not callable from a script");
+	}
+
 	(void)luaext_convert_refs_table(LUAEXT_SB(L), L, true);
 
 	lua_pushvalue(L, 1);

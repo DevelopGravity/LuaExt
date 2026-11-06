@@ -21,7 +21,7 @@ Everything here applies per-sandbox, gated by that sandbox's `Capabilities`. Two
 | `os` | LuaExt's own, **not** upstream's: `clock`, `date`, `difftime`, `time` under `osTime`; `getenv` under `osEnv` + allowlist | Same |
 | `io` | LuaExt's own, **not** upstream's. The output half (`io.write`, `io.stdout`, `io.stderr`) is unconditional; the filesystem half (`io.open`, `io.lines`, handles) needs `vfs` — see [io/os emulation](#ioos-emulation) | Same |
 | `package` | Upstream version **never linked into the binary**. LuaExt's replacement appears with the `require` capability and carries only `loaded`, `preload` and a read-only `path` — no `cpath`, `searchers` or `loadlib` | Same |
-| `debug` | `debug.traceback` only | Adds `debug.getinfo`/`getlocal`/`getupvalue` behind `debugIntrospect`; `debug.sethook` only via the separate `debugHooks` capability (mutually exclusive with a CPU *or* wall-clock limit — both must be cleared, see SECURITY.md) |
+| `debug` | `debug.traceback` only | Adds `debug.getinfo`/`getlocal`/`getupvalue` behind `debugIntrospect` (a C-function frame is opaque: `getinfo` leaves `func` nil for one and `getlocal` returns nothing, so the extension's internal functions are never reachable; a C function passed by value is described normally); `debug.sethook` only via the separate `debugHooks` capability (mutually exclusive with a CPU *or* wall-clock limit — both must be cleared, see SECURITY.md) |
 
 ## Replaced members, and why
 

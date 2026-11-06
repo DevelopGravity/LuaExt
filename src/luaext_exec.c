@@ -215,9 +215,14 @@ typedef struct {
 /* Argument 1 is the descriptor; every converted value comes back as a result. */
 static int luaext_exec_push_trampoline(lua_State *L)
 {
-	const luaext_exec_values *request = (const luaext_exec_values *)lua_touserdata(L, 1);
+	const luaext_exec_values *request;
 	uint32_t index;
 
+	if (!lua_islightuserdata(L, 1)) {
+		return luaL_error(L, "luaext: an internal function, not callable from a script");
+	}
+
+	request = (const luaext_exec_values *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 
 	if (!lua_checkstack(L, (int)request->count + LUA_MINSTACK)) {
@@ -660,9 +665,14 @@ luaext_exec_path_refuse(lua_State *L, const luaext_exec_path *request, size_t pr
 /* Argument 1 is the path descriptor; the value it names is the single result. */
 static int luaext_exec_path_reader(lua_State *L)
 {
-	const luaext_exec_path *request = (const luaext_exec_path *)lua_touserdata(L, 1);
+	const luaext_exec_path *request;
 	size_t cursor = 0;
 
+	if (!lua_islightuserdata(L, 1)) {
+		return luaL_error(L, "luaext: an internal function, not callable from a script");
+	}
+
+	request = (const luaext_exec_path *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 	lua_pushglobaltable(L);
 
@@ -749,9 +759,14 @@ bool luaext_exec_push_path(luaext_sandbox *sandbox, const char *path, size_t pat
 /* Argument 1 is the path descriptor, argument 2 the value to store. */
 static int luaext_exec_path_writer(lua_State *L)
 {
-	const luaext_exec_path *request = (const luaext_exec_path *)lua_touserdata(L, 1);
+	const luaext_exec_path *request;
 	size_t cursor = 0;
 
+	if (!lua_islightuserdata(L, 1)) {
+		return luaL_error(L, "luaext: an internal function, not callable from a script");
+	}
+
+	request = (const luaext_exec_path *)lua_touserdata(L, 1);
 	lua_settop(L, 2);
 	lua_pushglobaltable(L);
 

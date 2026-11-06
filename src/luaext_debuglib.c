@@ -23,6 +23,18 @@
  *   setupvalue lets it swap one host function's callable into another's
  *   closure. math.random's RanState upvalue is covered by the same refusal.
  *
+ *   getinfo and getlocal must be blind to a C frame. The extension runs its own
+ *   light-C trampolines under lua_pcall, and some of them trust a light
+ *   userdata argument: getinfo(level, "f").func from a finaliser that fires
+ *   inside one would hand a script a function it could later call with nil or
+ *   with a full userdata. So getinfo withholds `func` for a level that is a C
+ *   function, and getlocal returns nothing for one (its "(C temporary)" slots
+ *   are the trampoline's own arguments). A C function named by value
+ *   (getinfo(print, "f")) is unaffected: the script already holds it. This is
+ *   a rule about every C frame rather than a list of the trampolines, so a
+ *   trampoline added later is covered without anyone remembering it. The
+ *   trampolines also refuse a non-light-userdata argument themselves.
+ *
  *   debug.debug is withheld at every capability level. It is an interactive
  *   REPL that reads from stdin.
  *
@@ -41,6 +53,7 @@
 #include "luaext_proxy.h"
 
 #include <lauxlib.h>
+#include <limits.h>
 #include <lualib.h>
 
 /* Any one of these means the table gets published; none means it stays nil. */
@@ -197,6 +210,116 @@ static void luaext_debuglib_guard_upvalue_members(lua_State *L, int selected)
 }
 
 /* -------------------------------------------------------------------------
+ * Keeping C frames out of the debug library's answers
+ * ---------------------------------------------------------------------- */
+
+/*
+ * What a getinfo/getlocal call is asking about, and the call re-aimed at the
+ * same frame from inside the wrapper.
+ *
+ * The wrapper is itself a frame, so a level the script counted from its own call
+ * site is one too shallow for upstream once upstream runs a call deeper: level N
+ * becomes N + 1 when the subject is the running thread. The frame is classified
+ * first, at the script's own numbering, which is the wrapper's.
+ */
+static bool luaext_debuglib_prepare_frame_call(lua_State *L)
+{
+	int argc = lua_gettop(L);
+	int thread_argument = lua_isthread(L, 1) ? 1 : 0;
+	int subject_argument = thread_argument + 1;
+	lua_State *subject = thread_argument != 0 ? lua_tothread(L, 1) : L;
+	lua_Integer level;
+	lua_Debug frame;
+
+	/* A function, or a missing argument upstream will report itself. */
+	if (argc < subject_argument || lua_isfunction(L, subject_argument)) {
+		return false;
+	}
+
+	level = luaL_checkinteger(L, subject_argument);
+
+	/* Out of range either way; saturate so the narrowing cast cannot wrap into range. */
+	if (level < 0) {
+		lua_pushinteger(L, -1);
+		lua_replace(L, subject_argument);
+		return false;
+	}
+
+	if (level > (lua_Integer)INT_MAX - 2) {
+		level = (lua_Integer)INT_MAX - 2;
+	}
+
+	bool is_c_frame = lua_getstack(subject, (int)level, &frame) != 0 &&
+					  lua_getinfo(subject, "S", &frame) != 0 && frame.what[0] == 'C';
+
+	if (subject == L) {
+		lua_pushinteger(L, level + 1);
+		lua_replace(L, subject_argument);
+	}
+
+	return is_c_frame;
+}
+
+/* upvalue 1: the upstream debug.getinfo */
+static int luaext_debuglib_getinfo(lua_State *L)
+{
+	int argc = lua_gettop(L);
+	bool is_c_frame = luaext_debuglib_prepare_frame_call(L);
+
+	luaL_checkstack(L, 1, "luaext: no stack to call the debug library");
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_insert(L, 1);
+	lua_call(L, argc, LUA_MULTRET);
+
+	/* The only function value in the table that is not one the script could name. */
+	if (is_c_frame && lua_istable(L, -1)) {
+		lua_pushnil(L);
+		lua_setfield(L, -2, "func");
+	}
+
+	return lua_gettop(L);
+}
+
+/* upvalue 1: the upstream debug.getlocal */
+static int luaext_debuglib_getlocal(lua_State *L)
+{
+	int argc = lua_gettop(L);
+	bool is_c_frame = luaext_debuglib_prepare_frame_call(L);
+
+	if (is_c_frame) {
+		/* Upstream's answer for a level it cannot name a local in: no name, no value. */
+		lua_settop(L, 0);
+		luaL_pushfail(L);
+		return 1;
+	}
+
+	luaL_checkstack(L, 1, "luaext: no stack to call the debug library");
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_insert(L, 1);
+	lua_call(L, argc, LUA_MULTRET);
+
+	return lua_gettop(L);
+}
+
+/* Wrap the selected member in `wrapper`, when its capability selected it at all. */
+static void luaext_debuglib_guard_frame_member(lua_State *L, int selected, const char *name,
+											   lua_CFunction wrapper)
+{
+	lua_pushstring(L, name);
+	lua_rawget(L, selected);
+
+	if (lua_isnil(L, -1)) {
+		lua_pop(L, 1);
+		return;
+	}
+
+	lua_pushcclosure(L, wrapper, 1);
+	lua_pushstring(L, name);
+	lua_insert(L, -2);
+	lua_rawset(L, selected);
+}
+
+/* -------------------------------------------------------------------------
  * Settling a proxy whose metatable is being detached
  * ---------------------------------------------------------------------- */
 
@@ -308,6 +431,8 @@ bool luaext_debuglib_install(lua_State *L, luaext_sandbox *sandbox)
 	selected = lua_gettop(L);
 	luaext_debuglib_guard_upvalue_members(L, selected);
 	luaext_debuglib_guard_setmetatable(L, selected);
+	luaext_debuglib_guard_frame_member(L, selected, "getinfo", luaext_debuglib_getinfo);
+	luaext_debuglib_guard_frame_member(L, selected, "getlocal", luaext_debuglib_getlocal);
 
 	lua_setglobal(L, LUA_DBLIBNAME); /* pops the selected table */
 	lua_pop(L, 1);					 /* pops scratch */

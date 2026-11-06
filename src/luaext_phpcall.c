@@ -196,6 +196,10 @@ static const char *luaext_phpcall_label(const luaext_phpcall_ud *slot)
  */
 static int luaext_phpcall_push_result(lua_State *L)
 {
+	if (!lua_islightuserdata(L, 1) || !lua_islightuserdata(L, 2)) {
+		return luaL_error(L, "luaext: an internal function, not callable from a script");
+	}
+
 	luaext_sandbox *sandbox = (luaext_sandbox *)lua_touserdata(L, 1);
 	zval *result = (zval *)lua_touserdata(L, 2);
 
@@ -950,9 +954,14 @@ typedef struct {
  */
 static int luaext_phpcall_build_closure(lua_State *L)
 {
-	luaext_phpcall_build *build = (luaext_phpcall_build *)lua_touserdata(L, 1);
+	luaext_phpcall_build *build;
 	luaext_phpcall_ud *slot;
 
+	if (!lua_islightuserdata(L, 1)) {
+		return luaL_error(L, "luaext: an internal function, not callable from a script");
+	}
+
+	build = (luaext_phpcall_build *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 	luaL_checkstack(L, LUAEXT_PHPCALL_SLOTS, "luaext: no stack to build a host callback");
 
@@ -1102,10 +1111,15 @@ typedef struct {
  */
 static int luaext_phpcall_build_table(lua_State *L)
 {
-	luaext_phpcall_table *build = (luaext_phpcall_table *)lua_touserdata(L, 1);
+	luaext_phpcall_table *build;
 	zend_string *key;
 	zval *entry;
 
+	if (!lua_islightuserdata(L, 1)) {
+		return luaL_error(L, "luaext: an internal function, not callable from a script");
+	}
+
+	build = (luaext_phpcall_table *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 	luaL_checkstack(L, LUAEXT_PHPCALL_SLOTS, "luaext: no stack to build a library table");
 
