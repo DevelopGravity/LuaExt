@@ -507,14 +507,34 @@ void luaext_sandbox_startup(void)
  * ---------------------------------------------------------------------- */
 
 /*
- * The handlers the gate replaced, keyed by the method's zend_function. A table of
- * our own rather than the function's reserved[] slots: those are a small shared
- * pool (zend_get_resource_handle() answers -1 once extensions have used it up),
- * and an unchecked slot would be written and called through. Filled once at
- * startup and only read afterwards.
+ * The handlers the gate replaced, one table per class, keyed by the method's name
+ * string (interned, so the pointer is its identity). A table of our own rather
+ * than the function's reserved[] slots: those are a small shared pool
+ * (zend_get_resource_handle() answers -1 once extensions have used it up). The key
+ * is not the zend_function: a closure made from a method (`$sandbox->eval(...)`,
+ * Closure::fromCallable(), ReflectionMethod::getClosure()) carries a memcpy of the
+ * function, so its address differs while its scope and name are unchanged. The name
+ * alone is not enough, since Sandbox::call and LuaFunction::call share one, hence a
+ * table per scope. Filled once at startup and only read afterwards.
  */
-static HashTable luaext_entry_gate_originals;
+#define LUAEXT_ENTRY_GATE_CLASSES 2
+
+static HashTable luaext_entry_gate_originals[LUAEXT_ENTRY_GATE_CLASSES];
 static bool luaext_entry_gate_ready = false;
+
+/* The table for a function's class, or NULL for a scope the gate never wrapped. */
+static HashTable *luaext_entry_gate_table(const zend_function *function)
+{
+	if (function->common.scope == luaext_ce_sandbox) {
+		return &luaext_entry_gate_originals[0];
+	}
+
+	if (function->common.scope == luaext_ce_lua_function) {
+		return &luaext_entry_gate_originals[1];
+	}
+
+	return NULL;
+}
 
 /* The sandbox a method call is made on, or NULL for a static call or an object
  * that carries none. */
@@ -540,10 +560,24 @@ static luaext_sandbox *luaext_entry_gate_sandbox(const zval *self)
 
 static void luaext_entry_gate(zend_execute_data *execute_data, zval *return_value)
 {
-	zif_handler original = (zif_handler)zend_hash_index_find_ptr(&luaext_entry_gate_originals,
-																 (zend_ulong)(uintptr_t)EX(func));
-	luaext_sandbox *sandbox = luaext_entry_gate_sandbox(&EX(This));
-	bool reentry = sandbox != NULL && sandbox->in_lua > 0;
+	HashTable *table = luaext_entry_gate_table(EX(func));
+	zif_handler original = table != NULL
+							   ? (zif_handler)zend_hash_index_find_ptr(
+									 table, (zend_ulong)(uintptr_t)EX(func)->common.function_name)
+							   : NULL;
+	luaext_sandbox *sandbox;
+	bool reentry;
+
+	/* Unreachable: every method of both classes is registered at startup. Refuse the
+	 * call rather than ever jump through NULL. */
+	if (original == NULL) {
+		LUAEXT_ASSERT(original != NULL);
+		zend_throw_error(NULL, "luaext: a method has no registered handler");
+		return;
+	}
+
+	sandbox = luaext_entry_gate_sandbox(&EX(This));
+	reentry = sandbox != NULL && sandbox->in_lua > 0;
 
 	if (reentry) {
 		sandbox->host_entry_depth++;
@@ -563,7 +597,10 @@ void luaext_entry_gate_install(void)
 	zend_class_entry *classes[] = {luaext_ce_sandbox, luaext_ce_lua_function};
 	zend_function *method;
 
-	zend_hash_init(&luaext_entry_gate_originals, 64, NULL, NULL, 1);
+	for (size_t index = 0; index < LUAEXT_ENTRY_GATE_CLASSES; index++) {
+		zend_hash_init(&luaext_entry_gate_originals[index], 32, NULL, NULL, 1);
+	}
+
 	luaext_entry_gate_ready = true;
 
 	for (size_t index = 0; index < sizeof(classes) / sizeof(classes[0]); index++) {
@@ -573,7 +610,8 @@ void luaext_entry_gate_install(void)
 				continue;
 			}
 
-			zend_hash_index_add_ptr(&luaext_entry_gate_originals, (zend_ulong)(uintptr_t)method,
+			zend_hash_index_add_ptr(luaext_entry_gate_table(method),
+									(zend_ulong)(uintptr_t)method->common.function_name,
 									(void *)method->internal_function.handler);
 			method->internal_function.handler = luaext_entry_gate;
 		}
@@ -584,7 +622,10 @@ void luaext_entry_gate_install(void)
 void luaext_entry_gate_shutdown(void)
 {
 	if (luaext_entry_gate_ready) {
-		zend_hash_destroy(&luaext_entry_gate_originals);
+		for (size_t index = 0; index < LUAEXT_ENTRY_GATE_CLASSES; index++) {
+			zend_hash_destroy(&luaext_entry_gate_originals[index]);
+		}
+
 		luaext_entry_gate_ready = false;
 	}
 }
