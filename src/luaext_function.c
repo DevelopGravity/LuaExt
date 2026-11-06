@@ -268,6 +268,8 @@ static int luaext_function_dump_protected(lua_State *L)
 {
 	luaext_function_dump_ctx *ctx = (luaext_function_dump_ctx *)lua_touserdata(L, 2);
 
+	LUAEXT_INTERNAL_ONLY(L, 2);
+
 	/* lua_dump takes the function from the top of the stack. */
 	lua_settop(L, 1);
 	ctx->status = lua_dump(L, luaext_function_dump_writer, ctx, ctx->strip ? 1 : 0);
@@ -453,7 +455,9 @@ ZEND_METHOD(DevelopGravity_LuaExt_LuaFunction, dump)
 	lua_insert(L, -2);
 	lua_pushlightuserdata(L, &ctx);
 
+	const void *armed = luaext_internal_arm(sandbox, &ctx);
 	call_status = luaext_pcall_internal(sandbox, L, 2, 0);
+	luaext_internal_disarm(sandbox, armed);
 
 	if (call_status != LUA_OK) {
 		const char *message = lua_tostring(L, -1);
