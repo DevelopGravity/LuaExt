@@ -168,6 +168,21 @@ bool luaext_timers_may_pause(const luaext_sandbox *sandbox);
 bool luaext_timers_pause(luaext_sandbox *sandbox, uint8_t mask);
 void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask);
 
+/*
+ * Releases a zval the host handed back (a callback's, FileSystem's or resolver's
+ * result) while still counting as a host frame. Dropping the last reference runs
+ * host PHP -- a destructor -- which can re-enter the sandbox; with no frame open
+ * that nested entry would let the outer script's finalisers run in its window and
+ * latch their fatal on the nested call instead of the outer one
+ * (luaext_finalizers_deferred).
+ */
+static inline void luaext_host_zval_release(luaext_sandbox *sandbox, zval *value)
+{
+	sandbox->in_host_service++;
+	zval_ptr_dtor(value);
+	sandbox->in_host_service--;
+}
+
 /* A callback that paused and forgot to resume does not get to keep the pause.
  * Called as a PHP callback returns. */
 void luaext_timers_php_returned(luaext_sandbox *sandbox);

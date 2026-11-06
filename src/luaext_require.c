@@ -391,7 +391,7 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		}
 
 		exists = Z_TYPE(result) == IS_TRUE;
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 
 		if (!exists) {
 			luaext_vfs_anchor_drop(L, sandbox);
@@ -412,7 +412,7 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		}
 
 		if (Z_TYPE(result) != IS_STRING) {
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 			luaext_vfs_anchor_drop(L, sandbox);
 			luaext_error_raise(L, LUAEXT_ERR_MODULE, false, "%s",
 							   "FileSystem::read() did not return a string for a module");
@@ -445,7 +445,7 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 			bool loaded;
 
 			if (string_limit != 0 && Z_STRLEN(result) > string_limit) {
-				zval_ptr_dtor(&result);
+				luaext_host_zval_release(sandbox, &result);
 				/* The path box goes back before the raise: it is the top slot. */
 				luaext_vfs_anchor_release(L, sandbox, -1);
 				luaext_error_raise(L, LUAEXT_ERR_MODULE, false, "%s",
@@ -575,8 +575,8 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 		luaext_timers_host_returned(sandbox);
 	}
 
-	zval_ptr_dtor(&args[0]);
-	zval_ptr_dtor(&args[1]);
+	luaext_host_zval_release(sandbox, &args[0]);
+	luaext_host_zval_release(sandbox, &args[1]);
 
 	if (EG(exception)) {
 		/*
@@ -584,14 +584,14 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 		 * that throws is the host failing, and converting it into "module not
 		 * found" would hide a real fault behind a script-visible condition.
 		 */
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 		LUAEXT_NO_RAISE_END(L);
 		return -1;
 	}
 
 	if (Z_TYPE(result) != IS_OBJECT) {
 		/* Null is the documented "I do not provide this one". */
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 		LUAEXT_NO_RAISE_END(L);
 		return 0;
 	}
@@ -605,7 +605,7 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 
 	if (code == NULL || Z_TYPE_P(code) != IS_STRING || chunk_name == NULL ||
 		Z_TYPE_P(chunk_name) != IS_STRING) {
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 		LUAEXT_NO_RAISE_END(L);
 		luaext_error_raise(L, LUAEXT_ERR_MODULE, false, "%s",
 						   "ModuleResolver::resolve() returned something that is not a "
@@ -637,7 +637,7 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 		 */
 		if (string_limit != 0 &&
 			(Z_STRLEN_P(code) > string_limit || Z_STRLEN_P(chunk_name) > string_limit)) {
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 			LUAEXT_NO_RAISE_END(L);
 			luaext_error_raise(L, LUAEXT_ERR_MODULE, false, "%s",
 							   "That module's source or chunk name exceeds "
@@ -657,7 +657,7 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 		source_copy = zend_string_copy(Z_STR_P(code));
 		name_copy = zend_string_copy(Z_STR_P(chunk_name));
 
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 		LUAEXT_NO_RAISE_END(L);
 
 		luaext_vfs_anchor_adopt_pair(L, sandbox, source_copy, name_copy);

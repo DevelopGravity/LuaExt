@@ -472,7 +472,11 @@ int luaext_finalizers_deferred(lua_State *L)
 	 * own fatal scope, so a finaliser run in that window would latch its fatal
 	 * on the nested call and the host could catch it, leaving the outer script
 	 * to carry on. Finalisers wait until the frame has returned into the
-	 * outermost window, where they latch on the call that owns them.
+	 * outermost window, where they latch on the call that owns them. Releasing
+	 * what the frame returned counts as the frame (luaext_host_zval_release),
+	 * since a destructor there can re-enter. With no Lua call open at all, as
+	 * when flush() invokes the output callback, an eval() from that callback is
+	 * itself outermost and still defers for its whole window.
 	 */
 	if (sandbox->in_php > 0 || sandbox->in_host_service > 0) {
 		return 1;
