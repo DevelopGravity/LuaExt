@@ -543,6 +543,18 @@ struct luaext_sandbox {
 	int nested_scope_depth;
 
 	/*
+	 * Depth of public methods entered while a call into Lua was already running
+	 * (luaext_entry_gate_install): every way host PHP re-enters the sandbox, whether
+	 * or not the method opens a fatal scope or counts as a host frame. Finalisers wait
+	 * while it is above zero.
+	 */
+	int host_entry_depth;
+
+	/* Finalisers the collector has been allowed to start, for the one caller that must
+	 * know whether any ran inside a protected call (luaext_pcall_internal). */
+	uint64_t finalizer_starts;
+
+	/*
 	 * Raising a Lua error longjmps past C cleanup, so it is only safe where no
 	 * frame holds an unreleased zval. Debug builds assert this is zero before
 	 * raising.

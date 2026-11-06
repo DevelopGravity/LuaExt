@@ -489,9 +489,11 @@ int luaext_finalizers_deferred(lua_State *L)
 	 * enter the sandbox with none of the frames above counted. The scope itself
 	 * is the one thing every nested entry that swaps the latch passes through.
 	 */
-	if (sandbox->nested_scope_depth > 0) {
+	if (sandbox->nested_scope_depth > 0 || sandbox->host_entry_depth > 0) {
 		return 1;
 	}
+
+	sandbox->finalizer_starts++;
 
 	/*
 	 * A finaliser is about to run as script code, in the outermost window. The

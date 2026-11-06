@@ -496,7 +496,8 @@ static zend_string *luaext_error_exception_message(luaext_sandbox *sandbox, zend
 
 	ZVAL_UNDEF(&holder);
 
-	/* A hooked $message runs host PHP, and so does releasing what it returned. */
+	/* Counted as a host frame as defence: the exception is still pending, so the engine
+	 * does not run a hook here today, but releasing what the read returned may. */
 	luaext_host_frame_enter(sandbox);
 	message = zend_read_property_ex(scope, exception, ZSTR_KNOWN(ZEND_STR_MESSAGE), true, &holder);
 
@@ -543,8 +544,8 @@ static size_t luaext_error_retained_cost(luaext_sandbox *sandbox, zend_object *e
 	size_t cost = luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, message_len);
 	zend_object *current = exception;
 
-	/* Every property read below can run a hook, and releasing its result can run a
-	 * destructor: host PHP that may re-enter the sandbox. */
+	/* Counted as a host frame as defence: the exception is still pending, so the engine
+	 * runs no property hook here today, but releasing a result may run host PHP. */
 	luaext_host_frame_enter(sandbox);
 
 	for (int link = 0; current != NULL && link <= LUAEXT_ERROR_RETAINED_PREVIOUS_LINKS; link++) {
@@ -1778,9 +1779,16 @@ int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_co
 						  int result_count)
 {
 	bool latched_before = sandbox->fatal.set;
+	uint64_t finalizers_before = sandbox->finalizer_starts;
 	int status = lua_pcall(L, argument_count, result_count, 0);
 
+	/*
+	 * Only a memory latch this call's own allocation set is this call's to clear. One
+	 * a finaliser set belongs to the call that owns the finaliser; none runs here (an
+	 * internal call made while one is running is gated), and the count says so.
+	 */
 	if (status == LUA_ERRMEM && !latched_before && sandbox->fatal.set &&
+		sandbox->finalizer_starts == finalizers_before &&
 		sandbox->fatal.error.kind == LUAEXT_ERR_MEMORY) {
 		luaext_fatal_clear(sandbox);
 	}

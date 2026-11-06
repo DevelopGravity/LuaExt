@@ -19,6 +19,7 @@
  * it might one day do something.
  */
 
+#include "luaext_timers.h"
 #include "luaext_iolib.h"
 
 #include "luaext_error.h"
@@ -322,7 +323,7 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 		}
 
 		if (Z_TYPE(result) != IS_STRING) {
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
 							   "RangedFileSystem::readRange() did not return a string");
 			return -1;
@@ -332,7 +333,7 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 		 * answering more than INT_MAX bytes is refused rather than truncated
 		 * into a wrong offset. */
 		if (Z_STRLEN(result) > (size_t)INT_MAX) {
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
 							   "RangedFileSystem::readRange() returned more than the extension "
 							   "can address in one read");
@@ -347,7 +348,7 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 		 * the backend rather than the interpreter's generic one.
 		 */
 		if (string_limit != 0 && Z_STRLEN(result) > string_limit) {
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
 							   "RangedFileSystem::readRange() returned more than "
 							   "Limits::$maxStringLength permits");
@@ -361,7 +362,7 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 		 * handle ever holds a position the backend cannot be given.
 		 */
 		if ((uint64_t)Z_STRLEN(result) > (uint64_t)ZEND_LONG_MAX - handle->offset) {
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 			luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
 							   "A file offset past the largest position a backend can be given");
 			return -1;
@@ -786,7 +787,7 @@ static int luaext_iolib_file_write(lua_State *L)
 			luaext_vfs_anchor_drop(L, sandbox);
 
 			luaext_vfs_note_bytes(sandbox, length);
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 
 			/* The file exists now, so the slot taken for it at open is spent. */
 			luaext_vfs_note_ghost_written(sandbox, handle, was_ghost);
@@ -867,7 +868,7 @@ static int luaext_iolib_file_seek(lua_State *L)
 				}
 			}
 
-			zval_ptr_dtor(&result);
+			luaext_host_zval_release(sandbox, &result);
 		} else {
 			base = (int64_t)ZSTR_LEN(handle->buffer);
 		}
@@ -971,7 +972,7 @@ static int luaext_iolib_file_flush(lua_State *L)
 		 */
 		luaext_vfs_note_bytes(sandbox, sent);
 
-		zval_ptr_dtor(&result);
+		luaext_host_zval_release(sandbox, &result);
 
 		/* The file exists now, so a slot taken for it at open is spent. */
 		luaext_vfs_note_ghost_written(sandbox, handle, was_ghost);

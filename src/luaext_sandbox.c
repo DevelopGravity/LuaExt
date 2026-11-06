@@ -40,6 +40,7 @@
 
 #include <Zend/zend_enum.h>
 #include <Zend/zend_exceptions.h>
+#include <Zend/zend_extensions.h>
 #include <ext/random/php_random.h>
 #include <ext/random/php_random_csprng.h>
 
@@ -499,6 +500,76 @@ void luaext_sandbox_startup(void)
 
 	luaext_ce_sandbox->create_object = luaext_sandbox_create_object;
 	luaext_ce_sandbox->default_object_handlers = &luaext_sandbox_handlers;
+}
+
+/* -------------------------------------------------------------------------
+ * The re-entry gate
+ * ---------------------------------------------------------------------- */
+
+static int luaext_entry_gate_handle = -1;
+
+/* The sandbox a method call is made on, or NULL for a static call or an object
+ * that carries none. */
+static luaext_sandbox *luaext_entry_gate_sandbox(const zval *self)
+{
+	if (Z_TYPE_P(self) != IS_OBJECT) {
+		return NULL;
+	}
+
+	if (Z_OBJCE_P(self) == luaext_ce_sandbox) {
+		return Z_LUAEXT_SANDBOX_P(self);
+	}
+
+	if (Z_OBJCE_P(self) == luaext_ce_lua_function) {
+		const luaext_function_obj *function = Z_LUAEXT_FUNCTION_P(self);
+
+		return Z_TYPE(function->sandbox_zv) == IS_OBJECT ? Z_LUAEXT_SANDBOX_P(&function->sandbox_zv)
+														 : NULL;
+	}
+
+	return NULL;
+}
+
+static void luaext_entry_gate(zend_execute_data *execute_data, zval *return_value)
+{
+	zif_handler original =
+		(zif_handler)EX(func)->internal_function.reserved[luaext_entry_gate_handle];
+	luaext_sandbox *sandbox = luaext_entry_gate_sandbox(&EX(This));
+	bool reentry = sandbox != NULL && sandbox->in_lua > 0;
+
+	if (reentry) {
+		sandbox->host_entry_depth++;
+	}
+
+	original(execute_data, return_value);
+
+	/* A zend_bailout skips this and strands the count, which only ever defers
+	 * finalisers further, exactly as it strands in_lua and in_php. */
+	if (reentry) {
+		sandbox->host_entry_depth--;
+	}
+}
+
+void luaext_entry_gate_install(void)
+{
+	zend_class_entry *classes[] = {luaext_ce_sandbox, luaext_ce_lua_function};
+	zend_function *method;
+
+	luaext_entry_gate_handle = zend_get_resource_handle("luaext");
+
+	for (size_t index = 0; index < sizeof(classes) / sizeof(classes[0]); index++) {
+		ZEND_HASH_MAP_FOREACH_PTR(&classes[index]->function_table, method)
+		{
+			if (method->type != ZEND_INTERNAL_FUNCTION) {
+				continue;
+			}
+
+			method->internal_function.reserved[luaext_entry_gate_handle] =
+				(void *)method->internal_function.handler;
+			method->internal_function.handler = luaext_entry_gate;
+		}
+		ZEND_HASH_FOREACH_END();
+	}
 }
 
 /* -------------------------------------------------------------------------

@@ -347,6 +347,7 @@ static PHP_MINIT_FUNCTION(luaext)
 	luaext_register_exceptions();
 	luaext_sandbox_startup();
 	luaext_function_startup();
+	luaext_entry_gate_install();
 
 	if (!luaext_seal_startup()) {
 		return FAILURE;

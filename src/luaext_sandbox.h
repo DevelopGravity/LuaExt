@@ -18,6 +18,16 @@
 void luaext_sandbox_startup(void);
 
 /*
+ * Wraps every method of Sandbox and LuaFunction so that one entered while a call
+ * into Lua is running is counted for its whole duration (host_entry_depth).
+ * Structural on purpose: the engine runs destructors of its own accord wherever a
+ * refcount drops, so host code can re-enter at places no bracket names, and a
+ * finaliser of the outer script that ran in such an entry would latch its fatal
+ * where the host can catch it. Call after both classes are registered.
+ */
+void luaext_entry_gate_install(void);
+
+/*
  * Release the interpreter and drop the sandbox from the per-thread live list.
  * Idempotent, and safe on a sandbox whose construction failed part way.
  * Called by close(), by the object destructor and by the RSHUTDOWN sweep.
