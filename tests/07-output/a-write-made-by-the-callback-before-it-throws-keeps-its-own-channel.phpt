@@ -43,6 +43,8 @@ var_dump($sandbox->eval('
 	io.write("|")
 	return ok, tostring(err)
 '));
+// The write whose bytes were dropped is a loss the host must be told about.
+var_dump($sandbox->stats()->outputTruncated);
 $sandbox->close();
 
 echo implode(',', $received), "\n";
@@ -55,4 +57,5 @@ array(2) {
   [1]=>
   string(7) "refused"
 }
+bool(true)
 E:e,O:nested,E:ne,O:|

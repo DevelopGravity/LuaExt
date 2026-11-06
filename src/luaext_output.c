@@ -575,8 +575,12 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 	if (is_stderr != out->buffered_is_stderr && smart_str_get_len(&out->buf) > 0) {
 		flush_failed = !luaext_output_flush(sandbox, true);
 
-		if (flush_failed && smart_str_get_len(&out->buf) > 0) {
+		bool other_channel_pending =
+			smart_str_get_len(&out->buf) > 0 && out->buffered_is_stderr != is_stderr;
+
+		if (flush_failed && other_channel_pending) {
 			keep_bytes = false;
+			out->truncated = true;
 		}
 	}
 

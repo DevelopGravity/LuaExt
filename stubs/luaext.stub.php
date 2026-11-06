@@ -643,7 +643,8 @@ final readonly class SandboxStats implements \JsonSerializable
     /**
      * Whether any emitted output was lost. True once a write was refused for
      * ANY budget reason — Limits::$outputBytes or Limits::$memoryBytes, in
-     * either OverflowBehavior — and deliberately never reset by takeOutput():
+     * either OverflowBehavior — or its bytes were dropped because the output
+     * callback failed, and deliberately never reset by takeOutput():
      * a host that drained a truncated buffer still needs to know it was
      * incomplete.
      */
