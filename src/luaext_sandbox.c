@@ -575,9 +575,10 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 	}
 
 	/*
-	 * Extra space is not zeroed by Lua, so this has to happen before anything
-	 * else touches the state: LUAEXT_SB() and the patched interpreter's
-	 * interrupt checks both read this slot, and coroutines inherit its value.
+	 * The slot starts NULL (the patched lua_newstate clears it), and stays so
+	 * until this store. It must happen before any script or host work runs, so
+	 * LUAEXT_SB() and the patched interpreter's interrupt checks both see the
+	 * sandbox, and coroutines inherit its value.
 	 */
 	*(luaext_sandbox **)lua_getextraspace(sandbox->L) = sandbox;
 

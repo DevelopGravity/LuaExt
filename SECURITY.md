@@ -161,7 +161,7 @@ Disclosure timing is yours to set; say what you want in the report. Absent anyth
 
 Where the interesting surface actually is, roughly in the order a reviewer would get value from it:
 
-- **`third_party/lua-5.5.1/patches/`** — the fifteen patches applied to the interpreter, each guarded by `LUAEXT_LUA_HOOKS`. This is the smallest diff with the largest consequence: `tools/vendor-lua.sh --check` proves the tree is the pinned tarball plus exactly these, and building with the guard at `0` reproduces stock Lua.
+- **`third_party/lua-5.5.1/patches/`** — the sixteen patches applied to the interpreter, each guarded by `LUAEXT_LUA_HOOKS`. This is the smallest diff with the largest consequence: `tools/vendor-lua.sh --check` proves the tree is the pinned tarball plus exactly these, and building with the guard at `0` reproduces stock Lua.
 - **`src/luaext_openlibs.c`** — the standard-library allow-list, assembled member by member into a scratch table rather than scrubbed from an open state. `tests/golden/stdlib/exposed.txt` is the committed surface; `tools/audit-stdlib.php` regenerates it.
 - **Interrupt delivery** — `src/luaext_timers.c` and `src/luaext_watchdog.c`, plus the back-edge checks in the patched `lvm.c` and the call-entry check in the patched `ldo.c`. The question worth asking is whether a script can outrun, outlive or disarm a limit.
 - **The boundary** — `src/luaext_phpcall.c` and `src/luaext_convert.c`, where untrusted values become host values and back.

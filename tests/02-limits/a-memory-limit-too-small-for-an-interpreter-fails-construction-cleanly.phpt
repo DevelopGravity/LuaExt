@@ -26,20 +26,27 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // pattern (MallocScribble and MALLOC_PERTURB_): a slot that was read before
 // being initialised then holds a wild pointer instead of luck-of-the-heap zero.
 //
-// Sweeping the limit walks the refusal through every allocation the state
-// makes while it is built.
+// A build without the zeroed slot is only caught where the platform allocator
+// honours those variables (macOS and glibc do; Windows and musl do not).
+//
+// The limit is walked up from 1 byte, one byte at a time, until the first
+// construction succeeds. 0 is unlimited, so it is never part of the sweep.
+// Each step moves the refusal to the next allocation the state makes while it
+// is built, so every point at which building can be refused is visited.
 
-$built = 0;
+const CEILING = 1 << 20;
+
 $refused = 0;
+$firstBuilt = null;
 $unexpected = [];
 
-$limits = array_merge(range(0, 400, 1), range(400, 65536, 61));
-
-foreach ($limits as $memoryBytes) {
+for ($memoryBytes = 1; $memoryBytes <= CEILING; $memoryBytes++) {
 	try {
 		$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: $memoryBytes)));
-		$built++;
 		$sandbox->close();
+		$firstBuilt = $memoryBytes;
+
+		break;
 	} catch (MemoryLimitError) {
 		$refused++;
 	} catch (Throwable $thrown) {
@@ -48,13 +55,11 @@ foreach ($limits as $memoryBytes) {
 }
 
 printf("some limit was refused: %s\n", $refused > 0 ? 'yes' : 'no');
-printf("some limit was large enough: %s\n", $built > 0 ? 'yes' : 'no');
-printf("every limit was built or refused: %s\n", $built + $refused === count($limits) ? 'yes' : 'no');
-printf("unexpected: %s\n", json_encode($unexpected));
+printf("a large enough limit was found: %s\n", $firstBuilt !== null ? 'yes' : 'no');
+printf("every refusal was a MemoryLimitError: %s\n", $unexpected === [] ? 'yes' : 'no');
 
 ?>
 --EXPECT--
 some limit was refused: yes
-some limit was large enough: yes
-every limit was built or refused: yes
-unexpected: []
+a large enough limit was found: yes
+every refusal was a MemoryLimitError: yes
