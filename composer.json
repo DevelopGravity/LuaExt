@@ -30,7 +30,7 @@
     "source": "https://github.com/DevelopGravity/LuaExt"
   },
   "require": {
-    "php": ">=8.5"
+    "php": "~8.5.0 || ~8.6.0"
   },
   "php-ext": {
     "extension-name": "luaext",

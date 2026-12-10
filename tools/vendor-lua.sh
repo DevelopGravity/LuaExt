@@ -161,8 +161,7 @@ verify_sources_list() {
     expected_list=""
     for source_file in "${vendor_directory}"/src/*.c; do
         base_name="${source_file##*/}"
-        if printf '%s\n' "${base_name}" |
-            grep -q -E "${EXCLUDED_SOURCES_PATTERN}"; then
+        if grep -q -E "${EXCLUDED_SOURCES_PATTERN}" <<< "${base_name}"; then
             continue
         fi
         expected_list="${expected_list}${base_name}

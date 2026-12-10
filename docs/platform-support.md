@@ -4,6 +4,8 @@ CPU-limit enforcement is portable in the sense that it never silently does nothi
 its *precision* is platform-dependent, and `Sandbox::features()` reports the honest number
 rather than a boolean. This is the direct answer to `luasandbox`'s silent no-op problem. The limit guarantees hold in a `pcntl_fork()` child as well (see Forking below).
 
+**PHP versions.** PHP 8.5 and 8.6, NTS and ZTS, on every platform below. CI builds and tests both on each Linux and macOS leg, builds and tests both Windows DLLs, and runs the sanitizer legs against php-src built from both; `composer.json` allows only those two series.
+
 | Platform | Arch | Install | CPU clock source | Typical resolution | `features()['cpuLimit']` |
 |---|---|---|---|---|---|
 | Linux | x64, arm64 | build from source | `pthread_getcpuclockid` + `clock_gettime` | ~nanoseconds | `Enforced` |

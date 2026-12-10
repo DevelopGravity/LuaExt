@@ -94,7 +94,7 @@ void luaext_function_startup(void)
 {
 	memcpy(&luaext_function_handlers, &std_object_handlers, sizeof(zend_object_handlers));
 
-	luaext_function_handlers.offset = XtOffsetOf(luaext_function_obj, std);
+	luaext_function_handlers.offset = offsetof(luaext_function_obj, std);
 	luaext_function_handlers.free_obj = luaext_function_free_object;
 	luaext_function_handlers.get_gc = luaext_function_get_gc;
 

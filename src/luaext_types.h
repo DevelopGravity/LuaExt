@@ -732,7 +732,7 @@ _Static_assert(offsetof(struct luaext_sandbox, irq) == 0,
 
 static zend_always_inline luaext_sandbox *luaext_sandbox_from_obj(zend_object *obj)
 {
-	return (luaext_sandbox *)((char *)obj - XtOffsetOf(struct luaext_sandbox, std));
+	return (luaext_sandbox *)((char *)obj - offsetof(struct luaext_sandbox, std));
 }
 
 #define Z_LUAEXT_SANDBOX_P(zv) luaext_sandbox_from_obj(Z_OBJ_P(zv))
@@ -805,7 +805,7 @@ typedef struct {
 
 static zend_always_inline luaext_function_obj *luaext_function_from_obj(zend_object *obj)
 {
-	return (luaext_function_obj *)((char *)obj - XtOffsetOf(luaext_function_obj, std));
+	return (luaext_function_obj *)((char *)obj - offsetof(luaext_function_obj, std));
 }
 
 #define Z_LUAEXT_FUNCTION_P(zv) luaext_function_from_obj(Z_OBJ_P(zv))

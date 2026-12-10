@@ -18,6 +18,12 @@
 # Use Z_PARAM_ARRAY_HT to receive and ZVAL_COPY to keep, which is what every
 # call site in src/ already does. ZVAL_EMPTY_ARRAY exists for the empty case.
 #
+# XtOffsetOf
+# ----------
+# PHP 8.6 removed XtOffsetOf, so a source file using it compiles on 8.5 and
+# stops compiling on 8.6. The standard offsetof (from <stddef.h>) does the same
+# job on every supported PHP. Rules scan src/ and fuzz/.
+#
 # A line may opt out with a trailing
 #     /* luaext-allow: <reason> */
 # which is deliberately noisy: it survives review and shows up in a grep.
@@ -35,6 +41,7 @@ header_printed=0
 # patterns themselves): extended-regex ~ short name ~ why it is banned.
 readonly RULES=(
 	'ZVAL_ARR[[:space:]]*[(]~ZVAL_ARR~stamps refcounted onto a possibly-immutable HashTable; receive with Z_PARAM_ARRAY_HT and keep with ZVAL_COPY'
+	'XtOffsetOf~XtOffsetOf~PHP 8.6 removed XtOffsetOf, so this stops compiling there; use offsetof from <stddef.h>'
 	'not implemented yet~unimplemented method~a declared method that throws is invisible to every documentation check, because the name resolves; either implement it or remove it from the stubs'
 	'zend_hash_find_ptr[[:space:]]*[(][^)]*function_table~case-sensitive method lookup~a function_table is keyed LOWERCASE, so this resolves every single-word method and silently misses every camelCase one; use zend_hash_str_find_ptr_lc, which also hashes off the bytes instead of building a lowered copy to throw away'
 	'ZVAL_STRINGL?[[:space:]]*[(][[:space:]]*&args\[~owned zval in a backend argument list~ZVAL_STRING(L) into an args[] array makes a copy THIS FRAME owns, and every backend call can raise; the raise longjmps past the dtor on the next line. A ranged file:write() leaked its whole payload that way, once per refused write, at whatever size the script chose. Use luaext_vfs_anchor_string() so Lua'"'"'s collector owns it, or ZVAL_STR to borrow one that already outlives the call'
@@ -51,7 +58,7 @@ for rule in "${RULES[@]}"; do
 	# and cheerfully reported every file clean, which is precisely the class of
 	# silent-pass bug the whole tools/check-*.sh family exists to prevent.
 	set +e
-	matches=$(grep -rnE --include='*.c' --include='*.h' -e "$pattern" src/)
+	matches=$(grep -rnE --include='*.c' --include='*.h' -e "$pattern" src/ fuzz/)
 	grep_status=$?
 	set -e
 
@@ -120,8 +127,8 @@ fi
 # away (sanitizer legs built against the wrong PHP; debug legs built release).
 # Named targets like reconfigure and build-debug exist to reconfigure and are
 # exempt; only the default path is checked.
-if awk '/^build:/{f=1;next} f&&/^[^\t]/{f=0} f' Makefile.dev |
-	grep -E '\./configure' | grep -qv 'test -f Makefile'; then
+if grep -qv 'test -f Makefile' < <(awk '/^build:/{f=1;next} f&&/^[^\t]/{f=0} f' Makefile.dev |
+	grep -E '\./configure'); then
 	printf '%s: Makefile.dev'"'"'s build target runs ./configure without the\n' \
 		"${PROGRAM_NAME}" >&2
 	printf 'test -f Makefile guard, so a bare make discards existing configuration.\n' >&2
@@ -133,4 +140,4 @@ if [ "$status" -ne 0 ]; then
 	exit 1
 fi
 
-echo "check-banned-idioms: ok -- no banned idioms in src/"
+echo "check-banned-idioms: ok -- no banned idioms in src/ or fuzz/"

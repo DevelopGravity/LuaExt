@@ -50,7 +50,8 @@ recipe:
 DEBUG_PREFIX="$PWD/.tools/php-debug"
 
 # 1. A minimal debug PHP, matched to the version you normally build against.
-git clone --depth 1 --branch php-8.5.10 https://github.com/php/php-src .tools/php-src
+#    Either supported version works: php-8.5.13 or php-8.6.0.
+git clone --depth 1 --branch php-8.6.0 https://github.com/php/php-src .tools/php-src
 ( cd .tools/php-src \
   && ./buildconf --force \
   && ./configure --prefix="$DEBUG_PREFIX" --disable-all --enable-cli --enable-debug --without-pear \
@@ -120,7 +121,7 @@ make dev
 | `editorconfig` | charset, line endings, final newline, trailing whitespace. Indentation is deliberately *not* checked — clang-format owns the C sources. |
 | `shellcheck` | `tools/*.sh` |
 | `actionlint` | workflow syntax |
-| `workflow-php-version` | every workflow pinning the same PHP version |
+| `workflow-php-version` | the supported PHP versions drifting between workflows: every matrix and `php-version-list` must be the full `LUAEXT_PHP_VERSIONS` list from `ci.yml`, every single-version pin and sanitizer php-src tag must be on it, and `composer.json`'s `php` constraint must be the one it derives |
 | `generated-artifacts` | the vendored Lua tree, `*_arginfo.h`, the build-file source lists, and the stdlib golden files all matching what generates them |
 | `docs-api` | documentation naming API that does not exist — including wrong named arguments, which a syntax check cannot see |
 | `playground-sync` | a config field or stats field the example playground cannot drive or display |

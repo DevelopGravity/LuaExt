@@ -23,9 +23,9 @@ on:
   workflow_call:
     inputs:
       php-version-list:
-        description: 'Comma-separated PHP versions to build for (php/php-windows-builder/extension-matrix input).'
+        description: 'Comma-separated PHP versions to build for (php/php-windows-builder/extension-matrix input). Required, with no default: a default would be one more place to forget when the supported versions change.'
         type: string
-        default: '8.5'
+        required: true
       arch-list:
         description: 'Comma-separated architectures to build for. x64 only for v1.'
         type: string
@@ -61,7 +61,7 @@ jobs:
 
       - name: Get the extension matrix
         id: extension-matrix
-        uses: php/php-windows-builder/extension-matrix@29352c0ef9e8ce65264ea9e287881a6f7758a953 # v1 (1.9.0)
+        uses: php/php-windows-builder/extension-matrix@227d3cb94e4fd9e9ab9459020df2394ee9a00eb4 # v1 (1.10.0)
         with:
           php-version-list: ${{ inputs.php-version-list }}
           arch-list: ${{ inputs.arch-list }}
@@ -79,7 +79,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build the extension
-        uses: php/php-windows-builder/extension@29352c0ef9e8ce65264ea9e287881a6f7758a953 # v1 (1.9.0)
+        uses: php/php-windows-builder/extension@227d3cb94e4fd9e9ab9459020df2394ee9a00eb4 # v1 (1.10.0)
         with:
           php-version: ${{ matrix.php-version }}
           arch: ${{ matrix.arch }}

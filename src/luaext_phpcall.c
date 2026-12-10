@@ -417,10 +417,17 @@ static bool luaext_phpcall_arg_matches(const zend_function *fn, const zend_type 
 	return zend_verify_scalar_type_hint(mask, arg, true, false);
 }
 
-/* The parameter's Lua-facing name, mindful of the arg_info union: user
- * functions carry zend_string names, internal ones C strings. */
+/* The parameter's Lua-facing name, mindful of the arg_info union. From PHP 8.6
+ * the engine converts every internal function's arg_info to zend_arg_info at
+ * registration, so all names are zend_strings; before that, internal
+ * functions carry C-string names. Returns a pointer borrowed from the
+ * function's arg_info (never NULL); the caller must not free it. */
 static const char *luaext_phpcall_arg_name(const zend_function *fn, const zend_arg_info *info)
 {
+#if PHP_VERSION_ID >= 80600
+	(void)fn;
+	return info->name != NULL ? ZSTR_VAL(info->name) : "?";
+#else
 	if (fn->type == ZEND_USER_FUNCTION) {
 		return info->name != NULL ? ZSTR_VAL(info->name) : "?";
 	}
@@ -430,6 +437,7 @@ static const char *luaext_phpcall_arg_name(const zend_function *fn, const zend_a
 
 		return name != NULL ? name : "?";
 	}
+#endif
 }
 
 /*

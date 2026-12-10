@@ -486,7 +486,7 @@ void luaext_sandbox_startup(void)
 {
 	memcpy(&luaext_sandbox_handlers, &std_object_handlers, sizeof(zend_object_handlers));
 
-	luaext_sandbox_handlers.offset = XtOffsetOf(struct luaext_sandbox, std);
+	luaext_sandbox_handlers.offset = offsetof(struct luaext_sandbox, std);
 	luaext_sandbox_handlers.dtor_obj = luaext_sandbox_dtor_object;
 	luaext_sandbox_handlers.free_obj = luaext_sandbox_free_object;
 	luaext_sandbox_handlers.get_gc = luaext_sandbox_get_gc;

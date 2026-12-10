@@ -16,9 +16,9 @@ on:
         type: string
         required: true
       php-version:
-        description: 'PHP version to install against.'
+        description: 'PHP version to install against. Required, with no default: a default would be one more place to forget when the supported versions change.'
         type: string
-        default: '8.5'
+        required: true
 
 permissions:
   contents: read
@@ -36,7 +36,7 @@ jobs:
         os: ${{ fromJSON(inputs.runners) }}
     steps:
       - name: Setup PHP ${{ inputs.php-version }}
-        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ inputs.php-version }}
           tools: none
@@ -109,7 +109,7 @@ jobs:
           echo "--- loaded extensions matching lua ---"
           printf '%s\n' "$modules" | grep -i lua || echo "(none)"
 
-          if ! printf '%s\n' "$modules" | grep -qi luaext; then
+          if ! grep -qi luaext <<< "$modules"; then
             echo "::error::PIE reported a successful install, but luaext is not loaded in $(command -v php)." >&2
             exit 1
           fi

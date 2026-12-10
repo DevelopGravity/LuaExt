@@ -67,14 +67,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install editorconfig-checker 3.11.1
+      - name: Install editorconfig-checker 4.0.2
         run: |
           set -euo pipefail
           curl -fsSL -o ec.tar.gz \
-            https://github.com/editorconfig-checker/editorconfig-checker/releases/download/v3.11.1/ec-linux-amd64.tar.gz
-          echo "5a37922963248451e88149251e49f6ae08f69717a3918202a51fe9945e19691e  ec.tar.gz" | sha256sum -c -
-          tar xzf ec.tar.gz
-          chmod +x bin/ec-linux-amd64
+            https://github.com/editorconfig-checker/editorconfig-checker/releases/download/v4.0.2/editorconfig-checker-linux-amd64.tar.gz
+          echo "44efaef3ed14c6ab52eb87481d78e5e5c204796dccf26e2f4598a61ba17f8003  ec.tar.gz" | sha256sum -c -
+          tar xzf ec.tar.gz editorconfig-checker
+          chmod +x editorconfig-checker
 
       - name: Run editorconfig-checker
         run: |
@@ -84,7 +84,7 @@ jobs:
           # Two tools disagreeing about one file helps nobody, so this enforces
           # only what nothing else does -- charset, line endings, final newline
           # and trailing whitespace.
-          ./bin/ec-linux-amd64 \
+          ./editorconfig-checker \
             -exclude "third_party|luaext_arginfo\.h|ide-stubs" \
             -disable-indentation \
             -format github-actions
@@ -136,9 +136,9 @@ jobs:
 
       # actionlint checks each workflow against itself; nothing checks them
       # against each other. A workflow-level env does not cross files, so the
-      # PHP version is spelled out eight more times outside ci.yml -- including
-      # in release.yml, which no push exercises.
-      - name: Check every workflow pins the same PHP version
+      # supported PHP versions are spelled out in every matrix -- including in
+      # release.yml, which no push exercises.
+      - name: Check every workflow covers the supported PHP versions
         run: tools/check-workflow-php-version.sh
 
   # -------------------------------------------------------------------
@@ -154,10 +154,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup PHP 8.5
-        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
+      # Pure tooling, so one PHP is enough: these jobs check files and run
+      # php-src's gen_stub.php, and none of them loads the extension. The newest
+      # supported version, so the tooling is exercised on the engine it will be
+      # asked to keep running on. The build legs in ci.yml cover every version.
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
-          php-version: '8.5'
+          php-version: '8.6'
           tools: none
           # tokenizer, not none: gen_stub.php parses the stub sources and
           # check-docs-api.php tokenizes the documentation samples. Both are
@@ -181,10 +185,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup PHP 8.5
-        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
+      # Pure tooling; see the drift-checks job for why one PHP is enough.
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
-          php-version: '8.5'
+          php-version: '8.6'
           tools: none
           # tokenizer, not none: gen_stub.php parses the stub sources and
           # check-docs-api.php tokenizes the documentation samples. Both are

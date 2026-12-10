@@ -15,14 +15,13 @@ permissions:
   contents: read
 
 env:
-  # Extension-under-test PHP floor. Bump alongside the composer.json "php" constraint.
-  LUAEXT_PHP_VERSION: '8.5'
-  # A pinned, immutable php-src *tag* (not the moving PHP-8.5 branch) used only
-  # by the sanitizer legs below, which build PHP itself from source so that
-  # the extension and the host PHP share the exact same compiler + sanitizer
-  # runtime. Bump this by hand alongside upstream PHP 8.5.x point releases —
-  # Renovate does not track this pin (it is not a `uses:` action reference).
-  LUAEXT_SANITIZER_PHP_SRC_REF: 'php-8.5.9'
+  # The canonical list of PHP versions the extension supports. Every build,
+  # install, Windows and release leg runs on each of them. Nothing reads this at
+  # run time -- `env` is not visible in a matrix, in a reusable-workflow call's
+  # `with:` or in another file -- so the versions are repeated where a matrix
+  # needs them, and tools/check-workflow-php-version.sh holds every one of those
+  # to this list and to composer.json's "php" constraint. Change them together.
+  LUAEXT_PHP_VERSIONS: '8.5, 8.6'
 
 jobs:
   # ---------------------------------------------------------------------
@@ -36,18 +35,26 @@ jobs:
   #
   # Split, a macOS failure costs macOS.
   build:
-    name: Linux
+    name: "Linux / PHP ${{ matrix.php-version }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ['8.5', '8.6']
     uses: ./.github/workflows/build-matrix.yml
     with:
       runners: '["ubuntu-latest", "ubuntu-24.04-arm"]'
-      php-version: '8.5'
+      php-version: ${{ matrix.php-version }}
 
   build-macos:
-    name: macOS
+    name: "macOS / PHP ${{ matrix.php-version }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ['8.5', '8.6']
     uses: ./.github/workflows/build-matrix.yml
     with:
       runners: '["macos-latest", "macos-15-intel"]'
-      php-version: '8.5'
+      php-version: ${{ matrix.php-version }}
 
   # ---------------------------------------------------------------------
   # PIE is how this extension is actually delivered, so it gets its own gate.
@@ -70,22 +77,33 @@ jobs:
   #
   # `needs: [build, build-macos]` would gate on both builds and reintroduce the
   # hostage problem, so each caller depends on its own platform instead.
+  #
+  # `needs` on a matrix job waits for every PHP version of it, so an install
+  # test still never runs against a platform that failed to compile on any
+  # supported PHP.
   pie-install:
-    name: PIE Linux
+    name: "PIE Linux / PHP ${{ matrix.php-version }}"
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ['8.5', '8.6']
     uses: ./.github/workflows/pie-install.yml
     with:
       runners: '["ubuntu-latest", "ubuntu-24.04-arm"]'
-      php-version: '8.5'
+      php-version: ${{ matrix.php-version }}
 
   pie-install-macos:
-    name: PIE macOS
+    name: "PIE macOS / PHP ${{ matrix.php-version }}"
     needs: build-macos
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ['8.5', '8.6']
     uses: ./.github/workflows/pie-install.yml
     with:
       runners: '["macos-latest", "macos-15-intel"]'
-      php-version: '8.5'
-
+      php-version: ${{ matrix.php-version }}
 
   # ---------------------------------------------------------------------
   # Gating Linux sanitizer legs: extension + php-src built with a matching
@@ -93,7 +111,7 @@ jobs:
   # These are NOT continue-on-error — a finding here fails the build.
   # ---------------------------------------------------------------------
   sanitize-linux:
-    name: "Linux sanitizer / ${{ matrix.sanitizer }} / ${{ matrix.arch }}"
+    name: "Linux sanitizer / PHP ${{ matrix.php-version }} / ${{ matrix.sanitizer }} / ${{ matrix.arch }}"
     # Gated on the ordinary build. Each leg compiles php-src from source, so
     # running them against code that does not build anywhere wastes several
     # minutes and buries the one failure that matters under a wall of red.
@@ -102,9 +120,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # arch x sanitizer, less the one exclusion below, with the include:
-        # entries filling in per-arch and per-sanitizer detail on the five
-        # resulting combinations.
+        # PHP version x arch x sanitizer, less the one exclusion below, with the
+        # include: entries filling in per-version, per-arch and per-sanitizer
+        # detail on the ten resulting combinations.
+        #
+        # Every supported PHP gets every sanitizer: each one builds php-src
+        # itself, so each is a different host with its own engine internals for
+        # the proxy layer to be wrong about.
+        php-version: ['8.5', '8.6']
         #
         # arm64 is not padding. It has a weaker memory model than x86, so the
         # interrupt flag's release/acquire pairing and the watchdog's
@@ -119,6 +142,17 @@ jobs:
           - arch: arm64
             sanitizer: asan-no-zend-mm
         include:
+          # Pinned, immutable php-src *tags* (not the moving PHP-8.x branches),
+          # because these legs build PHP itself from source so that the
+          # extension and the host PHP share the exact same compiler +
+          # sanitizer runtime. Bump each by hand alongside upstream point
+          # releases -- Renovate does not track them (they are not `uses:`
+          # action references). The php-src build cache key carries the ref, so
+          # two versions never share a cache.
+          - php-version: '8.5'
+            php_src_ref: 'php-8.5.13'
+          - php-version: '8.6'
+            php_src_ref: 'php-8.6.0'
           - arch: x64
             os: ubuntu-latest
           - arch: arm64
@@ -178,11 +212,11 @@ jobs:
         with:
           path: luaext
 
-      - name: Checkout php-src ${{ env.LUAEXT_SANITIZER_PHP_SRC_REF }}
+      - name: Checkout php-src ${{ matrix.php_src_ref }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: php/php-src
-          ref: ${{ env.LUAEXT_SANITIZER_PHP_SRC_REF }}
+          ref: ${{ matrix.php_src_ref }}
           path: php-src
           fetch-depth: 1
 
@@ -197,7 +231,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: php-src
-          key: php-src-${{ env.LUAEXT_SANITIZER_PHP_SRC_REF }}-${{ matrix.arch }}-${{ matrix.sanitizer }}-${{ hashFiles('php-src/configure.ac') }}
+          key: php-src-${{ matrix.php_src_ref }}-${{ matrix.arch }}-${{ matrix.sanitizer }}-${{ hashFiles('php-src/configure.ac') }}
 
       - name: Build sanitized php-src (NTS)
         if: steps.cache-php-src.outputs.cache-hit != 'true'
@@ -279,9 +313,9 @@ jobs:
 
       - name: Upload failing test artifacts
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sanitizer-logs-${{ matrix.sanitizer }}
+          name: sanitizer-logs-php-${{ matrix.php-version }}-${{ matrix.sanitizer }}-${{ matrix.arch }}
           path: |
             luaext/tests/**/*.log
             luaext/tests/**/*.diff
@@ -295,13 +329,14 @@ jobs:
   # these must never block a merge.
   # ---------------------------------------------------------------------
   best-effort:
-    name: "Best-effort / ${{ matrix.name }}"
+    name: "Best-effort / ${{ matrix.name }} / PHP ${{ matrix.php-version }}"
     needs: build
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
+        php-version: ['8.5', '8.6']
         include:
           # There is no macOS ASan leg. An ASan-instrumented extension linked
           # against a stock, non-instrumented PHP cannot load, so every test
@@ -314,10 +349,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup PHP ${{ env.LUAEXT_PHP_VERSION }}
-        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
+      - name: Setup PHP ${{ matrix.php-version }}
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
-          php-version: ${{ env.LUAEXT_PHP_VERSION }}
+          php-version: ${{ matrix.php-version }}
           tools: none
           extensions: none
         env:
@@ -356,9 +391,9 @@ jobs:
 
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: best-effort-logs-${{ matrix.name }}
+          name: best-effort-logs-${{ matrix.name }}-php-${{ matrix.php-version }}
           path: |
             tests/**/*.log
             tests/**/*.diff
@@ -379,7 +414,7 @@ jobs:
     # it depends on nothing here.
     uses: ./.github/workflows/windows-build.yml
     with:
-      php-version-list: '8.5'
+      php-version-list: '8.5, 8.6'
       arch-list: 'x64'
       ts-list: 'nts, ts'
       # The Windows DLL is built here and runs only tests/10-lua/; the scope is

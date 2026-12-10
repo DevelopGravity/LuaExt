@@ -7,7 +7,7 @@
 
 A PHP extension that embeds a vendored, patched **Lua 5.5.1** interpreter to run **untrusted, user-supplied Lua code** safely: portable CPU/wall-clock/memory limits enforced inside the interpreter itself, and capability-based trust configuration.
 
-Package: `developgravity/lua-ext` · extension name `luaext` · namespace `DevelopGravity\LuaExt` · license MIT · PHP 8.5+.
+Package: `developgravity/lua-ext` · extension name `luaext` · namespace `DevelopGravity\LuaExt` · license MIT · PHP 8.5 and 8.6.
 
 > **Status: a young package — please report anything you hit.** Every capability the extension defines is implemented, and the `.phpt` suite (162 tests and counting — `make test` prints the live figure) covers compilation, the PHP↔Lua boundary, the CPU/wall-clock/memory/output budgets, the capability-gated standard library, coroutines, the virtual filesystem, `require()`, the profiler, Lua language conformance, and the adversarial cases where a script tries to catch its own limit breach.
 >
@@ -63,7 +63,7 @@ This is a from-scratch rewrite, not a fork, and there is no compatibility shim �
 
 ## Requirements
 
-- PHP **8.5** or later (NTS and ZTS). The build refuses anything older. ZTS builds compile and pass the suite, but behaviour under *real* concurrency — several worker threads running sandboxes at once, as FrankenPHP and friends do — has no test coverage yet; see [SECURITY.md](SECURITY.md)'s threading section before caching sandboxes across worker threads.
+- PHP **8.5** or **8.6** (NTS and ZTS). The build refuses anything older, and `composer.json` does not allow anything newer until it has been tested. ZTS builds compile and pass the suite, but behaviour under *real* concurrency — several worker threads running sandboxes at once, as FrankenPHP and friends do — has no test coverage yet; see [SECURITY.md](SECURITY.md)'s threading section before caching sandboxes across worker threads.
 - **Linux** (x64, arm64) or **macOS** (x64, arm64): a C toolchain to build from source. No system Lua is used or required.
 - **Windows** x64: builds, and installs as a prebuilt DLL with no toolchain needed. See [platform support](docs/platform-support.md) for what "enforced" means per OS and for the current state of Windows test coverage.
 
