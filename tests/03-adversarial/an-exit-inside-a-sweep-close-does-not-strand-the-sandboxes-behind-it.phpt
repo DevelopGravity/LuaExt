@@ -12,11 +12,22 @@ function run_child(string $script, int $deadlineSeconds = 15): array
     $file = tempnam(sys_get_temp_dir(), 'luaext-sweep-') . '.php';
     file_put_contents($file, "<?php\n" . $script);
 
+    // The sandboxes whose close the exit() cuts short are abandoned, not closed:
+    // after a bailout, luaext_sandbox_close deliberately leaks a Lua heap rather
+    // than run its finalisers (see the comment there). An ASan build's
+    // LeakSanitizer reports that heap when the child exits, and the report would
+    // land in the output compared below, so the child runs with leak detection
+    // off. Memory errors are still reported.
+    $environment = getenv();
+    $environment['ASAN_OPTIONS'] = ltrim(($environment['ASAN_OPTIONS'] ?? '') . ':detect_leaks=0', ':');
+
     $process = proc_open(
         [PHP_BINARY, '-n', '-d', 'max_execution_time=30',
          '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=luaext', $file],
         [1 => ['pipe', 'w'], 2 => ['redirect', 1]],
         $pipes,
+        null,
+        $environment,
     );
     stream_set_blocking($pipes[1], false);
 

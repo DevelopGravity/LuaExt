@@ -26,8 +26,12 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // 2^25 visits of small tables: the walk is refused, but the freed bins and pages
 // stay cached in ZendMM and pin real usage near memory_limit. The headroom check
 // must collect those caches before it refuses anything else.
+//
+// The CPU and wall limits are generous on purpose: the walk is long, and on a
+// slow runner (a debug PHP, ZTS, an Intel macOS VM) the default one-second CPU
+// limit could end it before the memory refusal this test is about.
 
-$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 0)));
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 0, cpuSeconds: 30.0, wallClockSeconds: 60.0)));
 
 try {
 	$result = $sandbox->eval('local t = {} for i = 1, 25 do t = {t, t} end return t', '=dag');

@@ -28,7 +28,9 @@ $run = static function (string $label, string $loop, MemoryFileSystem $filesyste
 	$sandbox = new Sandbox(new SandboxConfig(
 		capabilities: (new Capabilities())->with(vfs: true, vfsWrite: true),
 		filesystem: $filesystem,
-		limits: new Limits(memoryBytes: 16 * 1024 * 1024),
+		// The time limits are generous on purpose: this test is about memory, and
+		// a slow runner must not end it early with a CpuLimitError.
+		limits: new Limits(memoryBytes: 16 * 1024 * 1024, cpuSeconds: 30.0, wallClockSeconds: 60.0),
 		vfsQuota: new VfsQuota(maxOperations: 0),
 	));
 

@@ -11,6 +11,13 @@ use DevelopGravity\LuaExt\Sandbox;
 if (Sandbox::features()['cpuLimit'] === LimitSupport::Unsupported) {
 	echo "skip this build reports LimitSupport::Unsupported for the CPU limit";
 }
+
+// Set by CI's valgrind leg only. The child's Lua must be stopped by a 0.2 s CPU
+// limit within BOUND_SECONDS of wall time; under memcheck wall time has no useful
+// relationship to the thread CPU clock, so how promptly the limit fires is noise.
+if (getenv('LUAEXT_SKIP_TIMING_TESTS') === '1') {
+	echo "skip LUAEXT_SKIP_TIMING_TESTS=1: this runner cannot measure thread CPU meaningfully";
+}
 ?>
 --INI--
 max_execution_time=30

@@ -2,6 +2,16 @@
 A script blocked outside the interpreter is stopped by its wall-clock limit
 --EXTENSIONS--
 luaext
+--SKIPIF--
+<?php
+// Set by CI's valgrind leg only. This test needs wall time to pass a 0.2 s limit
+// while the thread CPU clock stays near zero, and a 2 s CPU limit to stay above
+// the wall one in the busy-loop case. Under memcheck's 20-50x slowdown the CPU
+// clock and wall time diverge unpredictably, so neither ordering can be relied on.
+if (getenv('LUAEXT_SKIP_TIMING_TESTS') === '1') {
+	echo "skip LUAEXT_SKIP_TIMING_TESTS=1: this runner cannot measure wall-clock limits meaningfully";
+}
+?>
 --FILE--
 <?php
 
