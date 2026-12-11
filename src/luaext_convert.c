@@ -831,6 +831,8 @@ static void luaext_convert_number(lua_State *L, int index, zval *out)
 	ZVAL_DOUBLE(out, (double)lua_tonumber(L, index));
 }
 
+static size_t luaext_convert_mm_block_size(size_t size);
+
 static bool luaext_convert_function(luaext_convert_to_ctx *ctx, int index,
 									const luaext_convert_step *step, zval *out)
 {
@@ -842,8 +844,19 @@ static bool luaext_convert_function(luaext_convert_to_ctx *ctx, int index,
 									  "Cannot convert a Lua function without an owning sandbox");
 	}
 
-	/* Every visit makes a handle object, however often the same function recurs. */
-	if (!luaext_convert_account(ctx, sizeof(luaext_function_obj), 0, step)) {
+	/*
+	 * Every visit makes a handle object, however often the same function recurs.
+	 * Charged as the block ZendMM really hands zend_object_alloc for it, not the
+	 * struct size: the request is the struct less the property slot a class
+	 * without properties does not get, and on a debug PHP the allocator adds its
+	 * per-block debug record on top -- so the struct size over-charges a release
+	 * PHP and under-charges a debug one.
+	 */
+	if (!luaext_convert_account(
+			ctx,
+			luaext_convert_mm_block_size(sizeof(luaext_function_obj) +
+										 zend_object_properties_size(luaext_ce_lua_function)),
+			0, step)) {
 		return false;
 	}
 
@@ -986,10 +999,16 @@ static void luaext_convert_sink_php_key(luaext_convert_sink *sink, const luaext_
  * (16-byte steps to 128, 32 to 256, and so on up to 512-byte steps to 3072), so
  * the bin is a round-up to the step of the range `size` falls in. This runs for
  * every element of a result, which is why it is not a scan of the bin table.
+ *
+ * ZEND_MM_OVERHEAD is added first, as ZendMM adds it: 0 on a release PHP, and
+ * on a debug PHP the per-block debug record, which moves every request up the
+ * bins. Without it a debug host's real usage outruns the charge.
  */
 static size_t luaext_convert_mm_block_size(size_t size)
 {
 	size_t step;
+
+	size += ZEND_MM_OVERHEAD;
 
 	if (size > ZEND_MM_MAX_SMALL_SIZE) {
 		return ZEND_MM_ALIGNED_SIZE_EX(size, ZEND_MM_PAGE_SIZE);
