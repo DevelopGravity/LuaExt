@@ -558,7 +558,10 @@ static luaext_sandbox *luaext_entry_gate_sandbox(const zval *self)
 	return NULL;
 }
 
-static void luaext_entry_gate(zend_execute_data *execute_data, zval *return_value)
+/* Installed in a zif_handler slot, so it must carry the engine's ZEND_FASTCALL
+ * convention: __vectorcall on MSVC, where a plain function cannot be stored
+ * there (and would be called with the wrong convention if it could). */
+static ZEND_NAMED_FUNCTION(luaext_entry_gate)
 {
 	HashTable *table = luaext_entry_gate_table(EX(func));
 	zif_handler original = table != NULL
