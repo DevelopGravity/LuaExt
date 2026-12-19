@@ -157,6 +157,25 @@ jobs:
             os: ubuntu-latest
           - arch: arm64
             os: ubuntu-24.04-arm
+            # ASan's stack-use-after-return detection (its "fake stack") costs
+            # roughly 8x on this runner's gcc/libasan: ref-slot-reuse spends
+            # 1.6 s of CPU with it and 0.2 s without, so every test that runs
+            # under the default 1 s CPU limit trips that limit instead of
+            # testing what it tests. Measured in an ubuntu:24.04 arm64
+            # container; no other ASan option moved the figure. The x64 legs
+            # keep the detection; this leg is here for arm64's weaker memory
+            # model, which the fake stack has nothing to do with.
+            asan_options_extra: ':detect_stack_use_after_return=0'
+            # php-src 8.6.0 ships xxhash 0.8.2, whose NEON path loads 16-byte
+            # vectors by plain dereference when built with GCC on AArch64
+            # (xxhash.h, XXH_vld1q_u64). That is safe on the hardware, but
+            # UBSan's alignment check reports it, and php-src builds UBSan with
+            # -fno-sanitize-recover, so no runtime suppression can skip it.
+            # LuaFunction::dump() reaches it through PHP's own XXH3 hashing.
+            # XXH_VECTOR=0 is xxhash's documented command-line override to its
+            # scalar code, applied to the sanitized php-src only: the extension
+            # keeps every check.
+            php_src_cppflags: '-DXXH_VECTOR=0'
           - sanitizer: asan-ubsan
             luaext_sanitize: 'address,undefined'
             # php-src's own --enable-{address,undefined}-sanitizer configure
@@ -178,6 +197,18 @@ jobs:
             # tests/02-limits/ rather than the full suite: a clang+TSan-built PHP
             # is expensive to run. The other sanitizer legs run the full suite.
             test_scope: 'tests/02-limits'
+            # PCRE's JIT scans with vector loads that deliberately read past the
+            # end of the subject string. On arm64 that read can land in a
+            # neighbouring heap block that was just freed, which TSan reports as
+            # a heap-use-after-free inside php-src (run-tests.php's own
+            # preg_split, against a string the 8.6 stream-error code had freed).
+            # Nothing in luaext is involved, so the JIT is off for the run-tests
+            # driver and for every test. -j1 keeps the driver doing the work
+            # itself: since PHP 8.6, run-tests.php starts parallel workers by
+            # default, and a worker is a bare `php run-tests.php` that inherits
+            # none of these -d settings.
+            runtests_flags: '-j1'
+            php_test_settings: '-d pcre.jit=0'
           # Same build as asan-ubsan, run through run-tests.php's --asan mode,
           # which turns PHP's request allocator OFF. ZendMM sub-divides request
           # allocations out of its own mmap'd chunks, so an emalloc'd block
@@ -203,7 +234,7 @@ jobs:
             test_scope: ''
             use_zend_alloc: '0'
     env:
-      ASAN_OPTIONS: 'exitcode=139'
+      ASAN_OPTIONS: 'exitcode=139${{ matrix.asan_options_extra }}'
       UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
       TSAN_OPTIONS: 'halt_on_error=1:second_deadlock_stack=1'
     steps:
@@ -231,17 +262,27 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: php-src
-          key: php-src-${{ matrix.php_src_ref }}-${{ matrix.arch }}-${{ matrix.sanitizer }}-${{ hashFiles('php-src/configure.ac') }}
+          # The recipe number changes whenever the configure line below does:
+          # the key otherwise carries nothing of those flags, so a cached build
+          # would keep the old ones.
+          key: php-src-recipe3-${{ matrix.php_src_ref }}-${{ matrix.arch }}-${{ matrix.sanitizer }}-${{ hashFiles('php-src/configure.ac') }}
 
+      # --disable-phpdbg: run-tests.php runs phpdbg to print its header when the
+      # binary exists, and under TSan phpdbg's own userfaultfd watchpoint thread
+      # races its module shutdown -- a php-src finding that fails the leg before
+      # a single test has run. Nothing here tests phpdbg.
       - name: Build sanitized php-src (NTS)
         if: steps.cache-php-src.outputs.cache-hit != 'true'
         working-directory: php-src
+        env:
+          CPPFLAGS: ${{ matrix.php_src_cppflags }}
         run: |
           ./buildconf --force
           ./configure \
             --prefix="$HOME/php-sanitized" \
             --disable-all \
             --enable-cli \
+            --disable-phpdbg \
             --enable-debug \
             ${{ matrix.php_src_configure_extra }}
           JOBS="$(getconf _NPROCESSORS_ONLN)"
@@ -303,13 +344,21 @@ jobs:
           # again without ZendMM, where every request allocation becomes a
           # real instrumented malloc and the whole suite runs.
           TEST_TIMEOUT: ${{ matrix.use_zend_alloc == '0' && '180' || '60' }}
+          # Per-leg run-tests flags and -d settings (see the tsan include entry).
+          # The settings reach the tests through TEST_PHP_ARGS and the run-tests
+          # driver through PHP_TEST_SETTINGS, whose php-src defaults are repeated
+          # here because setting it on the command line replaces them.
+          LUAEXT_RUNTESTS_EXTRA: ${{ matrix.runtests_flags }}
+          LUAEXT_PHP_TEST_SETTINGS: ${{ matrix.php_test_settings }}
+          TEST_PHP_ARGS: ${{ matrix.php_test_settings }}
         run: |
           SCOPE="$LUAEXT_TEST_SCOPE"
           if [ -n "$SCOPE" ] && [ ! -d "$SCOPE" ]; then
             echo "::notice::Test scope '$SCOPE' does not exist yet; running the full suite instead."
             SCOPE=""
           fi
-          make test TESTS="$LUAEXT_RUNTESTS_FLAGS $SCOPE"
+          make test TESTS="$LUAEXT_RUNTESTS_FLAGS $LUAEXT_RUNTESTS_EXTRA $SCOPE" \
+            PHP_TEST_SETTINGS="-d open_basedir= -d output_buffering=0 -d memory_limit=-1 $LUAEXT_PHP_TEST_SETTINGS"
 
       - name: Upload failing test artifacts
         if: failure()
@@ -388,6 +437,10 @@ jobs:
           # that has to accumulate CPU reports "no/short". This leg's signal is
           # memory errors, not timing.
           LUAEXT_SKIP_TIMING_TESTS: '1'
+          # Makefile.dev derives each test's CPU ceiling (max_execution_time) as
+          # 3 x TEST_TIMEOUT. The default 10 gives 30 s, too little for the slower
+          # memory tests under memcheck.
+          TEST_TIMEOUT: '120'
 
       - name: Upload logs
         if: failure()
