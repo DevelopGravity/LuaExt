@@ -34,6 +34,13 @@ jobs:
   # all depend on the Linux build or on nothing at all.
   #
   # Split, a macOS failure costs macOS.
+  #
+  # Each caller passes a list of LEGS (see build-matrix.yml), one job per leg.
+  #
+  # Linux: 2 runners x {nts, zts}, each leg running release AND debug in one job.
+  # setup-php's Linux "debug" is the same PHP plus symbol files, so the two
+  # passes differ only in our own --enable-luaext-debug and share one PHP
+  # install: 4 jobs per PHP version.
   build:
     name: "Linux / PHP ${{ matrix.php-version }}"
     strategy:
@@ -42,9 +49,22 @@ jobs:
         php-version: ['8.5', '8.6']
     uses: ./.github/workflows/build-matrix.yml
     with:
-      runners: '["ubuntu-latest", "ubuntu-24.04-arm"]'
+      legs: >-
+        [
+          {"os": "ubuntu-latest",    "ts": "nts", "build_types": ["release", "debug"]},
+          {"os": "ubuntu-latest",    "ts": "zts", "build_types": ["release", "debug"]},
+          {"os": "ubuntu-24.04-arm", "ts": "nts", "build_types": ["release", "debug"]},
+          {"os": "ubuntu-24.04-arm", "ts": "zts", "build_types": ["release", "debug"]}
+        ]
       php-version: ${{ matrix.php-version }}
 
+  # macOS: a debug PHP is a DIFFERENT build there (ZEND_DEBUG), so debug and
+  # release stay separate jobs, one build type per leg. Instead of every
+  # combination, each runner takes a balanced half, which still covers every axis
+  # (nts, zts, release, debug, arm64, Intel) on each PHP version, in 4 jobs:
+  #
+  #   macos-latest     nts + debug,   zts + release
+  #   macos-15-intel   nts + release, zts + debug
   build-macos:
     name: "macOS / PHP ${{ matrix.php-version }}"
     strategy:
@@ -53,7 +73,13 @@ jobs:
         php-version: ['8.5', '8.6']
     uses: ./.github/workflows/build-matrix.yml
     with:
-      runners: '["macos-latest", "macos-15-intel"]'
+      legs: >-
+        [
+          {"os": "macos-latest",   "ts": "nts", "build_types": ["debug"]},
+          {"os": "macos-latest",   "ts": "zts", "build_types": ["release"]},
+          {"os": "macos-15-intel", "ts": "nts", "build_types": ["release"]},
+          {"os": "macos-15-intel", "ts": "zts", "build_types": ["debug"]}
+        ]
       php-version: ${{ matrix.php-version }}
 
   # ---------------------------------------------------------------------
@@ -63,7 +89,7 @@ jobs:
   # PIE does internally -- but only "internally". It does not exercise the
   # composer.json php-ext block, the package resolution, or the declared
   # configure-options, so a wrong extension-name or a mis-declared option
-  # passes all sixteen matrix jobs and only fails the first time a user runs
+  # passes every build matrix job and only fails the first time a user runs
   # `pie install`. This runs the real thing against a stock PHP, exactly as a
   # user would.
   #
