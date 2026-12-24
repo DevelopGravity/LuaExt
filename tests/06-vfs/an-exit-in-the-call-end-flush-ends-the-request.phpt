@@ -9,9 +9,9 @@ max_execution_time=30
 
 declare(strict_types=1);
 
-function run_child(string $script, int $deadlineSeconds = 15): array
+function run_child(string $script, int $deadlineSeconds = 15, string $prefix = 'luaext-sweep-exit-'): array
 {
-	$file = tempnam(sys_get_temp_dir(), 'luaext-sweep-exit-') . '.php';
+	$file = tempnam(sys_get_temp_dir(), $prefix) . '.php';
 	file_put_contents($file, "<?php\n" . $script);
 
 	$process = proc_open(
@@ -110,6 +110,10 @@ printf("exit in flush, unconvertible result -> output: %s | status: %s\n", $outp
 // The graceful form: the flush's write() suspends its fiber and the fiber is
 // destroyed. The unconvertible result must not replace the pending exit, and the
 // force-closed fiber must not run anything after eval().
+//
+// CI's valgrind leg runs this child natively, matching on the file prefix: on x86-64
+// valgrind 3.26 itself crashes here, because its unwinder reads past the end of a
+// fiber stack that a PHP built without --with-valgrind never registered with it.
 [$output, $status] = run_child($prelude . <<<'PHP'
 
 	$fiber = new Fiber(function (): void {
@@ -124,7 +128,7 @@ printf("exit in flush, unconvertible result -> output: %s | status: %s\n", $outp
 	$fiber->start();
 	unset($fiber);
 	echo "main done\n";
-	PHP);
+	PHP, prefix: 'luaext-no-valgrind-');
 printf("fiber destroyed in flush, unconvertible result -> output: %s | status: %s\n", $output, $status);
 
 // Control: a backend that does not exit leaves the request running.

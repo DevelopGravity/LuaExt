@@ -430,7 +430,10 @@ jobs:
         # VALGRIND_OPTS is read by valgrind itself, not by run-tests.php.
         run: make test TESTS="-m --show-diff"
         env:
-          VALGRIND_OPTS: '--suppressions=tools/valgrind.supp'
+          # The skip pattern exempts a child process whose script a test names
+          # luaext-no-valgrind-*, for the one case that crashes valgrind itself; see
+          # tests/06-vfs/an-exit-in-the-call-end-flush-ends-the-request.phpt.
+          VALGRIND_OPTS: '--suppressions=tools/valgrind.supp --trace-children-skip-by-arg=*luaext-no-valgrind-*'
           # Read by tests/02-limits/pause-resume-matrix.phpt's --SKIPIF--, which
           # explains itself there. Short version: memcheck's instrumented
           # execution decouples wall time from the thread CPU clock, so every row

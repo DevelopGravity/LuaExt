@@ -10,7 +10,9 @@ memory_limit=128M
 declare(strict_types=1);
 
 use DevelopGravity\LuaExt\Exception\MemoryLimitError;
+use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
+use DevelopGravity\LuaExt\SandboxConfig;
 
 $shapes = [
 	'list 20' => 'local t = {} for i = 1, 20 do t = {t, t} end return t',
@@ -24,7 +26,9 @@ $shapes = [
 $ballast = str_repeat('x', 8 * 1024 * 1024);
 
 foreach ($shapes as $label => $script) {
-	$sandbox = new Sandbox();
+	// The default memory limit is what is under test. The time limits are generous so
+	// that a slow runner cannot end the walk, or the follow-up call, first.
+	$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(cpuSeconds: 30.0, wallClockSeconds: 60.0)));
 
 	try {
 		(void) $sandbox->eval($script, '=dag');

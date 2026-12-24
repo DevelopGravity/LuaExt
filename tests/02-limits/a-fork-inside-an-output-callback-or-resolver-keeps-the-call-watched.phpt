@@ -11,6 +11,13 @@ use DevelopGravity\LuaExt\Sandbox;
 if (Sandbox::features()['cpuLimit'] === LimitSupport::Unsupported) {
 	echo "skip this build reports LimitSupport::Unsupported for the CPU limit";
 }
+
+// Set by CI's valgrind leg only. The forked child must be stopped by its CPU limit
+// within a wall-clock bound, and memcheck's slowdown breaks the relation between the
+// two clocks, so the limit fires correctly but later than the bound allows.
+if (getenv('LUAEXT_SKIP_TIMING_TESTS') === '1') {
+	echo "skip LUAEXT_SKIP_TIMING_TESTS=1: this runner cannot measure thread CPU meaningfully";
+}
 ?>
 --INI--
 max_execution_time=30
