@@ -3,7 +3,7 @@ A finaliser that raises a fatal during the error value's allocation leaks no mes
 --EXTENSIONS--
 luaext
 --INI--
-max_execution_time=30
+max_execution_time=90
 memory_limit=512M
 zend.exception_ignore_args=0
 --FILE--
@@ -23,6 +23,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // GCTM re-throw, which abandoned the frame with the copy unreleased: one message
 // (1 MiB here) leaked per call, steerable by a script that spends the GC
 // allowance so the error's own allocation is the one that triggers the step.
+
+// The max_execution_time above only stops a runaway. A healthy run already takes up
+// to 25 s of CPU under ASan, and longer when the runner is busy.
 
 const CALLS = 60;
 const MESSAGE_BYTES = 1024 * 1024;
