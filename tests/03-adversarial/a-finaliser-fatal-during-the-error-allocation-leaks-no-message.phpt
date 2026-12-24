@@ -6,16 +6,6 @@ luaext
 max_execution_time=30
 memory_limit=512M
 zend.exception_ignore_args=0
---SKIPIF--
-<?php
-// Under memcheck this test's steered calls, each with a 1 MiB message, run
-// 20-50x slower and land right at the 30 s CPU ceiling it must carry, so
-// the valgrind leg's result would say more about the runner than the code. The
-// ASan legs and the ordinary builds still run it.
-if (getenv('LUAEXT_SKIP_TIMING_TESTS') === '1') {
-	echo "skip LUAEXT_SKIP_TIMING_TESTS=1: too slow under memcheck to finish inside its CPU ceiling";
-}
-?>
 --FILE--
 <?php
 

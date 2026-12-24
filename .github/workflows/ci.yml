@@ -428,12 +428,22 @@ jobs:
         # run-tests.php's `-m` flag runs every test under `valgrind --tool=memcheck`
         # and automatically forces USE_ZEND_ALLOC=0 in the test environment.
         # VALGRIND_OPTS is read by valgrind itself, not by run-tests.php.
-        run: make test TESTS="-m --show-diff"
+        #
+        # The verdict is tools/check-valgrind-results.sh's, not run-tests.php's:
+        # memory errors and crashes fail the leg, output that only differs
+        # because memcheck is slow is listed as a warning.
+        run: |
+          make test TESTS="-m --show-diff -W valgrind-results.txt" || true
+          tools/check-valgrind-results.sh valgrind-results.txt
         env:
+          # valgrind runs one thread at a time, and by default a spinning script can
+          # keep the watchdog thread from its turn, so limits fire seconds late.
+          # --fair-sched makes the threads alternate.
+          #
           # The skip pattern exempts a child process whose script a test names
           # luaext-no-valgrind-*, for the one case that crashes valgrind itself; see
           # tests/06-vfs/an-exit-in-the-call-end-flush-ends-the-request.phpt.
-          VALGRIND_OPTS: '--suppressions=tools/valgrind.supp --trace-children-skip-by-arg=*luaext-no-valgrind-*'
+          VALGRIND_OPTS: '--suppressions=tools/valgrind.supp --trace-children-skip-by-arg=*luaext-no-valgrind-* --fair-sched=try'
           # Read by tests/02-limits/pause-resume-matrix.phpt's --SKIPIF--, which
           # explains itself there. Short version: memcheck's instrumented
           # execution decouples wall time from the thread CPU clock, so every row
@@ -445,8 +455,9 @@ jobs:
           # memory tests under memcheck.
           TEST_TIMEOUT: '120'
 
+      # Not failure(): a leg that only warned still has diffs worth reading.
       - name: Upload logs
-        if: failure()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: best-effort-logs-${{ matrix.name }}-php-${{ matrix.php-version }}
@@ -455,6 +466,7 @@ jobs:
             tests/**/*.diff
             tests/**/*.out
             tests/**/*.mem
+            valgrind-results.txt
           if-no-files-found: ignore
           retention-days: 7
 

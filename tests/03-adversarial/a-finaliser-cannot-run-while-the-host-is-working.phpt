@@ -10,13 +10,6 @@ use DevelopGravity\LuaExt\Sandbox;
 if (Sandbox::features()['cpuLimit'] === LimitSupport::Unsupported) {
 	echo "skip this build reports LimitSupport::Unsupported for the CPU limit";
 }
-
-// Set by CI's valgrind leg only. The --INI-- ceiling is what ends this test if the
-// limit under test ever stops working, and memcheck slows the healthy run until it
-// reaches that same ceiling.
-if (getenv('LUAEXT_SKIP_TIMING_TESTS') === '1') {
-	echo "skip LUAEXT_SKIP_TIMING_TESTS=1: too slow under memcheck to finish inside its CPU ceiling";
-}
 ?>
 --INI--
 max_execution_time=30

@@ -13,14 +13,6 @@ use DevelopGravity\LuaExt\Sandbox;
 if (Sandbox::features()['cpuLimit'] === LimitSupport::Unsupported) {
 	echo "skip this build reports LimitSupport::Unsupported for the CPU limit";
 }
-
-// Set by CI's valgrind leg only. Every case asserts the CPU limit stops the
-// recursion within QUICK_SECONDS of wall time; under memcheck the 20-50x slowdown
-// makes even a prompt stop take longer than that, and wall time no longer tracks
-// the thread CPU clock the limit is measured against.
-if (getenv('LUAEXT_SKIP_TIMING_TESTS') === '1') {
-	echo "skip LUAEXT_SKIP_TIMING_TESTS=1: this runner cannot measure thread CPU meaningfully";
-}
 ?>
 --FILE--
 <?php
