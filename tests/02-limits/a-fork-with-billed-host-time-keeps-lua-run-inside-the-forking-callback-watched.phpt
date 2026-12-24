@@ -111,6 +111,9 @@ function scenario(string $label, NestedEntry $kind): void
 
 	if ($isChild) {
 		fwrite($write, json_encode($report ?? ['no report', 99.0]));
+		// ASan's leak checker warns in a forked child about the parent's watchdog thread.
+		// A real finding still shows, as a nonzero exit status.
+		fclose(STDERR);
 		exit(0);
 	}
 
@@ -118,7 +121,7 @@ function scenario(string $label, NestedEntry $kind): void
 	pcntl_waitpid(-1, $status);
 	[$outcome, $seconds] = json_decode((string) stream_get_contents($read), true) ?? ['no report', 99.0];
 
-	printf("%s: %s, bounded: %s\n", $label, $outcome, $seconds < BOUND_SECONDS ? 'yes' : "no ($seconds)");
+	printf("%s: exit %d, %s, bounded: %s\n", $label, pcntl_wexitstatus($status), $outcome, $seconds < BOUND_SECONDS ? 'yes' : "no ($seconds)");
 }
 
 scenario('nested eval', NestedEntry::Eval);
@@ -128,7 +131,7 @@ scenario('finaliser deferred past the callback', NestedEntry::Finaliser);
 
 ?>
 --EXPECT--
-nested eval: CpuLimitError, bounded: yes
-nested call: CpuLimitError, bounded: yes
-nested compiled function: CpuLimitError, bounded: yes
-finaliser deferred past the callback: CpuLimitError, bounded: yes
+nested eval: exit 0, CpuLimitError, bounded: yes
+nested call: exit 0, CpuLimitError, bounded: yes
+nested compiled function: exit 0, CpuLimitError, bounded: yes
+finaliser deferred past the callback: exit 0, CpuLimitError, bounded: yes

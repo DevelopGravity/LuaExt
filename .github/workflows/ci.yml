@@ -208,11 +208,16 @@ jobs:
             # flags derive the right CFLAGS themselves (including probing for
             # -fno-sanitize=function/-fno-sanitize=object-size support) — no
             # manual CFLAGS needed for php-src here.
-            php_src_configure_extra: '--enable-address-sanitizer --enable-undefined-sanitizer'
+            php_src_configure_extra: '--enable-address-sanitizer --enable-undefined-sanitizer --enable-pcntl'
             extension_cc: 'gcc'
             test_scope: ''
           - sanitizer: tsan
             luaext_sanitize: 'thread'
+            # No --enable-pcntl, unlike the ASan legs, so the fork tests skip here.
+            # The fork handlers hold every lock in the pool across fork(), and TSan's
+            # deadlock detector aborts once a thread holds 64.
+            # TODO: run them under TSan with a configuration that survives that.
+            #
             # php-src has no --enable-thread-sanitizer configure switch (only
             # address/undefined/memory exist — verified against php-src's
             # configure.ac). TSan is wired purely through CC=clang + CFLAGS/LDFLAGS,
@@ -255,10 +260,13 @@ jobs:
           # that can see a leaked interpreter heap at all.
           - sanitizer: asan-no-zend-mm
             luaext_sanitize: 'address,undefined'
-            php_src_configure_extra: '--enable-address-sanitizer --enable-undefined-sanitizer'
+            php_src_configure_extra: '--enable-address-sanitizer --enable-undefined-sanitizer --enable-pcntl'
             extension_cc: 'gcc'
             test_scope: ''
-            use_zend_alloc: '0'
+            # A boolean, tested for truth. Comparing with '0' does not work here: GitHub
+            # coerces both sides to numbers, an unset property is null, and null equals
+            # '0', so every sanitizer leg would match.
+            no_zend_mm: true
     env:
       ASAN_OPTIONS: 'exitcode=139${{ matrix.asan_options_extra }}'
       UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
@@ -291,7 +299,7 @@ jobs:
           # The recipe number changes whenever the configure line below does:
           # the key otherwise carries nothing of those flags, so a cached build
           # would keep the old ones.
-          key: php-src-recipe3-${{ matrix.php_src_ref }}-${{ matrix.arch }}-${{ matrix.sanitizer }}-${{ hashFiles('php-src/configure.ac') }}
+          key: php-src-recipe4-${{ matrix.php_src_ref }}-${{ matrix.arch }}-${{ matrix.sanitizer }}-${{ hashFiles('php-src/configure.ac') }}
 
       # --disable-phpdbg: run-tests.php runs phpdbg to print its header when the
       # binary exists, and under TSan phpdbg's own userfaultfd watchpoint thread
@@ -363,13 +371,13 @@ jobs:
           # __DIR__ -- so none of it has to be hand-rolled here, and none of it
           # depends on which directory a given test happens to run from.
           # Empty on every other leg, where the defaults apply.
-          LUAEXT_RUNTESTS_FLAGS: ${{ matrix.use_zend_alloc == '0' && '--asan' || '' }}
+          LUAEXT_RUNTESTS_FLAGS: ${{ matrix.no_zend_mm && '--asan' || '' }}
           # Higher than the plain build matrix: a sanitized interpreter is
           # several times slower, and this leg is scoped to tests/02-limits/,
           # which is where the deliberately-unbounded scripts live. Higher
           # again without ZendMM, where every request allocation becomes a
           # real instrumented malloc and the whole suite runs.
-          TEST_TIMEOUT: ${{ matrix.use_zend_alloc == '0' && '180' || '60' }}
+          TEST_TIMEOUT: ${{ matrix.no_zend_mm && '180' || '60' }}
           # Per-leg run-tests flags and -d settings (see the tsan include entry).
           # The settings reach the tests through TEST_PHP_ARGS and the run-tests
           # driver through PHP_TEST_SETTINGS, whose php-src defaults are repeated

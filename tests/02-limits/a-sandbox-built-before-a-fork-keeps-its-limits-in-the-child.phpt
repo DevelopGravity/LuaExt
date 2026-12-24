@@ -52,6 +52,9 @@ function inChild(callable $body): array
 
 		fwrite($write, json_encode([$outcome, (hrtime(true) - $started) / 1e9]));
 		fclose($write);
+		// ASan's leak checker warns in a forked child about the parent's watchdog thread.
+		// A real finding still shows, as a nonzero exit status.
+		fclose(STDERR);
 		exit(0);
 	}
 

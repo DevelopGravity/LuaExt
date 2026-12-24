@@ -136,6 +136,9 @@ function scenario(string $label, Crossing $via): void
 
 	if ($isChild) {
 		fwrite($write, json_encode([$outcome, (hrtime(true) - $started) / 1e9]));
+		// ASan's leak checker warns in a forked child about the parent's watchdog thread.
+		// A real finding still shows, as a nonzero exit status.
+		fclose(STDERR);
 		exit(0);
 	}
 
@@ -143,7 +146,7 @@ function scenario(string $label, Crossing $via): void
 	pcntl_waitpid(-1, $status);
 	[$outcome, $seconds] = json_decode((string) stream_get_contents($read), true) ?? ['\\no report', 99.0];
 
-	printf("%s: %s, bounded: %s\n", $label, substr($outcome, (int) strrpos($outcome, '\\') + 1),
+	printf("%s: exit %d, %s, bounded: %s\n", $label, pcntl_wexitstatus($status), substr($outcome, (int) strrpos($outcome, '\\') + 1),
 		$seconds < BOUND_SECONDS ? 'yes' : "no ($seconds)");
 }
 
@@ -153,6 +156,6 @@ scenario('filesystem call', Crossing::Filesystem);
 
 ?>
 --EXPECT--
-output callback: CpuLimitError, bounded: yes
-module resolver: CpuLimitError, bounded: yes
-filesystem call: CpuLimitError, bounded: yes
+output callback: exit 0, CpuLimitError, bounded: yes
+module resolver: exit 0, CpuLimitError, bounded: yes
+filesystem call: exit 0, CpuLimitError, bounded: yes

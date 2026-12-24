@@ -82,6 +82,9 @@ function scenario(string $label, Limits $limits, bool $freshSandboxAfter): void
 		}
 
 		fwrite($write, json_encode($report));
+		// ASan's leak checker warns in a forked child about the parent's watchdog thread.
+		// A real finding still shows, as a nonzero exit status.
+		fclose(STDERR);
 		exit(0);
 	}
 
