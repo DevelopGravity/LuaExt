@@ -28,7 +28,7 @@ FUZZ_SECONDS ?= 30
 # Bare `make` builds: build is the default goal.
 .DEFAULT_GOAL := build
 
-.PHONY: build reconfigure build-debug test check dev leak-check format format-check vendor-verify gen-stubs gen-stubs-check docs-check fuzz clean clean-tests
+.PHONY: build reconfigure build-debug test check dev leak-check format format-check vendor-verify gen-stubs gen-stubs-check docs-check fuzz ci-local clean clean-tests
 
 ## Build the extension, configuring only when no Makefile exists yet.
 ##
@@ -166,6 +166,38 @@ check:
 
 ## The pre-push command: everything CI will do to this checkout.
 dev: test check
+
+## Run the repository's real GitHub Actions workflows on this machine through
+## act, in Docker: lint.yml; from ci.yml the Linux build jobs (arm64 and x64),
+## the Linux PIE install, valgrind, and the sanitizer legs except x64 TSan.
+## There is no second copy of CI to maintain: act reads the workflow files as
+## they are, and tools/ci-local.sh only picks jobs, supplies the image and
+## judges the result. macOS, Windows and x64 TSan are NOT covered, and every run
+## ends by saying so -- a local pass is not a full CI pass. See CONTRIBUTING.md.
+##
+## Narrow it with any combination of (pass them on the command line):
+##   ARCH=arm64|x64   PHP=8.5|8.6   JOB=lint|build|pie|sanitizers|valgrind
+##   make ci-local JOB=build ARCH=arm64 PHP=8.6
+## An unknown value is an error, not an empty run. A job reporting zero passing
+## tests fails, and so does a selection act ran no jobs for.
+##
+## PIE installs a commit from GitHub, so it only runs when HEAD is on origin;
+## PIE_REF=<branch> installs that branch's tip instead, and says so. A job that
+## could not run fails the run unless ALLOW_SKIP=1.
+##
+## ARCH, PHP and JOB are read from the command line only: PHP already means a
+## binary path elsewhere in this file, and an exported ARCH would otherwise leak in.
+# One shell word from a make value: single-quoted, with any single quote inside
+# it closed, escaped and reopened, so the value is only ever data.
+ci_local_quote = '$(subst ','\'',$(1))'
+
+ci-local:
+	@tools/ci-local.sh \
+		$(if $(filter command line,$(origin ARCH)),--arch $(call ci_local_quote,$(ARCH))) \
+		$(if $(filter command line,$(origin PHP)),--php $(call ci_local_quote,$(PHP))) \
+		$(if $(filter command line,$(origin JOB)),--job $(call ci_local_quote,$(JOB))) \
+		$(if $(PIE_REF),--pie-ref $(call ci_local_quote,$(PIE_REF))) \
+		$(if $(filter 1,$(ALLOW_SKIP)),--allow-skip)
 
 ## Run the suite against a debug PHP, which is the only build whose allocator
 ## reports leaks — a release build and macOS `leaks` both say clean. See

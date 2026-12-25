@@ -139,6 +139,106 @@ list is a local copy of what `lint.yml` and `build-matrix.yml` run, and a `make 
 missing one lies by omission. `tools/check-lua-upstream.sh` is deliberately absent: it is a
 scheduled network poll, not a pre-push gate.
 
+## Running CI on this machine
+
+```bash
+make ci-local                                   # everything below
+make ci-local JOB=build ARCH=arm64 PHP=8.6      # one slice
+```
+
+`make ci-local` runs the repository's **real workflow files** (`lint.yml`, `ci.yml`,
+`build-matrix.yml`, `pie-install.yml`) through [`act`](https://nektosact.com) in Docker, so
+there is no second copy of CI to keep in step. `tools/ci-local.sh` only chooses jobs,
+supplies the image and judges the result. Needs `brew install act jq` and a running Docker
+Desktop; the script never starts or stops Docker. The first run builds two small images
+(see below) and `act` downloads the actions the workflows use.
+
+`ARCH` (`arm64`, `x64`), `PHP` (`8.5`, `8.6`) and `JOB` (`lint`, `build`, `pie`,
+`sanitizers`, `valgrind`) combine, are read from the command line only, and an unknown
+value is an error rather than an empty run.
+
+| `JOB` | Runs | Notes |
+|---|---|---|
+| `lint` | all of `lint.yml` | x64 only (the tools it downloads are x64 binaries) |
+| `build` | the Linux `build` legs, release and debug passes | |
+| `pie` | `pie-install` on Linux | installs a commit **from GitHub**, see below |
+| `sanitizers` | `sanitize-linux`: ASan+UBSan and TSan on arm64; ASan+UBSan and ASan without ZendMM on x64 | the slow one: it builds php-src from source |
+| `valgrind` | the `best-effort` valgrind leg | x64 only; best-effort in CI too |
+
+**What is not covered, and every run says so:** macOS, Windows, the x64 TSan leg (it aborts in
+`personality(ADDR_NO_RANDOMIZE)` under Docker Desktop's x86 emulation), the `ci-required`
+gate job, and the merge-queue and fork-PR conditions. A local pass is not a full CI pass.
+
+**A green run has to mean something.** CI has had jobs that were green while running no
+tests, so `ci-local` fails when: act ran no job for a selection, or a job act's dry run
+promised never ran; a job that runs the suite did not run its `make test` step; or any
+`make test` step reported zero passing tests. For those jobs it prints the pass count per
+step (`release 385/388`). Exit status is non-zero on any failure, and each failed job's
+full log path is printed. Logs of the last eight runs are kept in `.ci-local/` (gitignored).
+
+How it avoids running more than you asked for: `act -j X` also runs everything X `needs:`,
+so `-j sanitize-linux` would build the whole matrix first. The script instead gives act a
+temporary copy of `ci.yml` with the job-level `needs:` lines removed, made by a line filter
+that fails if any job-level `needs:` is left (a block-list one would be). The only other
+change is the `secrets: inherit` described below. The committed workflows are never edited,
+and the copy lives outside the repository and is deleted on exit.
+
+**Cleanup.** Every job container carries a label naming the run; on exit, failure, Ctrl-C or
+SIGTERM the script removes the containers with that label and the volumes `act` named after
+them, then checks they are gone and says so. A second Ctrl-C does not interrupt it. It only
+removes containers carrying its own label, and volumes named after them that did not exist
+before the run. `act` names a job's container after the workflow and job alone and
+replaces an existing one of that name when it starts, so the script takes a lock and
+**refuses to start** while another `ci-local` run is in progress or while a container that is
+not its own, such as a manual `act` run of one of these jobs, has a name one of the selected
+jobs would take. Only if the Docker daemon is itself unreachable can it not clean up. `act` also keeps a cache of action checkouts and of the
+sanitized php-src builds under `~/.cache/act` and `~/.cache/actcache`; that is deliberate
+(the first sanitizer run is long and later ones are not), delete the directories to start over.
+
+**How the runner differs from GitHub's.** The image is `catthehacker/ubuntu:act-24.04` plus
+four things GitHub's image has and act's lacks (`tools/ci-local.Dockerfile`): clang's
+sanitizer runtime, `shellcheck`, the GitHub CLI, and `PIP_BREAK_SYSTEM_PACKAGES=1` so the pinned
+`clang-format` can be installed. GitHub's `ubuntu-latest` is Ubuntu 26.04 (GCC 15, valgrind
+3.26); this is 24.04 (GCC 13, valgrind 3.22), because setup-php's PHP build cannot be
+unpacked in a 26.04 x64 container under Docker Desktop's x86 emulation. arm64 jobs run
+natively on Apple Silicon; x64 jobs run emulated, so they are slower and a
+timing-sensitive test can behave differently. The images stay after a run
+(`docker rmi luaext-ci-local:arm64-24.04 luaext-ci-local:x64-24.04` removes them).
+
+**`JOB=pie` tests a commit GitHub has.** PIE installs `dev-<branch>#<commit>` from GitHub,
+so it only runs when `HEAD` is on an `origin` branch (as far as your remote-tracking refs
+know). Otherwise it is reported as not run, and that fails the run unless `ALLOW_SKIP=1`.
+`PIE_REF=<branch>` installs that branch's tip instead, and says so; that checks the job
+and PIE, not your change. It also needs a GitHub token in `CI_LOCAL_PIE_TOKEN`, because the
+job verifies PIE's attestation with `gh`; without one it is reported as not run. Use a
+fine-grained token limited to public repositories, read-only, with no extra permissions:
+the job runs the code of the commit it installs with the token in reach, so a login token
+from `gh auth token` would give that code everything your account can do.
+
+**Tokens.** `act` quietly falls back to `gh auth token`, your own login, when a job defines
+no `GITHUB_TOKEN` secret. So every `act` call here gets an explicitly empty one, and only the
+PIE job's run gets a token: the one in `CI_LOCAL_PIE_TOKEN`, through a private file the
+script deletes as soon as that job ends. It never reads your `gh` login, and it ignores an
+exported `GITHUB_TOKEN`. The PIE job only receives the token because
+the filtered copy of `ci.yml` adds `secrets: inherit` where `pie-install.yml` is called (`act`,
+unlike GitHub, does not pass it on otherwise). An empty token also means `actions/checkout`
+cannot fetch another repository, which is why the sanitizer legs `git clone` php-src
+directly: it is public, and needs none. No job gets the Docker socket either, which `act`
+would otherwise mount into each one.
+
+**Artifacts.** There is no artifact store locally, so the workflows' `upload-artifact`
+steps cannot succeed. When one of them is the only step that failed in a job whose result is
+"failure", it is reported as a warning and the job is judged on its other steps. Any other
+failed step, or any other job result, still fails the job. The failed tests' `.diff` files
+would have been uploaded, so after a failure the script reads them out of the failed job's
+container (act leaves it behind) into `.ci-local/<run>/failed-test-diffs-*.txt`. A build job
+runs a release pass and then a debug pass that deletes the release pass's files, so only the
+debug pass's diffs survive; the release failure is named in the job log but has no diff.
+
+`CI_LOCAL_CONCURRENCY` (default 2) sets how many jobs `act` runs at once. Each runs
+`make -j<cores>` in a Docker VM with limited memory, and more at once starves the timing
+tests of CPU for reasons GitHub's runners never have.
+
 ## Tests
 
 `.phpt`, run by `run-tests.php`. Where a new one goes:
