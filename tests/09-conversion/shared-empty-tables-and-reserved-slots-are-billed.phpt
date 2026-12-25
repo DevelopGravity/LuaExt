@@ -14,9 +14,11 @@ use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
+// Time limits are generous throughout: this is about memory, and a slow runner must
+// not end a conversion first.
 function attempt(string $label, string $script): void
 {
-	$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024)));
+	$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024, cpuSeconds: 30.0, wallClockSeconds: 60.0)));
 
 	memory_reset_peak_usage();
 	$before = memory_get_usage();
@@ -58,7 +60,7 @@ attempt('small-hash-refs', 'local e = {x = 1} local t = {} for i = 1, 400000 do 
 // ZendMM rounds a block above 3 KiB up to whole 4 KiB pages: a 129-element
 // packed array is a 4104-byte data block that really takes 8192, so charging
 // the raw size would let this peak at about 1.7x the budget.
-$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024)));
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024, cpuSeconds: 30.0, wallClockSeconds: 60.0)));
 memory_reset_peak_usage();
 $before = memory_get_usage();
 
@@ -76,7 +78,7 @@ printf("page-rounding: peak growth under 1.25x budget: %s\n",
 // A 4073-byte string is a 4098-byte request that ZendMM serves from two pages
 // (8192 bytes); charging the raw size would let this peak at about 1.4x the
 // budget.
-$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024)));
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 8 * 1024 * 1024, cpuSeconds: 30.0, wallClockSeconds: 60.0)));
 memory_reset_peak_usage();
 $before = memory_get_usage();
 
@@ -93,7 +95,7 @@ printf("string-page-boundary: peak growth under 1.25x budget: %s\n",
 
 // Every visit to a function makes a handle object, however often the same
 // function recurs; uncharged, this would convert at about 1.14x the budget.
-$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 32 * 1024 * 1024)));
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(memoryBytes: 32 * 1024 * 1024, cpuSeconds: 30.0, wallClockSeconds: 60.0)));
 memory_reset_peak_usage();
 $before = memory_get_usage();
 

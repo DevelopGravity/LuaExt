@@ -7,7 +7,9 @@ luaext
 
 declare(strict_types=1);
 
+use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
+use DevelopGravity\LuaExt\SandboxConfig;
 
 // Every LuaFunction holds a slot in its sandbox's registry table. The
 // extension this replaces only ever incremented its counter, so a long-lived
@@ -31,7 +33,9 @@ use DevelopGravity\LuaExt\Sandbox;
 // show the same thing.
 const HANDLES = 5000;
 
-$sandbox = new Sandbox();
+// Time limits are generous throughout: this is about memory, and a slow runner must
+// not end a conversion first.
+$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(cpuSeconds: 30.0, wallClockSeconds: 60.0)));
 
 // One handle first, so the measurement does not include the registry table's
 // own creation.
