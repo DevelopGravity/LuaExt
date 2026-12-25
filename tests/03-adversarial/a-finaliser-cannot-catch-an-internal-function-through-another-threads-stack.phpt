@@ -23,7 +23,8 @@ use DevelopGravity\LuaExt\SandboxConfig;
  */
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: Capabilities::trusted()->with(vfs: false, vfsWrite: false),
-	limits: new Limits(cpuSeconds: null),
+	// Not about time: a slow runner must not end the script first.
+	limits: new Limits(cpuSeconds: null, wallClockSeconds: 60.0),
 ));
 
 $sandbox->registerLibrary('host', [
