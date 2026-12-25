@@ -169,7 +169,16 @@ jobs:
       - name: "release: make test"
         id: release_test
         if: ${{ contains(matrix.build_types, 'release') }}
-        run: make test
+        # PHP_EXECUTABLE is passed because the path phpize records is not usable on
+        # every setup-php build (PHP 8.5 ZTS on macOS). Without one, the generated
+        # Makefile prints "Cannot run tests without CLI sapi" and exits 0. The count
+        # makes sure no other way of running nothing can pass either.
+        run: |
+          make test PHP_EXECUTABLE="$(command -v php)" TESTS="-W phpt-results-release.txt"
+          grep -q '^PASSED' phpt-results-release.txt || {
+            echo "::error::make test succeeded without a single passing test." >&2
+            exit 1
+          }
         env:
           REPORT_EXIT_STATUS: '1'
           NO_INTERACTION: '1'
@@ -300,7 +309,13 @@ jobs:
       - name: "debug: make test"
         id: debug_test
         if: ${{ !cancelled() && steps.debug_linkage.outcome == 'success' }}
-        run: make test
+        # See "release: make test" for both the path and the check.
+        run: |
+          make test PHP_EXECUTABLE="$(command -v php)" TESTS="-W phpt-results-debug.txt"
+          grep -q '^PASSED' phpt-results-debug.txt || {
+            echo "::error::make test succeeded without a single passing test." >&2
+            exit 1
+          }
         env:
           REPORT_EXIT_STATUS: '1'
           NO_INTERACTION: '1'

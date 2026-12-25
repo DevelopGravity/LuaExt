@@ -81,7 +81,17 @@ TEST_TIMEOUT ?= 10
 ## three times the wall-clock budget leaves every honest test far below it.
 TEST_CPU_CEILING ?= $(shell echo $$(( $(TEST_TIMEOUT) * 3 )))
 
+## Refuses to start without a usable PHP binary. The generated Makefile only prints
+## "Cannot run tests without CLI sapi" in that case and exits 0, which reads as a
+## pass. Override the path with PHP_EXECUTABLE=<path>.
 test: build
+	@binary="$(PHP_EXECUTABLE)"; \
+	[ -n "$$binary" ] || binary="$$(sed -n 's/^PHP_EXECUTABLE = *//p' Makefile)"; \
+	if [ ! -x "$$binary" ]; then \
+		echo "make test: the configured PHP binary '$$binary' cannot be run, so no test would." >&2; \
+		echo "Pass PHP_EXECUTABLE=<path to php>, or reconfigure." >&2; \
+		exit 1; \
+	fi
 	TEST_TIMEOUT=$(TEST_TIMEOUT) \
 	TEST_PHP_ARGS="$(strip $(TEST_PHP_ARGS) -d max_execution_time=$(TEST_CPU_CEILING))" \
 	$(MAKE) -f Makefile test
