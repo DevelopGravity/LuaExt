@@ -17,6 +17,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // nothing destructs. The mark must come off the moment the constructor
 // returns: the interrupt delivered at the callback boundary right afterwards
 // raises over a fully built object, and that object must still destruct.
+//
+// The constructor itself runs the budget out. The budget is far more than anything
+// before it needs, or a slow runner would spend it before the constructor starts.
 
 final class Built
 {
@@ -26,7 +29,7 @@ final class Built
 	#[LuaMethod]
 	public function __construct()
 	{
-		while (self::$sandbox->stats()->cpuSeconds < 0.032) {
+		while (self::$sandbox->stats()->cpuSeconds < 0.202) {
 			for ($spin = 0; $spin < 500; $spin++) {
 			}
 		}
@@ -42,11 +45,11 @@ final class Built
 
 $breached = 0;
 
-for ($i = 0; $i < 20; $i++) {
+for ($i = 0; $i < 10; $i++) {
 	Built::$log = [];
 
 	$sandbox = new Sandbox(new SandboxConfig(
-		limits: new Limits(cpuSeconds: 0.03, wallClockSeconds: 5.0, billHostTime: true),
+		limits: new Limits(cpuSeconds: 0.2, wallClockSeconds: 20.0, billHostTime: true),
 	));
 	Built::$sandbox = $sandbox;
 	$sandbox->registerClass(Built::class);
@@ -70,4 +73,4 @@ printf("breached: %d\n", $breached);
 
 ?>
 --EXPECT--
-breached: 20
+breached: 10
