@@ -186,7 +186,11 @@ static int luaext_error_tostring(lua_State *L)
 {
 	const luaext_error_ud *error = (const luaext_error_ud *)lua_touserdata(L, 1);
 
-	if (error == NULL || error->magic != LUAEXT_ERROR_MAGIC || error->message == NULL) {
+	/* Under debugMutate this metamethod can be handed any value, a light
+	 * userdata (whose "pointer" is an address) included: only a full userdata
+	 * of exactly this struct's size is read, and only then its magic. */
+	if (lua_type(L, 1) != LUA_TUSERDATA || lua_rawlen(L, 1) != sizeof(luaext_error_ud) ||
+		error->magic != LUAEXT_ERROR_MAGIC || error->message == NULL) {
 		lua_pushliteral(L, "luaext error");
 		return 1;
 	}

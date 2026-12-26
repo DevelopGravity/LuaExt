@@ -354,16 +354,20 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		if (L != NULL && sandbox->in_lua == 0 && !sandbox->panicked) {
 			lua_close(L);
 			lua_closed = true;
-		} else if (L != NULL) {
-			/*
-			 * The abandoned state's finalisers will never run, so the PHP
-			 * references its proxies hold would leak with the heap. The heap's
-			 * loss is the price documented above; the objects need not be —
-			 * the live-proxy list knows each one, and the leaked heap is
-			 * precisely what keeps those payloads valid to read.
-			 */
-			luaext_proxy_release_abandoned(sandbox);
 		}
+
+		/*
+		 * Whatever proxy the finalisers never reached: an abandoned state's, whose
+		 * finalisers never run (the heap's loss is the price documented above; the
+		 * objects need not be lost with it), and those whose metatable lost its
+		 * __gc under debugMutate, which lua_close() freed without a word to the
+		 * list. The list owns every payload, so this is the one place they are
+		 * released; each is delisted and freed before its destructor runs, so an
+		 * exit() or a throw from one cannot see it twice, and the bailout catch
+		 * below frees what is left without running anything. Before the drain, so
+		 * what these destructors defer is drained.
+		 */
+		luaext_proxy_release_abandoned(sandbox);
 
 		/*
 		 * After lua_close(), which is the whole point: closing runs every pending

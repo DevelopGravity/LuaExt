@@ -473,7 +473,17 @@ LUALIB_API lua_Integer luaL_optinteger (lua_State *L, int arg,
 typedef struct UBox {
   void *box;
   size_t bsize;
+#if LUAEXT_LUA_HOOKS
+  size_t magic;  /* LUAEXT_UBOX_MAGIC in every box 'newbox' made */
+#endif
 } UBox;
+
+#if LUAEXT_LUA_HOOKS
+/* Not an address (non-canonical on 64-bit) and larger than any byte count a
+** sandbox can bill, so no other userdata of the same size can hold it in the
+** last word unless it is a box. */
+#define LUAEXT_UBOX_MAGIC ((size_t)0xB0B05A5A4C555842ULL)
+#endif
 
 
 /* Resize the buffer used by a box. Optimize for the common case of
@@ -501,6 +511,18 @@ static void *resizebox (lua_State *L, int idx, size_t newsize) {
 
 
 static int boxgc (lua_State *L) {
+#if LUAEXT_LUA_HOOKS
+  /* The metatable is reachable through the registry, and a script that can
+  ** reach it can stamp it on, or call this with, any other userdata, which
+  ** 'resizebox' would then free through whatever its first words say. Only a
+  ** full userdata that 'newbox' made is a box. */
+  UBox *candidate;
+  if (lua_type(L, 1) != LUA_TUSERDATA || lua_rawlen(L, 1) != sizeof(UBox))
+    return 0;
+  candidate = (UBox *)lua_touserdata(L, 1);
+  if (candidate->magic != LUAEXT_UBOX_MAGIC)
+    return 0;
+#endif
   resizebox(L, 1, 0);
   return 0;
 }
@@ -531,6 +553,9 @@ static void newbox (lua_State *L) {
   UBox *box = (UBox *)lua_newuserdatauv(L, sizeof(UBox), 0);
   box->box = NULL;
   box->bsize = 0;
+#if LUAEXT_LUA_HOOKS
+  box->magic = LUAEXT_UBOX_MAGIC;  /* before the metatable is attached */
+#endif
   getBoxMT(L);
   lua_setmetatable(L, -2);
 }

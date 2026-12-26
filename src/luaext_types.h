@@ -671,18 +671,30 @@ struct luaext_sandbox {
 
 	/*
 	 * Registrations unregister() retired while proxies still dispatch through
-	 * them: their metatables' closures reference the records through light
-	 * userdata, so a record lives until its last proxy dies. The class table's
-	 * own closures hold only the revoked anchor and refuse by themselves.
-	 * Only luaext_proxy_find() forgets a retired class.
+	 * them: their metatables' closures reference the records through a
+	 * registration number, so a record lives until its last proxy dies. The
+	 * class table's own closures hold a number that stopped resolving at
+	 * retirement and refuse by themselves. Only luaext_proxy_find() forgets a
+	 * retired class.
 	 */
 	luaext_proxy_class *proxy_retired;
 
 	/*
+	 * Registration number -> record, for the numbers dispatch closures
+	 * capture (see luaext_proxy.h). Persistent, created on the first number
+	 * and destroyed with the records, after the Lua state is closed and
+	 * nothing can call in. `proxy_next_number` only rises and is never reset,
+	 * so a number is never reused.
+	 */
+	HashTable *proxy_registrations;
+	uint64_t proxy_next_number;
+
+	/*
 	 * Every live proxy's payload, so get_gc can show the collector the PHP
-	 * objects the interpreter holds and stats() can report the count.
-	 * pemalloc'd: entries are removed by __gc, which also runs from
-	 * lua_close() during the request-shutdown sweep.
+	 * objects the interpreter holds and stats() can report the count. The
+	 * list OWNS each payload (pemalloc'd, outside the Lua heap): an entry is
+	 * removed and freed by __gc or a strip, and what neither reached is freed
+	 * at close, so no entry can outlive its memory.
 	 */
 	luaext_proxy_ud **proxy_gc_items;
 	size_t proxy_gc_count;

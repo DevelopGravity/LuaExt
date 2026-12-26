@@ -37,24 +37,23 @@ typedef enum {
 } luaext_proxy_op;
 
 /*
- * The class table's validity token, allocated as a full userdata when the
- * table is planted. The table's dispatch closures capture THIS — never the
- * record pointer itself — and refuse once the magic is cleared, so a script
- * alias of the table (or of a closure inside it) can outlive unregister()
- * without ever reaching a reclaimed record. Lua owns the payload: the
- * closures keep it alive for as long as they exist, and the registry pin
- * (anchor_ref) keeps it writable for exactly as long as the record may still
- * need to revoke it. The metatable's instance-dispatch closures capture a
- * second token of the same shape (`dispatch_anchor`), revoked at reclamation
- * instead of retirement: a held proxy keeps dispatching through a retired
- * record, and a saved `obj.method` refuses the moment the record is gone.
+ * What a dispatch closure captures instead of a pointer: a registration
+ * number, a lua_Integer drawn from the sandbox's counter. The counter only
+ * rises, so a number is never handed out twice and a stale closure can never
+ * be answered by another class's record. The sandbox keeps a persistent table
+ * from number to record (proxy_registrations); a closure resolves its number
+ * on every call and refuses when nothing answers. Nothing Lua owns is
+ * pointed at, so a script that rewrites the registry, a metatable or a
+ * closure's neighbours cannot leave the record or the closure holding memory
+ * that is gone.
+ *
+ * Each record owns up to two numbers with different lifetimes. The class
+ * table's closures capture `class_number`, withdrawn when the class is
+ * unregistered. The metatable's instance-dispatch closures capture
+ * `dispatch_number`, withdrawn only when the record is discarded: a held
+ * proxy keeps dispatching through a retired record, and a saved `obj.method`
+ * refuses the moment the record is gone.
  */
-#define LUAEXT_PROXY_ANCHOR_MAGIC 0x4C58416Eu /* "LXAn" */
-
-typedef struct {
-	uint32_t magic;
-	luaext_proxy_class *cls;
-} luaext_proxy_anchor;
 
 /*
  * One registered class. Everything in here is persistent (pemalloc'd, or
@@ -98,29 +97,44 @@ struct luaext_proxy_class {
 	bool retired;
 	size_t live_proxies;
 
-	/* The planted class table's validity token and its registry pin.
-	 * NULL/LUA_NOREF when no table was planted, and again once retirement
-	 * revoked it — reclamation never depends on who still aliases the table. */
-	luaext_proxy_anchor *anchor;
-	int anchor_ref;
+	/* Builds in progress. A proxy is built in two halves with Lua allocation
+	 * (a collector step, so a script finaliser) and sometimes host PHP between
+	 * them; either can reach unregister(). A record pinned for the build is
+	 * retired like any other but not freed until the last pin drops, exactly
+	 * as if a live proxy held it. Pins and payload are separate concerns: the
+	 * count says nothing about what the userdata holds. An uncatchable raise
+	 * inside the build (a memory fatal, or an interrupt or latched fatal the
+	 * collector rethrows from a finaliser) longjmps past the unpin and leaves
+	 * the pin set; the
+	 * record then lives until luaext_proxy_shutdown(), which frees both
+	 * chains and is safe. */
+	size_t pins;
 
-	/* The instance-dispatch validity token the metatable's closures capture
-	 * instead of the record pointer, and its registry pin. Unlike `anchor`,
-	 * retirement leaves this one valid — proxies a script already holds keep
-	 * dispatching through the retired record — and only reclamation revokes
-	 * it, so a saved `obj.method` refuses instead of judging through freed
-	 * (and possibly reused) memory. NULL/LUA_NOREF until the metatable is
-	 * first built. */
-	luaext_proxy_anchor *dispatch_anchor;
-	int dispatch_anchor_ref;
+	/* The registration number the planted class table's closures capture; 0
+	 * when no table was planted, and again once unregistration withdrew it. */
+	uint64_t class_number;
+
+	/* The registration number the metatable's instance-dispatch closures
+	 * capture. Unregistration leaves it valid (proxies a script already holds
+	 * keep dispatching through the retired record); discarding the record
+	 * withdraws it. 0 until the metatable is first built. */
+	uint64_t dispatch_number;
 
 	struct luaext_proxy_class *next;
 };
 
 /*
- * The proxy payload: a full userdata wrapping one PHP object.
+ * The proxy payload: one PHP object and the bookkeeping around it.
  *
- * `object` holds one refcount from the moment the proxy is pushed; __gc hands
+ * The payload is persistent memory owned by the sandbox's live-proxy list, NOT
+ * by Lua: a script with debugMutate can strip a metatable's __gc, and Lua then
+ * frees the userdata with no finaliser to tell the list. Everything the list
+ * points at must therefore live outside the Lua heap. The userdata holds only
+ * a luaext_proxy_box naming the payload, and the payload is freed by whoever
+ * delists it: the finaliser (or a strip), or luaext_proxy_release_abandoned() /
+ * luaext_proxy_shutdown() for whatever the finaliser never reached.
+ *
+ * `object` holds one refcount from the moment the proxy is bound; __gc hands
  * it to the defer queue rather than releasing in the collector. `gc_index` is
  * the payload's slot in the sandbox's live-proxy list, which is what get_gc
  * reports to PHP's cycle collector and stats() counts.
@@ -133,6 +147,26 @@ struct luaext_proxy_ud {
 	luaext_proxy_class *cls; /* the nearest registered ancestor it wrapped as */
 	size_t gc_index;
 };
+
+/*
+ * What the Lua userdata holds: a pointer to its payload and a magic of its
+ * own. The magic is what tells a box from another userdata of the same size
+ * (a script with debugMutate can hand any finaliser or metamethod any
+ * userdata): no pointer is followed before it has been read, and no script can
+ * write it. Every struct that lives in a userdata has a distinct magic.
+ *
+ * `payload` is NULL once the proxy was settled (finalised, stripped or
+ * released by hand) and the address of a private marker between the moment the
+ * shell is charged and the moment it is bound; neither is a live proxy.
+ * Ownership of a bound payload is the sandbox's list, never this box.
+ */
+#define LUAEXT_PROXY_BOX_MAGIC 0x4C584278u /* "LXBx" */
+
+typedef struct luaext_proxy_box {
+	uint32_t magic; /* LUAEXT_PROXY_BOX_MAGIC, written once at creation */
+	luaext_proxy_ud *payload;
+	luaext_sandbox *sandbox; /* the sandbox whose list owns the payload */
+} luaext_proxy_box;
 
 /*
  * Push a proxy for `object` if its class (or an ancestor) is registered.
@@ -148,9 +182,18 @@ bool luaext_proxy_try_push(luaext_sandbox *sandbox, lua_State *L, zend_object *o
  * debugMutate a script can stamp a real proxy metatable onto a plain table —
  * so the gates run in this order, each one making the next read sound:
  *   1. lua_type(L, index) == LUA_TUSERDATA
- *   2. lua_rawlen(L, index) == sizeof(luaext_proxy_ud)
+ *   2. lua_rawlen(L, index) == sizeof(luaext_proxy_box) and the box's own
+ *      magic is LUAEXT_PROXY_BOX_MAGIC
  *   3. the value's metatable answers in the luaext_key_proxymts map
- *   4. magic == LUAEXT_PROXY_MAGIC and object != NULL (resurrected is dead)
+ *   4. the box's payload is neither NULL nor the unbound marker
+ *   5. payload->magic == LUAEXT_PROXY_MAGIC and object != NULL
+ * The size alone proves little (a box is one pointer, a common size): the
+ * metatable is the proof that the first word is ours to follow.
+ *
+ * Returns the payload, which the sandbox's list owns. It stays valid only
+ * until the proxy is next settled — by a finaliser, a strip, or a script
+ * calling __gc by hand — so a caller reads what it needs BEFORE any call that
+ * can run Lua or PHP and never holds the pointer across one.
  */
 luaext_proxy_ud *luaext_proxy_test(luaext_sandbox *sandbox, lua_State *L, int index);
 
@@ -206,16 +249,24 @@ luaext_proxy_class *luaext_proxy_find(const luaext_sandbox *sandbox, const zend_
 void luaext_proxy_retire_name(luaext_sandbox *sandbox, lua_State *L, const zend_string *lua_name);
 
 /*
- * Release every PHP reference the live proxies still hold, for the one close
- * path whose finalisers never run: a bailout-abandoned state (in_lua above
- * zero), where lua_close() is refused and the heap is deliberately lost.
- * The leaked heap is exactly what keeps the listed payloads valid to read.
- * Destructors run here as ordinary host code; the sandbox is already marked
- * closed, so one that re-enters meets a ClosedSandboxError.
+ * Release every payload the list still holds, running PHP destructors as
+ * ordinary host code. Used where finalisers did not run for a proxy: an
+ * abandoned state (in_lua above zero), where lua_close() is refused and the
+ * heap is lost, and the close of a state whose proxies had their __gc
+ * stripped. Each entry is delisted and its payload freed BEFORE its object is
+ * released, so a destructor that exits, throws or closes the sandbox cannot
+ * meet an entry twice; the sandbox is already marked closed, so one that
+ * re-enters meets a ClosedSandboxError. Safe to call twice.
  */
 void luaext_proxy_release_abandoned(luaext_sandbox *sandbox);
 
-/* Free the registry — live and retired — and everything the records own. */
+/*
+ * Free the registry — live and retired — and everything the records own,
+ * including any payload still listed. Runs no host code, so it is safe on the
+ * bailout path: a payload freed here has its object left to the request's own
+ * memory, never destructed. The normal close path calls
+ * luaext_proxy_release_abandoned() first, which is what runs the destructors.
+ */
 void luaext_proxy_shutdown(luaext_sandbox *sandbox);
 
 #endif /* LUAEXT_PROXY_H */

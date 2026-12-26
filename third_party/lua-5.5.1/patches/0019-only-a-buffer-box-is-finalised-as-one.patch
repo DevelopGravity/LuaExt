@@ -1,0 +1,67 @@
+Subject: the buffer box finaliser acts only on a userdata that is a buffer box
+
+lauxlib keeps a long luaL_Buffer in a userdata of two words (the block and its
+size). Its __gc and __close hand those words to the allocator, and the metatable
+is reachable through the registry: a script that can reach the registry can call
+the finaliser on, or stamp the metatable onto, any other userdata, which is then
+freed through whatever its first words say. Deleting the registry entry only
+makes lauxlib build a new, equally trusting one, so the check belongs in the
+finaliser itself.
+
+The box gains a magic word that 'newbox' writes before the metatable is
+attached, and 'boxgc' returns at once unless argument 1 is a full userdata of
+exactly the box's size carrying it. The functions that resize a box through a
+stack index ('luaL_prepbuffsize' and friends) are not changed: the box sits in a
+slot of the C function that is building the string, which a script cannot
+reach. Guarded by LUAEXT_LUA_HOOKS, so a build without it is byte-identical to
+stock upstream Lua.
+
+--- a/src/lauxlib.c	2026-12-26 12:00:00
++++ b/src/lauxlib.c	2026-12-26 12:00:00
+@@ -473,7 +473,17 @@
+ typedef struct UBox {
+   void *box;
+   size_t bsize;
++#if LUAEXT_LUA_HOOKS
++  size_t magic;  /* LUAEXT_UBOX_MAGIC in every box 'newbox' made */
++#endif
+ } UBox;
++
++#if LUAEXT_LUA_HOOKS
++/* Not an address (non-canonical on 64-bit) and larger than any byte count a
++** sandbox can bill, so no other userdata of the same size can hold it in the
++** last word unless it is a box. */
++#define LUAEXT_UBOX_MAGIC ((size_t)0xB0B05A5A4C555842ULL)
++#endif
+ 
+ 
+ /* Resize the buffer used by a box. Optimize for the common case of
+@@ -501,6 +511,18 @@
+ 
+ 
+ static int boxgc (lua_State *L) {
++#if LUAEXT_LUA_HOOKS
++  /* The metatable is reachable through the registry, and a script that can
++  ** reach it can stamp it on, or call this with, any other userdata, which
++  ** 'resizebox' would then free through whatever its first words say. Only a
++  ** full userdata that 'newbox' made is a box. */
++  UBox *candidate;
++  if (lua_type(L, 1) != LUA_TUSERDATA || lua_rawlen(L, 1) != sizeof(UBox))
++    return 0;
++  candidate = (UBox *)lua_touserdata(L, 1);
++  if (candidate->magic != LUAEXT_UBOX_MAGIC)
++    return 0;
++#endif
+   resizebox(L, 1, 0);
+   return 0;
+ }
+@@ -531,6 +553,9 @@
+   UBox *box = (UBox *)lua_newuserdatauv(L, sizeof(UBox), 0);
+   box->box = NULL;
+   box->bsize = 0;
++#if LUAEXT_LUA_HOOKS
++  box->magic = LUAEXT_UBOX_MAGIC;  /* before the metatable is attached */
++#endif
+   getBoxMT(L);
+   lua_setmetatable(L, -2);
+ }

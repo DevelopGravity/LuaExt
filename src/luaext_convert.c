@@ -1591,16 +1591,25 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
  * which runs this finaliser — so the freelist cannot outlive the state it
  * describes and needs no cooperation from the sandbox lifecycle.
  */
+#define LUAEXT_REF_OWNER_MAGIC 0x4C58526Fu /* "LXRo" */
+
 typedef struct {
+	uint32_t magic; /* LUAEXT_REF_OWNER_MAGIC, no script can write it */
 	luaext_sandbox *sandbox;
+	uintptr_t sandbox_inverse; /* ~sandbox: a second word that must agree with the first */
 } luaext_ref_owner;
 
 static int luaext_convert_refs_release_owner(lua_State *L)
 {
 	luaext_ref_owner *owner = (luaext_ref_owner *)lua_touserdata(L, 1);
 
+	/* Under debugMutate a script can hand this finaliser any userdata: size,
+	 * then the struct's own magic, then the sandbox it names must be this
+	 * state's, before a pointer is followed. */
 	if (owner == NULL || lua_type(L, 1) != LUA_TUSERDATA ||
-		lua_rawlen(L, 1) != sizeof(luaext_ref_owner) || owner->sandbox == NULL) {
+		lua_rawlen(L, 1) != sizeof(luaext_ref_owner) || owner->magic != LUAEXT_REF_OWNER_MAGIC ||
+		owner->sandbox == NULL || owner->sandbox != LUAEXT_SB(L) ||
+		owner->sandbox_inverse != ~(uintptr_t)owner->sandbox) {
 		return 0;
 	}
 
@@ -1640,7 +1649,9 @@ static bool luaext_convert_refs_table(luaext_sandbox *sandbox, lua_State *L, boo
 	{
 		luaext_ref_owner *owner = (luaext_ref_owner *)lua_newuserdatauv(L, sizeof(*owner), 0);
 
+		owner->magic = LUAEXT_REF_OWNER_MAGIC;
 		owner->sandbox = sandbox;
+		owner->sandbox_inverse = ~(uintptr_t)sandbox;
 
 		lua_createtable(L, 0, 2);
 		lua_pushcfunction(L, luaext_convert_refs_release_owner);
