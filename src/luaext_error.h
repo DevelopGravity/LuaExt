@@ -155,6 +155,19 @@ void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int stat
  */
 bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int status);
 
+/*
+ * Raise a fatal of the latched kind from a boundary that must not carry on.
+ * Precondition: luaext_fatal_pending(L). Does not return.
+ *
+ * For a Lua call that came back normally while the call it belongs to carries a
+ * latched breach, because a <close> handler ended the unwind that was delivering
+ * it (by yielding, or by closing the coroutine). The latch is the truth and the
+ * first one stays the one the host sees, retained exception included: a fresh
+ * fatal raised here finds the latch taken and leaves it alone. Takes and returns
+ * no ownership; the caller drops whatever values it was about to hand on first.
+ */
+ZEND_COLD ZEND_NORETURN void luaext_fatal_reraise(lua_State *L);
+
 /* Release the latch's message and any retained exception, and reset it. */
 void luaext_fatal_clear(luaext_sandbox *sandbox);
 

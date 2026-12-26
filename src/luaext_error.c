@@ -1749,6 +1749,19 @@ void luaext_note_memory_error(lua_State *L)
 	sandbox->fatal.set = true;
 }
 
+ZEND_COLD ZEND_NORETURN void luaext_fatal_reraise(lua_State *L)
+{
+	const luaext_sandbox *sandbox = LUAEXT_SB(L);
+	luaext_err_kind kind = LUAEXT_ERR_ABORT;
+
+	if (sandbox != NULL && sandbox->fatal.set) {
+		kind = sandbox->fatal.error.kind;
+	}
+
+	/* The latch is taken, so this only supplies a marker for the unwind. */
+	luaext_error_raise(L, kind, true, "%s", "the call already hit a limit that scripts may not catch");
+}
+
 void luaext_fatal_clear(luaext_sandbox *sandbox)
 {
 	if (!sandbox->fatal.set) {

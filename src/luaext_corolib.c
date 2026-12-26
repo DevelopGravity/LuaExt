@@ -292,6 +292,18 @@ static int luaext_corolib_resume(lua_State *L)
 	status = luaext_corolib_do_resume(L, co, nargs, &nres);
 
 	if (status == LUA_OK || status == LUA_YIELD) {
+		/*
+		 * A <close> handler running during a fatal's unwind is yieldable, so it
+		 * can end this resume cleanly -- by yielding or by closing the coroutine
+		 * -- while the breach is still latched. Nothing may come back from a
+		 * call that is already over: drop the results so neither stack is left
+		 * unbalanced, then raise.
+		 */
+		if (luaext_fatal_pending(L)) {
+			lua_pop(co, nres);
+			luaext_fatal_reraise(L);
+		}
+
 		if (!lua_checkstack(L, nres + 1)) {
 			lua_pop(co, nres);
 			lua_pushboolean(L, 0);
@@ -364,6 +376,12 @@ static int luaext_corolib_wrapped(lua_State *L)
 	status = luaext_corolib_do_resume(L, co, nargs, &nres);
 
 	if (status == LUA_OK || status == LUA_YIELD) {
+		/* As in resume: a latched breach ends the call, whatever the coroutine did. */
+		if (luaext_fatal_pending(L)) {
+			lua_pop(co, nres);
+			luaext_fatal_reraise(L);
+		}
+
 		if (!lua_checkstack(L, nres + 1)) {
 			lua_pop(co, nres);
 			luaL_error(L, "too many results to resume");
@@ -436,6 +454,11 @@ static int luaext_corolib_wrap(lua_State *L)
 
 static int luaext_corolib_yield(lua_State *L)
 {
+	/* A handler unwinding a fatal may not park the coroutine and hand control back. */
+	if (luaext_fatal_pending(L)) {
+		luaext_fatal_reraise(L);
+	}
+
 	return lua_yield(L, lua_gettop(L));
 }
 
@@ -526,16 +549,30 @@ static int luaext_corolib_close(lua_State *L)
 	 * A RUNNING coroutine here means co == L: the call is inside the very
 	 * coroutine it names. Lua 5.5 defines that self-close -- lua_closethread
 	 * runs the thread's <close> handlers and unwinds straight to the resume
-	 * point, never returning here -- so it is allowed, exactly as upstream's
-	 * luaB_close allows it. Only the main thread stays refused: it has no
-	 * resume point to unwind to. Lua 5.5 specifies lua_closethread for the
-	 * self-close, which is what makes it safe to allow here.
+	 * point, never returning here -- but the unwind skips every protected call
+	 * in between, so it is safe only where nothing sits between this frame and
+	 * the resume: where the coroutine could yield. A host callback's Lua
+	 * function, a sort comparator and a finaliser cannot, and the jump would
+	 * abandon the PHP frame (and its fatal scope) or leave the collector
+	 * flagged as inside a finaliser. Upstream's rule, 4f620271f6. The main
+	 * thread stays refused: it has no resume point to unwind to.
 	 */
 	if (strcmp(state, "running") == 0) {
 		lua_geti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD);
 
 		if (lua_tothread(L, -1) == co) {
 			return luaL_error(L, "cannot close main thread");
+		}
+
+		lua_pop(L, 1);
+
+		if (!lua_isyieldable(L)) {
+			return luaL_error(L, "cannot close self when non-yieldable");
+		}
+
+		/* A latched breach ends the call; the self-close may not end it cleanly. */
+		if (luaext_fatal_pending(L)) {
+			luaext_fatal_reraise(L);
 		}
 
 		luaext_corolib_close_thread(LUAEXT_SB(L), co, L);
@@ -545,6 +582,11 @@ static int luaext_corolib_close(lua_State *L)
 	status = luaext_corolib_close_thread(LUAEXT_SB(L), co, L);
 
 	if (status == LUA_OK) {
+		/* A handler that closed cleanly cannot end a call that carries a breach. */
+		if (luaext_fatal_pending(L)) {
+			luaext_fatal_reraise(L);
+		}
+
 		lua_pushboolean(L, 1);
 		return 1;
 	}
