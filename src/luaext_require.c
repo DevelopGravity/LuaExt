@@ -918,14 +918,19 @@ static int luaext_require_call(lua_State *L)
  * preloadModule
  * ---------------------------------------------------------------------- */
 
-/* Arguments: the loader, the module name, then the arming token. Runs under the protected call
- * below, so a memory error building the table unwinds there. */
+/* Arguments: the loader, the module name and its length as light userdata (the name
+ * is pushed here, not by the caller: a string push allocates), then the arming token.
+ * Runs under the protected call below, so a memory error building the table or the name
+ * unwinds there. */
 static int luaext_require_preload_store(lua_State *L)
 {
-	LUAEXT_INTERNAL_ONLY(L, 3);
+	const char *name = (const char *)lua_touserdata(L, 2);
+	size_t name_len = (size_t)lua_touserdata(L, 3);
+
+	LUAEXT_INTERNAL_ONLY(L, 4);
 
 	luaext_require_push_table(L, &luaext_key_preload);
-	lua_pushvalue(L, 2); /* name */
+	lua_pushlstring(L, name, name_len);
 	lua_pushvalue(L, 1); /* loader */
 	lua_rawset(L, -3);
 
@@ -966,11 +971,12 @@ bool luaext_require_preload(lua_State *L, luaext_sandbox *sandbox, const char *n
 	 */
 	lua_pushcfunction(L, luaext_require_preload_store);
 	lua_insert(L, -2); /* [store, loader] */
-	lua_pushlstring(L, name, name_len);
+	lua_pushlightuserdata(L, (void *)name);
+	lua_pushlightuserdata(L, (void *)name_len);
 	lua_pushlightuserdata(L, sandbox);
 
 	const void *armed = luaext_internal_arm(sandbox, sandbox);
-	int store_status = luaext_pcall_internal(sandbox, L, 3, 0);
+	int store_status = luaext_pcall_internal(sandbox, L, 4, 0);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (store_status != LUA_OK) {
