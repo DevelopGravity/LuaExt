@@ -13,8 +13,16 @@ attached, and 'boxgc' returns at once unless argument 1 is a full userdata of
 exactly the box's size carrying it. The functions that resize a box through a
 stack index ('luaL_prepbuffsize' and friends) are not changed: the box sits in a
 slot of the C function that is building the string, which a script cannot
-reach. Guarded by LUAEXT_LUA_HOOKS, so a build without it is byte-identical to
-stock upstream Lua.
+reach.
+
+'getBoxMT' no longer trusts what it finds under the box metatable's key: the
+registry is writable by a script, and 'lua_setmetatable' casts the value it is
+given, so only a table is used and anything else is replaced by a new
+metatable. The slot is read and written raw, so a metatable on the registry
+cannot supply the value either.
+
+Guarded by LUAEXT_LUA_HOOKS, so a build without it is byte-identical to stock
+upstream Lua.
 
 --- a/src/lauxlib.c	2026-12-26 12:00:00
 +++ b/src/lauxlib.c	2026-12-26 12:00:00
@@ -55,7 +63,35 @@ stock upstream Lua.
    resizebox(L, 1, 0);
    return 0;
  }
-@@ -531,6 +553,9 @@
+@@ -518,11 +540,27 @@
+ */
+ static void getBoxMT (lua_State *L) {
+   const char *BOXMT = "_UBOX*"; /* key for the metatable */
++#if LUAEXT_LUA_HOOKS
++  /* A script that can reach the registry can leave anything under this key,
++  ** and 'lua_setmetatable' casts what it is given, so only a table counts as
++  ** the metatable; anything else is replaced by a new one. Read and written
++  ** raw, so a metatable on the registry cannot supply the value either. */
++  lua_pushstring(L, BOXMT);
++  if (lua_rawget(L, LUA_REGISTRYINDEX) != LUA_TTABLE) {
++#else
+   if (luaL_getmetatable(L, BOXMT) == LUA_TNIL) {  /* MT not created yet? */
++#endif
+     luaL_newlibtable(L, boxmt);  /* create it */
+     luaL_setfuncs(L, boxmt, 0);  /* initialize it */
+     lua_copy(L, -1, -2);  /* change stack from nil,MT to MT,MT */
++#if LUAEXT_LUA_HOOKS
++    lua_pushstring(L, BOXMT);
++    lua_pushvalue(L, -2);
++    lua_rawset(L, LUA_REGISTRYINDEX);  /* store MT in the registry */
++    lua_pop(L, 1);
++#else
+     lua_setfield(L, LUA_REGISTRYINDEX, BOXMT);  /* store MT in the registry */
++#endif
+   }
+ }
+ 
+@@ -531,6 +569,9 @@
    UBox *box = (UBox *)lua_newuserdatauv(L, sizeof(UBox), 0);
    box->box = NULL;
    box->bsize = 0;

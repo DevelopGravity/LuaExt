@@ -540,11 +540,27 @@ static const luaL_Reg boxmt[] = {  /* box metamethods */
 */
 static void getBoxMT (lua_State *L) {
   const char *BOXMT = "_UBOX*"; /* key for the metatable */
+#if LUAEXT_LUA_HOOKS
+  /* A script that can reach the registry can leave anything under this key,
+  ** and 'lua_setmetatable' casts what it is given, so only a table counts as
+  ** the metatable; anything else is replaced by a new one. Read and written
+  ** raw, so a metatable on the registry cannot supply the value either. */
+  lua_pushstring(L, BOXMT);
+  if (lua_rawget(L, LUA_REGISTRYINDEX) != LUA_TTABLE) {
+#else
   if (luaL_getmetatable(L, BOXMT) == LUA_TNIL) {  /* MT not created yet? */
+#endif
     luaL_newlibtable(L, boxmt);  /* create it */
     luaL_setfuncs(L, boxmt, 0);  /* initialize it */
     lua_copy(L, -1, -2);  /* change stack from nil,MT to MT,MT */
+#if LUAEXT_LUA_HOOKS
+    lua_pushstring(L, BOXMT);
+    lua_pushvalue(L, -2);
+    lua_rawset(L, LUA_REGISTRYINDEX);  /* store MT in the registry */
+    lua_pop(L, 1);
+#else
     lua_setfield(L, LUA_REGISTRYINDEX, BOXMT);  /* store MT in the registry */
+#endif
   }
 }
 

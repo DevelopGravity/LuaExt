@@ -28,6 +28,7 @@
 #include "luaext_convert.h"
 #include "luaext_defer.h"
 #include "luaext_error.h"
+#include "luaext_openlibs.h"
 #include "luaext_clock.h"
 #include "luaext_exec.h"
 #include "luaext_timers.h"
@@ -1203,7 +1204,7 @@ static int luaext_phpcall_build_table(lua_State *L)
 	 * a script is not allowed to see through, and a host registering a library
 	 * is not the caller that metatable exists to constrain.
 	 */
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 	lua_pushlstring(L, build->name, build->name_len);
 	lua_rawget(L, -2);
 
@@ -1316,14 +1317,34 @@ bool luaext_phpcall_register_table(luaext_sandbox *sandbox, const char *name, si
 	lua_pushcfunction(L, luaext_phpcall_build_table);
 	lua_pushlightuserdata(L, &build);
 
+	/*
+	 * A registration can be made from a host callback while an outer call
+	 * carries a latched breach (a <close> handler or finaliser calling the host
+	 * during the unwind). The latch is that call's, so the scope moves it aside:
+	 * delivering it here would let the callback's own catch consume it and the
+	 * script go on. Plain lua_pcall, as in unregister(), not
+	 * luaext_pcall_internal(): inside the scope the latch is this call's own and
+	 * luaext_error_throw_from_lua() needs it to classify a memory refusal, and
+	 * leaving the scope drops whatever this call latched and restores the
+	 * outer one, so nothing it set outlives it.
+	 */
+	luaext_fatal_scope latch_scope;
+
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	const void *armed = luaext_internal_arm(sandbox, &build);
-	int status = luaext_pcall_internal(sandbox, L, 1, 0);
+	int status = luaext_pcall_host(sandbox, L, 1, 0, 0);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
-		luaext_phpcall_throw_lua_failure(L, "register the Lua library", name);
+		/* Classified like every other host-side pcall: a memory refusal is a
+		 * MemoryLimitError, any other failure (a replaced globals table, say)
+		 * a RuntimeError that says what happened. */
+		luaext_error_throw_from_lua(sandbox, L, status);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		return false;
 	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	return !build.failed;
 }

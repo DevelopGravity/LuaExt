@@ -37,25 +37,6 @@ typedef enum {
 } luaext_proxy_op;
 
 /*
- * What a dispatch closure captures instead of a pointer: a registration
- * number, a lua_Integer drawn from the sandbox's counter. The counter only
- * rises, so a number is never handed out twice and a stale closure can never
- * be answered by another class's record. The sandbox keeps a persistent table
- * from number to record (proxy_registrations); a closure resolves its number
- * on every call and refuses when nothing answers. Nothing Lua owns is
- * pointed at, so a script that rewrites the registry, a metatable or a
- * closure's neighbours cannot leave the record or the closure holding memory
- * that is gone.
- *
- * Each record owns up to two numbers with different lifetimes. The class
- * table's closures capture `class_number`, withdrawn when the class is
- * unregistered. The metatable's instance-dispatch closures capture
- * `dispatch_number`, withdrawn only when the record is discarded: a held
- * proxy keeps dispatching through a retired record, and a saved `obj.method`
- * refuses the moment the record is gone.
- */
-
-/*
  * One registered class. Everything in here is persistent (pemalloc'd, or
  * persistent zend_strings, or engine-owned pointers): the registry is torn
  * down by luaext_proxy_shutdown() on the close path, which can run from the
@@ -105,11 +86,28 @@ struct luaext_proxy_class {
 	 * count says nothing about what the userdata holds. An uncatchable raise
 	 * inside the build (a memory fatal, or an interrupt or latched fatal the
 	 * collector rethrows from a finaliser) longjmps past the unpin and leaves
-	 * the pin set; the
-	 * record then lives until luaext_proxy_shutdown(), which frees both
-	 * chains and is safe. */
+	 * the pin set; the record then lives until luaext_proxy_shutdown(), which
+	 * frees both chains and is safe. */
 	size_t pins;
 
+	/*
+	 * What a dispatch closure captures instead of a pointer: a registration
+	 * number, a lua_Integer drawn from the sandbox's counter. The counter only
+	 * rises, so a number is never handed out twice and a stale closure can never
+	 * be answered by another class's record. The sandbox keeps a persistent table
+	 * from number to record (proxy_registrations); a closure resolves its number
+	 * on every call and refuses when nothing answers. Nothing Lua owns is
+	 * pointed at, so a script that rewrites the registry, a metatable or a
+	 * closure's neighbours cannot leave the record or the closure holding memory
+	 * that is gone.
+	 *
+	 * Each record owns up to two numbers with different lifetimes. The class
+	 * table's closures capture `class_number`, withdrawn when the class is
+	 * unregistered. The metatable's instance-dispatch closures capture
+	 * `dispatch_number`, withdrawn only when the record is discarded: a held
+	 * proxy keeps dispatching through a retired record, and a saved `obj.method`
+	 * refuses the moment the record is gone.
+	 */
 	/* The registration number the planted class table's closures capture; 0
 	 * when no table was planted, and again once unregistration withdrew it. */
 	uint64_t class_number;

@@ -558,7 +558,9 @@ static int luaext_corolib_close(lua_State *L)
 	 * thread stays refused: it has no resume point to unwind to.
 	 */
 	if (strcmp(state, "running") == 0) {
-		lua_geti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD);
+		/* Raw, and only compared: a script can replace the slot, and a metatable
+		 * on the registry must not supply the value. */
+		lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD);
 
 		if (lua_tothread(L, -1) == co) {
 			return luaL_error(L, "cannot close main thread");

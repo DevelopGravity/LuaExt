@@ -1836,6 +1836,19 @@ int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_co
 	return status;
 }
 
+int luaext_pcall_host(luaext_sandbox *sandbox, lua_State *L, int argument_count, int result_count,
+					  int handler_index)
+{
+	int outer_no_raise_depth = sandbox->no_raise_depth;
+	int status;
+
+	sandbox->no_raise_depth = 0;
+	status = lua_pcall(L, argument_count, result_count, handler_index);
+	sandbox->no_raise_depth = outer_no_raise_depth;
+
+	return status;
+}
+
 bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int status)
 {
 	luaext_error_ud *error = &sandbox->fatal.error;

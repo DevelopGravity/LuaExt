@@ -27,6 +27,7 @@
 #include "luaext_corolib.h"
 #include "luaext_defer.h"
 #include "luaext_error.h"
+#include "luaext_openlibs.h"
 #include "luaext_timers.h"
 #include "luaext_vfs.h"
 
@@ -279,7 +280,7 @@ static bool luaext_exec_push_values(luaext_sandbox *sandbox, zval *values, uint3
 	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	{
 		const void *armed = luaext_internal_arm(sandbox, &request);
-		status = lua_pcall(L, 1, (int)count, handler);
+		status = luaext_pcall_host(sandbox, L, 1, (int)count, handler);
 		luaext_internal_disarm(sandbox, armed);
 	}
 
@@ -673,7 +674,7 @@ static int luaext_exec_path_reader(lua_State *L)
 	LUAEXT_INTERNAL_ONLY(L, 1);
 	request = (const luaext_exec_path *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 
 	for (;;) {
 		const char *component = request->path + cursor;
@@ -741,7 +742,7 @@ bool luaext_exec_push_path(luaext_sandbox *sandbox, const char *path, size_t pat
 	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	{
 		const void *armed = luaext_internal_arm(sandbox, &request);
-		status = lua_pcall(L, 1, 1, handler);
+		status = luaext_pcall_host(sandbox, L, 1, 1, handler);
 		luaext_internal_disarm(sandbox, armed);
 	}
 
@@ -768,7 +769,7 @@ static int luaext_exec_path_writer(lua_State *L)
 	LUAEXT_INTERNAL_ONLY(L, 1);
 	request = (const luaext_exec_path *)lua_touserdata(L, 1);
 	lua_settop(L, 2);
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 
 	for (;;) {
 		const char *component = request->path + cursor;
@@ -858,7 +859,7 @@ bool luaext_exec_assign_path(luaext_sandbox *sandbox, const char *path, size_t p
 	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	{
 		const void *armed = luaext_internal_arm(sandbox, &request);
-		status = lua_pcall(L, 2, 0, handler);
+		status = luaext_pcall_host(sandbox, L, 2, 0, handler);
 		luaext_internal_disarm(sandbox, armed);
 	}
 

@@ -1533,6 +1533,24 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 	handle = (luaext_vfs_handle *)lua_newuserdatauv(L, sizeof(*handle), 0);
 	memset(handle, 0, sizeof(*handle));
 
+	/*
+	 * The metatable is read now, with the handle still unbuilt, and the slot
+	 * is only trusted as a table: a script with debugMutate can put anything
+	 * in it, and lua_setmetatable() casts what it is given. Refusing here, the
+	 * handle has no metatable, hence no finaliser, and owns nothing yet; only
+	 * the file slot charged above is handed back.
+	 */
+	if (lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_filemt) != LUA_TTABLE) {
+		lua_pop(L, 2);
+
+		if (!exists) {
+			luaext_vfs_note_file_removed(sandbox);
+		}
+
+		*refusal = zend_string_init(ZEND_STRL("the file metatable was replaced"), 0);
+		return false;
+	}
+
 	handle->magic = LUAEXT_VFS_HANDLE_MAGIC;
 	handle->readable = readable;
 	handle->writable = writable;
@@ -1548,7 +1566,6 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 		sandbox->vfs_live_ghosts++;
 	}
 
-	lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_filemt);
 	lua_setmetatable(L, -2);
 
 	/*

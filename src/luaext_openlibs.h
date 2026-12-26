@@ -162,6 +162,24 @@ void luaext_openlibs_check_drift(lua_State *L, int scratch_index, const luaext_m
 bool luaext_debuglib_install(lua_State *L, luaext_sandbox *sandbox);
 bool luaext_oslib_install(lua_State *L, luaext_sandbox *sandbox);
 
+/*
+ * The sandbox's globals table, pushed. The slot is the registry's
+ * LUA_RIDX_GLOBALS, which a script with debugMutate can overwrite with
+ * anything, and the host writes into the table by casting it, so every host
+ * site reaches it through one of these two and never through
+ * lua_pushglobaltable(). Both read the slot raw, so a metatable a script put
+ * on the registry cannot supply the value.
+ *
+ * luaext_sandbox_try_push_globals pushes the table and answers true, or pushes nothing
+ * and answers false; it never raises, so it is the one for code that runs
+ * outside a protected call. luaext_sandbox_push_globals raises a catchable error
+ * instead of answering false, and needs a protected call around it: every
+ * host entry point that reaches it runs its Lua half under lua_pcall, which
+ * turns the error into an ordinary exception with the sandbox still usable.
+ */
+bool luaext_sandbox_try_push_globals(lua_State *L);
+void luaext_sandbox_push_globals(lua_State *L);
+
 /* The one shape rule for an environment-variable name: no NUL, no '='. The
  * Capabilities constructor and os.getenv() both refuse by it. */
 bool luaext_oslib_env_name_is_sane(const char *name, size_t length);

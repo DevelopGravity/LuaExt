@@ -17,6 +17,7 @@
 #include "luaext_alloc.h"
 #include "luaext_defer.h"
 #include "luaext_error.h"
+#include "luaext_openlibs.h"
 #include "luaext_exec.h"
 #include "luaext_phpcall.h"
 #include "luaext_sandbox.h"
@@ -1103,7 +1104,7 @@ static int luaext_proxy_plant_table(lua_State *L)
 
 	/* Raw, like every host-side write into the globals table: a script-
 	 * installed _G metamethod must not run unmetered inside a host call. */
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 	lua_pushlstring(L, ZSTR_VAL(cls->lua_name), ZSTR_LEN(cls->lua_name));
 	lua_pushvalue(L, 1);
 	lua_rawset(L, 2);
@@ -1227,9 +1228,9 @@ static void luaext_proxy_push_metatable(lua_State *L, luaext_proxy_class *cls)
  * The allocating half of pushing a proxy: a shell wearing `cls`'s
  * metatable. EVERY step that can raise lives here, and the shell owns
  * nothing but a charge — a raise leaves a userdata whose NULL payload makes
- * the finaliser a no-op, and the charge is taken last. The split exists for .new, which must run all raising allocation
- * BEFORE it creates the PHP object whose sole reference would otherwise be
- * stranded by the longjmp.
+ * the finaliser a no-op, and the charge is taken last. The split exists for
+ * .new, which must run all raising allocation BEFORE it creates the PHP object
+ * whose sole reference would otherwise be stranded by the longjmp.
  *
  * The GC list is deliberately NOT grown here. A reservation this half made
  * would be a promise the caller cannot keep: .new runs object_init_ex()
@@ -1418,7 +1419,8 @@ static void luaext_proxy_pin(luaext_proxy_class *record)
 
 /*
  * Drop a pin. A retired record nothing else holds is freed here, so the
- * caller must not read it afterwards unless a live proxy still holds it. Pure C work, safe wherever a pin was taken.
+ * caller must not read it afterwards unless a live proxy still holds it. Pure C
+ * work, safe wherever a pin was taken.
  */
 static void luaext_proxy_unpin(luaext_sandbox *sandbox, lua_State *L, luaext_proxy_class *record)
 {
@@ -1935,7 +1937,7 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 		lua_pushlightuserdata(L, record);
 		luaext_fatal_scope_enter(sandbox, &latch_scope);
 		const void *armed = luaext_internal_arm(sandbox, record);
-		status = lua_pcall(L, 1, 0, 0);
+		status = luaext_pcall_host(sandbox, L, 1, 0, 0);
 		luaext_internal_disarm(sandbox, armed);
 
 		if (status != LUA_OK) {

@@ -200,6 +200,16 @@ int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_co
 						  int result_count);
 
 /*
+ * lua_pcall for a host-side helper whose Lua half may raise on purpose (a
+ * refusal that becomes a PHP exception). A no-raise bracket held by an outer
+ * frame (a callback that re-entered the sandbox) is not at risk from a raise
+ * that unwinds only as far as this call, so its depth is set aside exactly as
+ * luaext_exec_pcall does, and restored.
+ */
+int luaext_pcall_host(luaext_sandbox *sandbox, lua_State *L, int argument_count, int result_count,
+					  int handler_index);
+
+/*
  * Give the exception currently in flight the chunk name and line a compile
  * failure knows but cannot carry: the chunk never ran, so there is no stack to
  * capture and getLuaLine()/getChunkName() would both answer null.

@@ -1614,6 +1614,12 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 
 					if (store_status == LUA_OK) {
 						sandbox->cached_chunks++;
+					} else {
+						/* The refusal left its error value on top of
+						 * [cache][key][chunk]: drop it, so the removals
+						 * below take the cache and the key, as they do after
+						 * a store that worked, and the chunk still runs. */
+						lua_pop(L, 1);
 					}
 				}
 
@@ -1889,7 +1895,7 @@ static int luaext_sandbox_clear_global(lua_State *L)
 
 	/* Raw, like every host-side write into the globals table: a script-
 	 * installed _G metamethod must not run unmetered inside a host call. */
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 	lua_pushstring(L, name);
 	lua_pushnil(L);
 	lua_rawset(L, 1);
@@ -1942,7 +1948,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, unregister)
 	lua_pushlightuserdata(L, (void *)ZSTR_VAL(name));
 	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	const void *armed = luaext_internal_arm(sandbox, ZSTR_VAL(name));
-	status = lua_pcall(L, 1, 0, 0);
+	status = luaext_pcall_host(sandbox, L, 1, 0, 0);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
