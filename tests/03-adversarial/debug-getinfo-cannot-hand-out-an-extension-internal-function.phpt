@@ -16,13 +16,12 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
  * The function that pushes a host callback's result runs under lua_pcall and
- * trusts its arguments. A finaliser the collector runs during that conversion
- * has that frame as its caller, so what getinfo(2, "f") returns for it must not
- * be the trampoline: a script that kept it and called it later would be calling
- * internal code with arguments of its own choosing. Finalisers fire on a
- * collector step, so the garbage is built and the collector tuned to make one
- * land inside the conversion; the assertions are on what the script is given,
- * not on how often the step landed there.
+ * trusts its arguments. Whatever getinfo(2, "f") returns to a finaliser must not
+ * be that trampoline: a script that kept it and called it later would be calling
+ * internal code with arguments of its own choosing. The garbage is built and the
+ * collector tuned so that a step lands inside the conversion, where finalisers
+ * must wait; the script then collects once itself, so they do run and do look.
+ * The assertions are on what the script is given, not on where a step landed.
  */
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: Capabilities::untrusted()->with(debugIntrospect: true, gcControl: true),
@@ -52,6 +51,7 @@ $result = $sandbox->eval(<<<'LUA'
 	collectgarbage('incremental', 100, 400)
 	keep = nil
 	for round = 1, 20 do local converted = host.big() end
+	collectgarbage("collect")
 	return type(stash), leaked_local, finalisers > 0
 LUA, '=catch');
 printf("stashed a C function: %s\n", $result[0]);

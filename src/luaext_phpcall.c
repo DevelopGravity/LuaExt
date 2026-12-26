@@ -557,6 +557,8 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	int status = LUA_OK;
 	bool converted = true;
 	bool arguments_gc_was_parked;
+	bool result_gc_was_parked;
+	bool result_push_refused_finalizers = false;
 	luaext_phpcall_args_verdict verdict = LUAEXT_PHPCALL_ARGS_OK;
 	char gate_message[384];
 	uint64_t call_started_ns = 0;
@@ -819,9 +821,31 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * everywhere else.
 		 */
 		LUAEXT_NO_RAISE_END(L);
+		/*
+		 * Finalisers wait for the push, as they do for the argument walk. The
+		 * clocks reopened above, which unparks the collector, and the push's own
+		 * Lua allocations are collector steps: a finaliser that ran then could
+		 * call a host function that writes the array being walked and move its
+		 * storage. The prior state comes back on every path out of the call,
+		 * success or error, before anything else here can run script code.
+		 */
+		result_gc_was_parked = sandbox->gc_parked;
+		luaext_timers_gc_park(sandbox);
+		sandbox->finalizers_refused = false;
 		const void *armed = luaext_internal_arm(sandbox, &result);
 		status = lua_pcall(L, 2, 1, 0);
 		luaext_internal_disarm(sandbox, armed);
+		sandbox->gc_parked = result_gc_was_parked;
+
+		/*
+		 * Whether the collector was refused a finaliser by this push, and only
+		 * by it: the push runs no script code and so no nested callback, which
+		 * means nothing else can have set or cleared the flag between the two
+		 * statements around the call. Cleared again so it never outlives this
+		 * frame.
+		 */
+		result_push_refused_finalizers = sandbox->finalizers_refused;
+		sandbox->finalizers_refused = false;
 		LUAEXT_NO_RAISE_BEGIN(L);
 	}
 
@@ -926,6 +950,37 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	if (!converted) {
 		luaext_error_raise(L, LUAEXT_ERR_CONVERSION, true,
 						   "The arguments to the host callback %s could not be converted", label);
+	}
+
+	/*
+	 * The window the collector could not give the finalisers it was refused
+	 * during this callback's own result push. A scripted loop whose allocation
+	 * comes mostly from callback results would otherwise have every collector
+	 * step land inside a push and never reach the queue. Only where nothing
+	 * here is owned any more (the result sits on the Lua stack, and the run
+	 * works above it) and the question the collector asks allows it: the
+	 * outermost window, so the limits can stop a finaliser and a fatal in it
+	 * latches on the call that owns it. A refusal anywhere else in the callback
+	 * (a nested eval's collection, say) keeps waiting for the next collector
+	 * step. Costs one local test when nothing was refused.
+	 */
+	if (result_push_refused_finalizers) {
+		sandbox->finalizers_awaiting_window = true;
+	}
+
+	if (sandbox->finalizers_awaiting_window && !luaext_finalizers_deferred(L)) {
+		/*
+		 * The collector declines while it is mid-cycle, since the queue cannot
+		 * be touched there, and the note then outlives this frame: the next
+		 * callback return that is allowed to run finalisers tries again. The
+		 * note is only ever set from a push's own refusal, so a refusal
+		 * anywhere else in a callback still waits for the next collector step.
+		 * A frame that is not allowed leaves it for the enclosing callback's
+		 * return, and the note is a plain per-sandbox bool, so it cannot leak
+		 * across frames in any other way: it is false whenever the queue was
+		 * run, was empty or was left on purpose.
+		 */
+		sandbox->finalizers_awaiting_window = luaext_gc_call_pending_finalizers(L) == 0;
 	}
 
 	return 1;

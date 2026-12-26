@@ -15,11 +15,12 @@ use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
 /*
- * A finaliser the collector runs while a host callback's result is converted has
- * an extension trampoline under it. From a coroutine the finaliser reads that
- * stack as another thread, at a level that is 2^32 plus a real one. Whatever it
- * returns for those levels is checked for a function, or for a slot of the
- * frame, that the script could not already name.
+ * A finaliser has the C frames that led to the collector under it. From a
+ * coroutine it reads that stack as another thread, at a level that is 2^32 plus a
+ * real one. Whatever it returns for those levels is checked for a function, or
+ * for a slot of the frame, that the script could not already name. Finalisers
+ * wait while a host callback's result is converted, so the script collects once
+ * itself to be sure they run.
  */
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: Capabilities::trusted()->with(vfs: false, vfsWrite: false),
@@ -58,6 +59,7 @@ $result = $sandbox->eval(<<<'LUA'
 	collectgarbage('incremental', 100, 400)
 	keep = nil
 	for round = 1, 20 do local converted = host.big() end
+	collectgarbage()
 	return type(stash), type(first), type(second), finalisers > 0
 LUA, '=exploit');
 printf("caught a function: %s, first slot: %s, second slot: %s, finalisers ran: %s\n",

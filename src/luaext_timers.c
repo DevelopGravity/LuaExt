@@ -462,6 +462,8 @@ int luaext_finalizers_deferred(lua_State *L)
 	}
 
 	if (sandbox->gc_parked) {
+		/* Read only by the one frame that parks around a callback's result push. */
+		sandbox->finalizers_refused = true;
 		return 1;
 	}
 

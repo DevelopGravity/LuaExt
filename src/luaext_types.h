@@ -525,6 +525,16 @@ struct luaext_sandbox {
 	 * the limits can stop it and in the outermost window, whose latch it sets.
 	 */
 	bool gc_parked;
+	/* Set when luaext_finalizers_deferred refuses a queued finaliser because
+	 * gc_parked. A callback's result push clears it just before its protected
+	 * call, reads it just after (nothing that runs script code lies between,
+	 * so no other frame can touch it) and clears it again. */
+	bool finalizers_refused;
+	/* A callback's result push was refused finalisers and the collector was
+	 * mid-cycle when the window came, so the next callback return that is
+	 * allowed to run them tries again. Set only from that push's own note,
+	 * cleared when the queue has been run (or left on purpose). */
+	bool finalizers_awaiting_window;
 	int in_php; /* nesting depth of callbacks out to PHP */
 
 	/* Depth of FileSystem and module-resolver calls: host frames that are not

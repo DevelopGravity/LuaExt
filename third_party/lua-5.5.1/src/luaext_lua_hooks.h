@@ -58,6 +58,11 @@ extern int luaext_fatal_pending(struct lua_State *L);
    must only run where the limits can stop it, in the window of the call that
    owns it. Deferred finalizers stay queued, as in an emergency collection. */
 extern int luaext_finalizers_deferred(struct lua_State *L);
+/* Runs the finalizers 'luaext_finalizers_deferred' made the collector leave
+   queued, now, in the caller's window. Defined by lgc.c. Returns zero only
+   when the collector is mid-cycle (mark or sweep) and the caller should try
+   again later; non-zero when the queue was run, was empty or must be left. */
+extern int luaext_gc_call_pending_finalizers(struct lua_State *L);
 #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
 /* The hot-path load is relaxed: it only answers "is anything pending?", and
    costs nothing when nothing is. Ordering is established on the slow path

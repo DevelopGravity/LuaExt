@@ -1070,6 +1070,61 @@ static void callallpendingfinalizers (lua_State *L) {
 }
 
 
+#if LUAEXT_LUA_HOOKS
+/*
+** luaext: run the queued finalizers now, as a collection that reaches
+** 'callallpendingfinalizers' would, for a host that refused them earlier
+** (see 'deferfinalizers') and has since reached a window where they may run.
+**
+** Returns non-zero when there is nothing left to retry: the queue was run,
+** was empty, or must be left alone (the collector is stopped by the script or
+** the host, a finalizer is already running so they do not nest (GCTM sets
+** GCSTPGC), the state is closing, or this is an emergency collection, none of
+** which a later call can change). Returns zero when the collector is at a
+** moment where the queue cannot be touched, so the caller should try again
+** later.
+**
+** The invariant: the finalizers are called only at a point where the
+** collector itself calls them, with no cycle half way through. 'udata2finalize'
+** moves an object from 'tobefnz' to 'allgc', and a sweep cursor ('sweepgc')
+** that points into 'tobefnz' (state GCSswptobefnz) would then carry on in the
+** wrong list and leave the rest of the queue with last cycle's marks. So the
+** states are:
+**   GCSpause, GCScallfin (incremental): a cycle just ended, or the step that
+**     is about to call the finalizers. No cursor is live, nothing is gray.
+**   GCSpropagate in minor generational mode: where 'finishgencycle' calls them
+**     from ('gcstate' is set to it just before). Between steps this is where
+**     a generational collector rests, with the gray lists corrected.
+**   GCSpropagate (incremental), GCSenteratomic, GCSatomic: refused. The gray
+**     lists and the marks are live, and a finalizer that ran there would be a
+**     mutator running against a partly marked heap that the barriers of a
+**     finalized object do not expect.
+**   GCSswpallgc to GCSswpend: refused, for the cursor above.
+**   Major generational mode: refused. It steps like incremental mode and would
+**     be sound in the same states; the host waits for an ordinary step instead.
+** 'gcstopem' is non-zero only inside a collector step; a call from inside one
+** is refused rather than allowed to nest in the collector.
+*/
+int luaext_gc_call_pending_finalizers (lua_State *L) {
+  global_State *g = G(L);
+  if (g->tobefnz == NULL || g->gcstp != 0 || g->gcemergency)
+    return 1;
+  if (g->gcstopem != 0)
+    return 0;
+  if (g->gckind == KGC_INC) {
+    if (g->gcstate != GCSpause && g->gcstate != GCScallfin)
+      return 0;
+  }
+  else if (g->gckind != KGC_GENMINOR || g->gcstate != GCSpropagate)
+    return 0;
+  if (!luaD_checkminstack(L))
+    return 0;
+  callallpendingfinalizers(L);
+  return 1;
+}
+#endif
+
+
 /*
 ** find last 'next' field in list 'p' list (to add elements in its end)
 */
