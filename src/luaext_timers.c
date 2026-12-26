@@ -512,6 +512,8 @@ int luaext_finalizers_deferred(lua_State *L)
 void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 {
 	frame->gc_was_parked = sandbox->gc_parked;
+	frame->outer_fiber = sandbox->lua_fiber;
+	sandbox->lua_fiber = EG(active_fiber);
 	frame->prev_allow_pause = (uint8_t)(sandbox->allow_pause ? 1 : 0);
 	frame->was_paused = luaext_watchdog_pause_mask(sandbox->slot);
 
@@ -574,6 +576,8 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 
 void luaext_timers_leave_lua(luaext_sandbox *sandbox, const luaext_watch_frame *frame)
 {
+	sandbox->lua_fiber = frame->outer_fiber;
+
 	if (sandbox->in_lua > 0) {
 		sandbox->in_lua--;
 	}

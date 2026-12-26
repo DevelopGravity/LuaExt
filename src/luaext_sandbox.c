@@ -1033,10 +1033,43 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, features)
  * are the same ones the ceiling is enforced against.
  * ---------------------------------------------------------------------- */
 
-/* Both guards, in the order every method needs them; see luaext_sandbox.h. */
-bool luaext_sandbox_check_usable(const luaext_sandbox *sandbox)
+/*
+ * The thread and open guards alone, for the methods that must stay answerable
+ * while a call is open in another Fiber. Most read only host-side fields.
+ * stats() also walks the coroutine table on the main state, which is safe
+ * there because the walk pushes and pops in balance, allocates nothing and
+ * runs no PHP or finaliser, so it cannot interleave with the open frames.
+ */
+bool luaext_sandbox_check_reachable(const luaext_sandbox *sandbox)
 {
 	return luaext_sandbox_check_thread(sandbox) && luaext_sandbox_check_open(sandbox);
+}
+
+/*
+ * Every guard, in the order every method that touches the interpreter needs
+ * them; see luaext_sandbox.h.
+ *
+ * The last one is the Fiber rule. A callback that suspends its Fiber leaves its
+ * Lua and C frames open on that Fiber's stack, and anything else that works the
+ * same lua_State meanwhile is unwound into out of order when the first resumes.
+ * So while a call is open, only the Fiber that made the innermost entry may
+ * enter; a Fiber started from inside a callback is refused too, since nothing
+ * says it will not suspend half-way.
+ */
+bool luaext_sandbox_check_usable(const luaext_sandbox *sandbox)
+{
+	if (!luaext_sandbox_check_reachable(sandbox)) {
+		return false;
+	}
+
+	if (sandbox->in_lua > 0 && (const void *)EG(active_fiber) != sandbox->lua_fiber) {
+		zend_throw_exception(luaext_ce_configuration_error,
+							 "This sandbox is busy: a call into it is still open in another Fiber",
+							 0);
+		return false;
+	}
+
+	return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -2138,7 +2171,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, limits)
 
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
-	if (!luaext_sandbox_check_usable(sandbox)) {
+	if (!luaext_sandbox_check_reachable(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -2211,7 +2244,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, stats)
 
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
-	if (!luaext_sandbox_check_usable(sandbox)) {
+	if (!luaext_sandbox_check_reachable(sandbox)) {
 		RETURN_THROWS();
 	}
 

@@ -64,6 +64,12 @@ with a different fix.
 `LuaLogicException` extends `\LogicException` because those four are bugs in the calling
 code rather than conditions of the run — the same reason PHP separates the two roots.
 
+`ConfigurationError` is also what a call into a busy sandbox raises, with the message
+`This sandbox is busy: a call into it is still open in another Fiber`. A host callback that
+suspends its Fiber leaves the call open, and until that call ends only the Fiber that
+made it may enter the sandbox again; `interrupt()`, `isClosed()`, `stats()` and `limits()`
+still answer from any Fiber. See the [cookbook](cookbook.md) for the pattern that avoids it.
+
 ## Reading a failure
 
 `LuaThrowable` adds five accessors on top of `Throwable`:

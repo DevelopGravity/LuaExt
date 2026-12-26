@@ -51,8 +51,18 @@ void luaext_sandbox_close(luaext_sandbox *sandbox);
  * Returns false with the matching exception thrown. Shared with the LuaFunction
  * handle, which reaches the same interpreter through the sandbox it references
  * and so needs exactly the same two answers.
+ *
+ * It also refuses, with a ConfigurationError, an entry from a Fiber other than
+ * the one that made the innermost open call (see luaext_sandbox.lua_fiber).
+ * Use luaext_sandbox_check_reachable() for a method that reads only host-side
+ * fields and so may run from any Fiber.
  */
 bool luaext_sandbox_check_usable(const luaext_sandbox *sandbox);
+
+/* The thread and open guards of luaext_sandbox_check_usable(), without the
+ * Fiber rule. For methods that read host-side fields, or only a balanced,
+ * non-allocating, PHP-free view of the state (stats()). */
+bool luaext_sandbox_check_reachable(const luaext_sandbox *sandbox);
 
 /*
  * The registration namespace. Every register* call — registerLibrary(),

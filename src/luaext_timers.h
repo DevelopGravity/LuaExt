@@ -134,6 +134,9 @@ typedef struct {
 	uint8_t was_paused;
 	uint8_t prev_allow_pause;
 	bool gc_was_parked;
+
+	/* sandbox->lua_fiber as this entry found it; compared, never dereferenced. */
+	const void *outer_fiber;
 } luaext_watch_frame;
 
 /*

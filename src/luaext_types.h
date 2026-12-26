@@ -518,6 +518,21 @@ struct luaext_sandbox {
 	int in_lua; /* nesting depth of calls into Lua */
 
 	/*
+	 * The Fiber (EG(active_fiber); NULL is the main program) that made the
+	 * innermost open entry into Lua, meaningful only while in_lua > 0. Only
+	 * that Fiber may enter again, because a callback that suspends leaves its
+	 * Lua and C frames open on its own stack, and a second Fiber working the
+	 * same lua_State on top of them would be unwound into out of order.
+	 *
+	 * An address that is compared and never dereferenced. An abandoned entry
+	 * (a bailout skips luaext_timers_leave_lua; exit() unwinds and does not) leaves it, with
+	 * in_lua, standing, and the Fiber it names may be freed by then; the stale
+	 * value can only match a new Fiber allocated at the same address, and
+	 * in_lua above zero already marks that state as abandoned.
+	 */
+	const void *lua_fiber;
+
+	/*
 	 * Finalisers are deferred (the collector itself keeps running, vendored
 	 * patch 0015) whenever in_lua is zero, whenever a host callback has paused
 	 * the clocks, and whenever any host frame is open (in_php or in_host_service
