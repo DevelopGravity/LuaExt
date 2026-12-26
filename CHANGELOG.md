@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Nothing is released yet, so this section is a running record of what exists rather than a diff against a previous tag.
+No stable release exists yet and the latest tag is `0.1.0-rc.3`, so this section is a running record of what exists rather than a diff against that tag.
 
 ### Added
 
@@ -48,10 +48,17 @@ Nothing is released yet, so this section is a running record of what exists rath
 
 - **The `php` requirement is capped at the versions that are tested.** `composer.json` and the stub package's `composer.json` now require `~8.5.0 || ~8.6.0` instead of `>=8.5`, so PIE refuses a PHP the extension has never been built or run against. The build-time floor check in `php_luaext.h` is unchanged and still has no ceiling.
 - **Dependency bumps.** `actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2, `shivammathur/setup-php` 2.40.0, `php/php-windows-builder` 1.10.0 (all SHA-pinned), editorconfig-checker 4.0.2 (its release asset and binary are now named `editorconfig-checker`), and the php-src revision `tools/gen-stubs.sh` takes `gen_stub.php` from (the PHP-8.5 branch head; the generated arginfo is unchanged).
+- **A coroutine closes itself only where it could yield.** `coroutine.close()` on the running coroutine works in plain code, inside `pcall` and in a `<close>` handler, and ends the coroutine so that `resume` returns `true` with no values. Where the coroutine could not yield (a host callback's Lua function, a `table.sort` comparator, a `__gc` finaliser) it raises the catchable error `cannot close self when non-yieldable`. A limit or host failure always ends the call, and the host receives the first one.
+- **A sandbox busy in one Fiber refuses calls from another.** A host callback that suspends its Fiber leaves its call open; until that call ends, a call from any other Fiber, including one the callback starts, raises `ConfigurationError` (`This sandbox is busy: a call into it is still open in another Fiber`). `interrupt()`, `isClosed()`, `stats()` and `limits()` still answer from any Fiber. See [docs/cookbook.md](docs/cookbook.md#coroutine-patterns).
+- **`debug.setlocal` answers nil for a C frame.**
+- **`registerLibrary()` reports a `RuntimeError` unless memory ran out.** A registration that fails for any reason other than a refused allocation raises `RuntimeError`; only a refused allocation raises `MemoryLimitError`.
+- **PHP's `memory_limit` bounds the memory output, file and argument buffers take.** A request that would pass it, or come within about 2 MiB of it, is refused with `MemoryLimitError` naming the limit that refused, whatever `memoryBytes` is. See [docs/configuration.md](docs/configuration.md).
+- **`getOutput()` can raise `MemoryLimitError` where `takeOutput()` does not**, because it copies the buffer and the copy is held to PHP's `memory_limit`; the stub documents it.
+- **Output still owed is delivered in pieces.** A flush that a limit stopped leaves the rest owed, in order; the next flush point delivers it in pieces of at most `outputChunkBytes`, and `close()` hands over what remains in one piece only when PHP has no memory to copy the next one. A callback that throws while the rest is delivered at `close()` ends the delivery and the rest is dropped. See [docs/cookbook.md](docs/cookbook.md).
 
 ### Fixed
 
-Nothing has been tagged, so none of these ever shipped — but each is recorded because each came with a regression test and, where the mistake was mechanically detectable, a new rule that refuses it.
+Each of these is recorded because it came with a regression test and, where the mistake was mechanically detectable, a new rule that refuses it.
 
 - **The extension did not compile against PHP 8.6.** PHP 8.6 removed `XtOffsetOf`, which the object-offset arithmetic used; it now uses `offsetof`, and `tools/check-banned-idioms.sh` refuses `XtOffsetOf` in `src/` and `fuzz/`.
 - **Internal-function parameter names showed as empty in boundary type errors on PHP 8.6.** 8.6 made `zend_function.arg_info` always a `zend_arg_info*`, whose internal names are `zend_string`s rather than `const char *`; the argument-name lookup now reads the right shape on each version, so the error names the argument again.
@@ -127,6 +134,18 @@ Nothing has been tagged, so none of these ever shipped — but each is recorded 
 
 - **A destructor the cycle collector ran mid-construction could still make a nested call that ran the outer script's finalisers.** Constructing a proxy with `.new()` drops a reference (which registers a collector root and, once PHP's root buffer is full, runs the `__destruct` of every garbage cycle), runs `object_init_ex` (autoloaders, class constants), and a failed conversion releases a half-built array; none of those is a callback frame, so a destructor there that called `getGlobal()`, `setGlobal()`, `call()` or `eval()` in a try/catch was a nested entry nothing deferred for. The outer script's `__gc` finaliser ran in it, its fatal latched on the nested call and the destructor's catch swallowed it, so the outer call survived its own `FeatureNotGrantedError`. Finalisers now also wait for as long as any public `Sandbox` or `LuaFunction` method is running that was entered while a call into Lua was in flight, whichever host code got there and whether or not the method opens a fatal scope (every method is wrapped once, at startup, rather than each release site being named), and for as long as any nested fatal scope is open. The release sites that were found (a `FileStat` or `readRange` result released during `seek()`, a half-built array, the proxy instance) are also counted as host frames, and an internal protected call no longer clears a memory latch a finaliser set. Regression test: `a-destructor-run-by-the-collector-cannot-run-a-finaliser-in-a-nested-entry.phpt`.
 - **A finaliser could run in the middle of converting a callback's arguments, and raise past the frame that owned them.** The Lua to PHP walk of a callback's arguments was the one such walk that ran with the collector unparked, and the first function or userdata argument to cross creates the registry's refs table, an allocation that can step the collector. A finaliser that emptied and rehashed the table being converted made `lua_next` raise "invalid key to next" through frames that owned the partial array, the argument vector and their memory-budget charges, leaking them for the sandbox's lifetime. Finalisers now wait for the walk, as they do for a result's. Regression test: `a-finaliser-cannot-run-while-a-callbacks-arguments-are-converted.phpt` (it fails without the fix only on an interpreter built with `HARDMEMTESTS`, since where a collector step lands is not steerable from a script).
+- **`Sandbox` and `LuaFunction` methods work with opcache enabled.** The re-entry gate finds a method's handler by the method's name, not by the address of the name, so a request served by FPM, Apache or `php -S` (where opcache is on by default) can call every method. The suite now also runs with opcache on, and `tests/12-configurations/` covers every way a method is entered.
+- **The CPU, wall-clock and interrupt limits are checked more often inside library calls that use the host.**
+- **A `pauseTimers()` made inside a host service ends when that service returns.** This holds for a `FileSystem` backend, a `ModuleResolver` and an output callback; an outer pause is kept.
+- **Finalisers wait while a callback's result is pushed and run after the callback returns.**
+- **Converting a Lua error to a `LuaThrowable` allocates nothing in Lua.**
+- **A class can be unregistered at any time, and `close()` releases every proxy.** Proxy payloads and class records belong to the sandbox.
+- **Loading a chunk answers nil and a message when the globals table is missing.**
+- **A chunk runs even when there is no memory left to cache it.**
+- **A value refused while a callback enters Lua keeps the outer frame's bookkeeping.** The outer call's accounting is the same as before the refused value.
+- **Lua 5.5.1 carries one more upstream correction** (vendor patch 0018).
+- **`make test-opcache`** runs the suite with opcache on, and CI runs it in the build matrix.
+- **The source archive builds without bash.** `GNUmakefile` and `Makefile.dev` are no longer in the archive `git archive` and PIE download, so `phpize`, `./configure`, `make` and `make install` use the generated `Makefile` alone. In a checkout, `GNUmakefile` includes `Makefile.dev` only where `/bin/bash` exists and otherwise passes `clean`, `install`, `test` and the default target to the generated `Makefile`; the developer targets say that they need bash. A CI job builds the archive on PHP 8.5 and 8.6 in Alpine and loads it with opcache on; `make ci-local JOB=source-archive` runs it. See [docs/platform-support.md](docs/platform-support.md).
 
 ### Known gaps
 

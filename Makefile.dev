@@ -188,7 +188,7 @@ dev: test check
 ## ends by saying so -- a local pass is not a full CI pass. See CONTRIBUTING.md.
 ##
 ## Narrow it with any combination of (pass them on the command line):
-##   ARCH=arm64|x64   PHP=8.5|8.6   JOB=lint|build|pie|sanitizers|valgrind
+##   ARCH=arm64|x64   PHP=8.5|8.6   JOB=lint|build|pie|sanitizers|valgrind|source-archive
 ##   make ci-local JOB=build ARCH=arm64 PHP=8.6
 ## An unknown value is an error, not an empty run. A job reporting zero passing
 ## tests fails, and so does a selection act ran no jobs for.

@@ -5,7 +5,7 @@
 #
 # Usage: tools/ci-local.sh [--arch arm64|x64] [--php VERSION] [--job JOB]
 #                          [--pie-ref BRANCH] [--allow-skip]
-#   JOB is lint, build, pie, sanitizers or valgrind. `make ci-local` is the usual
+#   JOB is lint, build, pie, sanitizers, valgrind or source-archive. `make ci-local` is the usual
 #   way in. CONTRIBUTING.md ("Running CI on this machine") explains what it
 #   covers, what it leaves out and what a pass means; the comments here say why
 #   the code is shaped as it is.
@@ -30,7 +30,7 @@ readonly KEPT_RUNS=8
 # than a couple at once starves the timing tests of CPU for reasons GitHub's
 # runners never have.
 readonly CONCURRENT_JOBS="${CI_LOCAL_CONCURRENCY:-2}"
-readonly ALL_JOBS=(lint build pie sanitizers valgrind)
+readonly ALL_JOBS=(lint build pie sanitizers valgrind source-archive)
 readonly ALL_ARCHES=(arm64 x64)
 
 selected_arch=""
@@ -62,6 +62,7 @@ progress_shown=0
 pie_description=""
 pie_skip_reason=""
 pie_event_file=""
+archive_checkout=""
 
 declare -a selected_php_versions=()
 declare -a plan_labels=() plan_jobs=() plan_arches=() plan_workflows=() plan_events=()
@@ -152,7 +153,7 @@ parse_arguments() {
 	fi
 	# A job that exists on one architecture only, asked for on the other, is a
 	# mistake to report, not an empty run to call a pass.
-	if [ "$selected_arch" = "arm64" ] && { [ "$selected_job" = "lint" ] || [ "$selected_job" = "valgrind" ]; }; then
+	if [ "$selected_arch" = "arm64" ] && { [ "$selected_job" = "lint" ] || [ "$selected_job" = "valgrind" ] || [ "$selected_job" = "source-archive" ]; }; then
 		die "JOB=${selected_job} runs on x64 only (CI's ubuntu-latest runner); ARCH=arm64 selects nothing"
 	fi
 	if [ -n "$pie_reference" ] && [ -n "$selected_job" ] && [ "$selected_job" != "pie" ]; then
@@ -250,11 +251,31 @@ ensure_image() {
 # given a token (see build_act_arguments).
 write_workflow_without_needs() {
 	local source_file="$1" target_file="$2"
+	local label="${LABEL_KEY}=${run_identifier}"
 	grep -v -E '^    needs: ' "$source_file" |
-		awk '{ print } /^    uses: \.\/\.github\/workflows\/pie-install\.yml$/ { print "    secrets: inherit" }' >"$target_file" || true
+		awk -v label="$label" '
+			/^    container: [^{[:space:]]/ {
+				image = $0
+				sub(/^    container: /, "", image)
+				gsub(/\047/, "", image)
+				print "    container: { image: \047" image "\047, options: \047--label " label "\047 }"
+				next
+			}
+			{ print }
+			/^    uses: \.\/\.github\/workflows\/pie-install\.yml$/ { print "    secrets: inherit" }' >"$target_file" || true
 	if grep -q -E '^    needs:' "$target_file"; then
 		echo "ci-local: a job-level 'needs:' is left in the copy of ${source_file} (block-list form?):" >&2
 		grep -n -E '^    needs:' "$target_file" >&2
+		exit 1
+	fi
+	# act ignores --container-options for a job that has its own container, so the
+	# run's label is put on it here; a form that cannot be rewritten would leave
+	# that job's container unlabelled and so unrecorded and never cleaned up.
+	local unlabelled
+	unlabelled="$(grep -E '^    container:' "$target_file" | grep -v -F -e "options: '--label ${label}'" || true)"
+	if [ -n "$unlabelled" ]; then
+		echo "ci-local: a job-level 'container:' in ${source_file} is in a form this script cannot label:" >&2
+		grep -n -E '^    container:' "$target_file" >&2
 		exit 1
 	fi
 }
@@ -302,7 +323,7 @@ build_plan() {
 			fi
 			runner="$(runner_label_for_arch "$arch")"
 			case "${job}:${arch}" in
-			lint:arm64 | valgrind:arm64)
+			lint:arm64 | valgrind:arm64 | source-archive:arm64)
 				skipped_notes+=("${job} on arm64: CI has no arm64 ${job} job")
 				;;
 			lint:x64) add_plan_item lint lint x64 lint.yml push "" no "" ;;
@@ -319,6 +340,9 @@ build_plan() {
 				add_plan_item "sanitizers ${arch}" sanitizers "$arch" ci.yml push sanitize-linux yes "arch:${arch} ${sanitizer_filters}${php_filters}"
 				;;
 			valgrind:x64) add_plan_item "valgrind x64" valgrind x64 ci.yml push best-effort yes "${php_filters# }" ;;
+			# Builds the source archive and loads it; the archive has no tests, so
+			# the job is judged on its result and not on a test count.
+			source-archive:x64) add_plan_item "source-archive x64" source-archive x64 ci.yml push source-archive no "${php_filters# }" ;;
 			esac
 		done
 	done
@@ -458,6 +482,22 @@ prepare_pie_event() {
 	}' >"$pie_event_file"
 }
 
+# Sets archive_checkout to a fresh clone of HEAD. The source-archive job runs
+# `git archive HEAD`, and act copies the working directory into the job's
+# container as it is: in a linked worktree that is a `.git` file pointing at a
+# repository the container does not have. A clone is what a CI checkout is
+# anyway: the committed state, nothing from the working tree.
+prepare_archive_checkout() {
+	[ -z "$archive_checkout" ] || return 0
+	archive_checkout="${scratch_directory}/archive-checkout"
+	git clone --quiet --no-checkout . "$archive_checkout" >/dev/null 2>&1 || die "cannot clone this repository for the source-archive job"
+	git -C "$archive_checkout" checkout --quiet --detach "$(git rev-parse HEAD)" >/dev/null 2>&1 || die "cannot check out HEAD in the clone for the source-archive job"
+	echo "ci-local: source-archive builds the archive of commit $(git rev-parse --short=12 HEAD), not of the working tree"
+	if [ -n "$(git status --porcelain)" ]; then
+		echo "ci-local: WARNING: the working tree has uncommitted changes; source-archive does not see them (commit them to test them)" >&2
+	fi
+}
+
 # Fills act_arguments for plan item $1; $2 is "dry" or "run".
 build_act_arguments() {
 	local index="$1" mode="$2" filter
@@ -482,6 +522,9 @@ build_act_arguments() {
 	done
 	if [ "${plan_jobs[$index]}" = "pie" ]; then
 		act_arguments+=(-e "$pie_event_file")
+	fi
+	if [ "${plan_jobs[$index]}" = "source-archive" ]; then
+		act_arguments+=(--directory "$archive_checkout")
 	fi
 	if [ "$mode" = "run" ] && [ "${plan_jobs[$index]}" = "pie" ]; then
 		# A secret file in the private scratch directory: the token is on no
@@ -639,6 +682,9 @@ prepare_plan_item() {
 		pie_description_for_item[index]="$pie_description"
 	fi
 
+	if [ "${plan_jobs[$index]}" = "source-archive" ]; then
+		prepare_archive_checkout
+	fi
 	build_act_arguments "$index" dry
 	run_child /dev/null "$dry_output" "$dry_errors" act "${act_arguments[@]}"
 	if [ "$child_status" -ne 0 ]; then

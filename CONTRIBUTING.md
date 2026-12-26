@@ -99,10 +99,10 @@ anything parked in the tree, including a full php-src build, has its object file
 
 `Makefile.global` belongs to your PHP installation, offers no `clean-local` hook, and any
 edit to the generated `Makefile` dies at the next `./configure` — so the fix is the
-shipped `GNUmakefile`, which shadows the target with a **scoped** `clean` that prunes
+`GNUmakefile` in a checkout (the source archive leaves it out), which shadows the target with a **scoped** `clean` that prunes
 `.git`, `.tools`, `.venv` and `.idea`.
 
-- `make clean` — safe. Cleans this project's build output only.
+- `make clean` — safe. Cleans this project's build output only. Needs `/bin/bash`: without it `GNUmakefile` forwards `clean` to the generated, unscoped target, and the developer targets (`build`, `check`, `dev` and the rest of `Makefile.dev`) stop with a message.
 - `make -f Makefile clean` — the generated target, unscoped. Kept reachable on purpose.
 
 Disk: a checkout plus a release build is ~80 MB. A local debug PHP under `.tools/` adds
@@ -155,7 +155,7 @@ Desktop; the script never starts or stops Docker. The first run builds two small
 (see below) and `act` downloads the actions the workflows use.
 
 `ARCH` (`arm64`, `x64`), `PHP` (`8.5`, `8.6`) and `JOB` (`lint`, `build`, `pie`,
-`sanitizers`, `valgrind`) combine, are read from the command line only, and an unknown
+`sanitizers`, `valgrind`, `source-archive`) combine, are read from the command line only, and an unknown
 value is an error rather than an empty run.
 
 | `JOB` | Runs | Notes |
@@ -165,6 +165,7 @@ value is an error rather than an empty run.
 | `pie` | `pie-install` on Linux | installs a commit **from GitHub**, see below |
 | `sanitizers` | `sanitize-linux`: ASan+UBSan and TSan on arm64; ASan+UBSan and ASan without ZendMM on x64 | the slow one: it builds php-src from source |
 | `valgrind` | the `best-effort` valgrind leg | x64 only; best-effort in CI too |
+| `source-archive` | the `source-archive` job: builds the `git archive` output in Alpine, without bash | x64 only; it runs no tests (the archive has none), so it passes on the job's result. It builds the archive of the last commit, not of the working tree: it prints the commit and warns about uncommitted changes |
 
 **What is not covered, and every run says so:** macOS, Windows, the x64 TSan leg (it aborts in
 `personality(ADDR_NO_RANDOMIZE)` under Docker Desktop's x86 emulation), the `ci-required`

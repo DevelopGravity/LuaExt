@@ -132,6 +132,111 @@ jobs:
       php-version: ${{ matrix.php-version }}
 
   # ---------------------------------------------------------------------
+  # The source archive on a system without bash.
+  # ---------------------------------------------------------------------
+  # PIE downloads the archive `git archive` makes (so .gitattributes decides what
+  # is in it) and runs, in order, phpize, ./configure, make and make install.
+  # GNUmakefile and Makefile.dev need /bin/bash, which Alpine does not have, so
+  # they are export-ignored and this job proves the archive builds, installs and
+  # loads with nothing but the generated Makefile. Every other job runs where
+  # bash exists and would never notice. It calls no Docker (ci-local runs it
+  # without a Docker socket); the Alpine image is the job's container.
+  source-archive:
+    name: "Source archive on Alpine / PHP ${{ matrix.php-version }}"
+    runs-on: ubuntu-latest
+    container: php:${{ matrix.php-version }}-cli-alpine
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: sh
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ['8.5', '8.6']
+    steps:
+      # Before checkout: with git present the checkout is a real repository,
+      # which `git archive` needs; without it actions/checkout downloads a tarball
+      # and leaves no .git. PHPIZE_DEPS is the image's own list of build tools.
+      # Node needs no install: for an Alpine container the runner supplies its own
+      # musl build, but only on x64, so an arm64 leg could not use this action.
+      - name: Install git and the build tools
+        run: |
+          # shellcheck disable=SC2086 # the variable is a list of packages
+          apk add --no-cache git $PHPIZE_DEPS
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Assert there is no bash
+        run: |
+          if command -v bash >/dev/null 2>&1 || [ -e /bin/bash ]; then
+            echo "::error::bash exists in this image, so the job proves nothing" >&2
+            exit 1
+          fi
+
+      # The checkout belongs to the runner's user and this step runs as root, and
+      # git refuses a repository owned by someone else.
+      - name: Unpack git archive HEAD into a new directory
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          archive_directory="$(mktemp -d)"
+          git archive HEAD | tar -x -C "$archive_directory"
+          echo "ARCHIVE_DIRECTORY=$archive_directory" >> "$GITHUB_ENV"
+          for developer_file in GNUmakefile Makefile.dev; do
+            if [ -e "$archive_directory/$developer_file" ]; then
+              echo "::error::$developer_file is in the source archive" >&2
+              exit 1
+            fi
+          done
+
+      - name: phpize and configure
+        working-directory: ${{ env.ARCHIVE_DIRECTORY }}
+        run: phpize && ./configure
+
+      - name: make
+        working-directory: ${{ env.ARCHIVE_DIRECTORY }}
+        run: |
+          make -j2 > "$RUNNER_TEMP/make.log" 2>&1 || { cat "$RUNNER_TEMP/make.log"; exit 1; }
+          if grep -q 'bash: No such file' "$RUNNER_TEMP/make.log"; then
+            cat "$RUNNER_TEMP/make.log"
+            echo "::error::the build looked for bash" >&2
+            exit 1
+          fi
+
+      - name: make install
+        working-directory: ${{ env.ARCHIVE_DIRECTORY }}
+        run: |
+          make install > "$RUNNER_TEMP/install.log" 2>&1 || { cat "$RUNNER_TEMP/install.log"; exit 1; }
+          if grep -q 'bash: No such file' "$RUNNER_TEMP/install.log"; then
+            cat "$RUNNER_TEMP/install.log"
+            echo "::error::the install looked for bash" >&2
+            exit 1
+          fi
+
+      # The default CLI setting is opcache off, the one most checks run with;
+      # opcache is built into PHP 8.5 and later and every web SAPI turns it on.
+      - name: The module loads and runs with opcache on
+        run: |
+          php -d extension=luaext -m | grep -x luaext
+          php -d extension=luaext -d opcache.enable_cli=1 <<'PHP'
+          <?php
+          if (!function_exists('opcache_get_status') || !(opcache_get_status(false)['opcache_enabled'] ?? false)) {
+              echo "opcache is not on\n";
+              exit(1);
+          }
+          $result = (new DevelopGravity\LuaExt\Sandbox())->eval('return 1 + 1');
+          if ($result !== [2]) {
+              echo 'unexpected result: ', json_encode($result), "\n";
+              exit(1);
+          }
+          echo "return 1 + 1 gave 2 with opcache on\n";
+          PHP
+
+  # ---------------------------------------------------------------------
   # Gating Linux sanitizer legs: extension + php-src built with a matching
   # compiler + sanitizer runtime, so ASan/UBSan/TSan findings are real.
   # These are NOT continue-on-error — a finding here fails the build.
@@ -564,7 +669,7 @@ jobs:
   ci-required:
     name: CI required checks
     if: always()
-    needs: [build, build-macos, pie-install, pie-install-macos, sanitize-linux, windows]
+    needs: [build, build-macos, pie-install, pie-install-macos, sanitize-linux, source-archive, windows]
     runs-on: ubuntu-latest
     steps:
       - name: Check required jobs
