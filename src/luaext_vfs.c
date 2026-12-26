@@ -142,7 +142,7 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 													   zend_string **refusal, bool charge)
 {
 	zend_function *fn;
-	uint8_t paused = 0;
+	luaext_host_crossing crossing;
 	luaext_host_span host_span;
 	bool billed_wall;
 
@@ -177,9 +177,7 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 	 */
 	billed_wall = sandbox->policy.vfs_quota.bill_wall_time;
 
-	if (!billed_wall) {
-		paused = luaext_timers_pause(sandbox, LUAEXT_TIMER_WALL) ? LUAEXT_TIMER_WALL : 0;
-	}
+	luaext_timers_crossing_begin(sandbox, billed_wall ? 0 : LUAEXT_TIMER_WALL, &crossing);
 
 	/*
 	 * Looked up and called directly rather than through zend_call_method(),
@@ -204,9 +202,7 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 								   strlen(method));
 
 	if (fn == NULL) {
-		if (paused != 0) {
-			luaext_timers_resume(sandbox, paused);
-		}
+		luaext_timers_crossing_end(sandbox, &crossing);
 
 		luaext_error_raise(L, LUAEXT_ERR_VFS, false,
 						   "The configured FileSystem does not implement %s()", method);
@@ -223,11 +219,8 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 	luaext_timers_span_end(sandbox, &sandbox->vfs_span_depth, &host_span,
 						   &sandbox->vfs_time_wall_ns, &sandbox->vfs_time_cpu_ns);
 
-	if (paused != 0) {
-		luaext_timers_resume(sandbox, paused);
-	}
-
-	luaext_timers_host_returned(sandbox);
+	/* Whatever the method left paused reopens, whether it returned or threw. */
+	luaext_timers_crossing_end(sandbox, &crossing);
 
 	if (!EG(exception)) {
 		return LUAEXT_VFS_OK;

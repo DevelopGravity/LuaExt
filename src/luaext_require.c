@@ -552,14 +552,14 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 	/* A resolver is a host crossing like any other, so Limits::$billHostTime
 	 * covers it; the VFS pattern, since no callback boundary follows here. */
 	{
-		uint8_t paused = 0;
+		luaext_host_crossing crossing;
 		luaext_host_span host_span;
 
-		if (!sandbox->policy.limits.bill_host_time) {
-			paused = luaext_timers_pause(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL)
-						 ? (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL)
-						 : (uint8_t)0;
-		}
+		luaext_timers_crossing_begin(
+			sandbox,
+			sandbox->policy.limits.bill_host_time ? (uint8_t)0
+												  : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL),
+			&crossing);
 
 		/*
 		 * Counted with the same breath that times it. The stub documents
@@ -579,11 +579,8 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
 							   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);
 
-		if (paused != 0) {
-			luaext_timers_resume(sandbox, paused);
-		}
-
-		luaext_timers_host_returned(sandbox);
+		/* Whatever the resolver left paused reopens, whether it returned or threw. */
+		luaext_timers_crossing_end(sandbox, &crossing);
 	}
 
 	luaext_host_zval_release(sandbox, &args[0]);

@@ -740,6 +740,7 @@ static int luaext_proxy_new_call(lua_State *L)
 	zend_object *object;
 	zval instance;
 	zend_result init_status;
+	luaext_host_crossing instantiation_crossing;
 
 	/* Retirement withdrew the class number, so a stale alias refuses here. */
 	if (cls == NULL) {
@@ -776,9 +777,9 @@ static int luaext_proxy_new_call(lua_State *L)
 	luaext_proxy_pin(cls);
 	box = luaext_proxy_push_shell(sandbox, L, cls);
 
-	luaext_host_frame_enter(sandbox);
+	luaext_host_frame_enter(sandbox, &instantiation_crossing);
 	init_status = object_init_ex(&instance, cls->ce);
-	luaext_host_frame_leave(sandbox);
+	luaext_host_frame_leave(sandbox, &instantiation_crossing);
 
 	if (init_status == FAILURE) {
 		/* The shell is collected as any garbage and its finaliser gives the

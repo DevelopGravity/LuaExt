@@ -257,7 +257,7 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
 {
 	zval callback_result;
 	zval args[2];
-	uint8_t paused = 0;
+	luaext_host_crossing crossing;
 	luaext_host_span host_span;
 
 	ZVAL_UNDEF(&callback_result);
@@ -273,11 +273,11 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
 	 * Limits::$billHostTime covers it. Resumed here rather than left to a
 	 * boundary sweep, because this path also runs from flush() at teardown,
 	 * where no callback boundary follows. */
-	if (!sandbox->policy.limits.bill_host_time) {
-		paused = luaext_timers_pause(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL)
-					 ? (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL)
-					 : (uint8_t)0;
-	}
+	luaext_timers_crossing_begin(
+		sandbox,
+		sandbox->policy.limits.bill_host_time ? (uint8_t)0
+											  : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL),
+		&crossing);
 
 	luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span);
 
@@ -288,12 +288,9 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
 	luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
 						   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);
 
-	if (paused != 0) {
-		luaext_timers_resume(sandbox, paused);
-	}
-
-	/* With billHostTime nothing paused, so a fork in the callback is noticed here. */
-	luaext_timers_host_returned(sandbox);
+	/* Whatever the callback left paused reopens, whether it returned or threw; with
+	 * billHostTime nothing paused, and a fork in the callback is noticed here. */
+	luaext_timers_crossing_end(sandbox, &crossing);
 
 	sandbox->in_php--;
 

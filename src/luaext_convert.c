@@ -1556,9 +1556,11 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	luaext_convert_settle(&ctx);
 
 	if (!converted) {
-		luaext_host_frame_enter(sandbox);
+		luaext_host_crossing crossing;
+
+		luaext_host_frame_enter(sandbox, &crossing);
 		zval_ptr_dtor(out);
-		luaext_host_frame_leave(sandbox);
+		luaext_host_frame_leave(sandbox, &crossing);
 		array_init(out);
 	}
 

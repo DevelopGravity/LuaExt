@@ -497,12 +497,13 @@ static zend_string *luaext_error_exception_message(luaext_sandbox *sandbox, zend
 	zval holder;
 	zval *message;
 	zend_string *copy = NULL;
+	luaext_host_crossing crossing;
 
 	ZVAL_UNDEF(&holder);
 
 	/* Counted as a host frame as defence: the exception is still pending, so the engine
 	 * does not run a hook here today, but releasing what the read returned may. */
-	luaext_host_frame_enter(sandbox);
+	luaext_host_frame_enter(sandbox, &crossing);
 	message = zend_read_property_ex(scope, exception, ZSTR_KNOWN(ZEND_STR_MESSAGE), true, &holder);
 
 	if (message != NULL && Z_TYPE_P(message) == IS_STRING) {
@@ -510,7 +511,7 @@ static zend_string *luaext_error_exception_message(luaext_sandbox *sandbox, zend
 	}
 
 	zval_ptr_dtor(&holder);
-	luaext_host_frame_leave(sandbox);
+	luaext_host_frame_leave(sandbox, &crossing);
 
 	return copy;
 }
@@ -547,10 +548,11 @@ static size_t luaext_error_retained_cost(luaext_sandbox *sandbox, zend_object *e
 {
 	size_t cost = luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, message_len);
 	zend_object *current = exception;
+	luaext_host_crossing crossing;
 
 	/* Counted as a host frame as defence: the exception is still pending, so the engine
 	 * runs no property hook here today, but releasing a result may run host PHP. */
-	luaext_host_frame_enter(sandbox);
+	luaext_host_frame_enter(sandbox, &crossing);
 
 	for (int link = 0; current != NULL && link <= LUAEXT_ERROR_RETAINED_PREVIOUS_LINKS; link++) {
 		zend_class_entry *scope =
@@ -646,7 +648,7 @@ static size_t luaext_error_retained_cost(luaext_sandbox *sandbox, zend_object *e
 		current = next;
 	}
 
-	luaext_host_frame_leave(sandbox);
+	luaext_host_frame_leave(sandbox, &crossing);
 
 	return cost;
 }

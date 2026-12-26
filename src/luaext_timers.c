@@ -707,6 +707,43 @@ void luaext_timers_php_returned(luaext_sandbox *sandbox)
 	luaext_timers_settle_enforcer(sandbox);
 }
 
+void luaext_timers_crossing_begin(luaext_sandbox *sandbox, uint8_t timers_to_pause,
+								  luaext_host_crossing *crossing)
+{
+	crossing->paused_on_entry = luaext_watchdog_pause_mask(sandbox->slot);
+
+	if (timers_to_pause != 0) {
+		(void)luaext_timers_pause(sandbox, timers_to_pause);
+	}
+}
+
+void luaext_timers_crossing_end(luaext_sandbox *sandbox, const luaext_host_crossing *crossing)
+{
+	uint8_t live = luaext_watchdog_pause_mask(sandbox->slot);
+	uint8_t release = (uint8_t)(live & ~crossing->paused_on_entry);
+	uint8_t restore = (uint8_t)(crossing->paused_on_entry & ~live);
+
+	/*
+	 * What the host code paused, or what this crossing paused for it, reopens.
+	 * Bits that were already paused on the way in are left to whoever paused
+	 * them.
+	 */
+	if (release != 0) {
+		luaext_timers_resume(sandbox, release);
+	}
+
+	/*
+	 * A timer an outer frame had paused and this host code resumed goes back to
+	 * paused: that frame's host code is still running and expects the pause.
+	 */
+	if (restore != 0) {
+		luaext_watchdog_pause(sandbox->slot, restore);
+		luaext_timers_gc_park(sandbox);
+	}
+
+	luaext_timers_host_returned(sandbox);
+}
+
 void luaext_timers_host_returned(luaext_sandbox *sandbox)
 {
 	luaext_watchdog_host_returned(sandbox->slot);

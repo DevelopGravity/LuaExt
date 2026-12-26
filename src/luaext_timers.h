@@ -174,6 +174,33 @@ bool luaext_timers_pause(luaext_sandbox *sandbox, uint8_t mask);
 void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask);
 
 /*
+ * One crossing from Lua into host PHP that the extension brackets itself: a
+ * file system method, a module resolver, an output callback, and the releases
+ * and instantiations below that can run a destructor or an autoloader.
+ *
+ * The host code in between may call pauseTimers() and may call resumeTimers(),
+ * and neither is allowed to change what the caller of the crossing sees once it
+ * returns. begin() records which timers were paused on the way in and pauses
+ * the ones asked for (0 pauses none); end() puts the pause state back exactly
+ * as begin() found it -- it resumes whatever the host left paused and re-pauses
+ * whatever an outer frame had paused and the host resumed -- then lets the
+ * watchdog notice a fork. Crossings nest, and each level restores its own entry
+ * state, so an inner level never resumes what an outer one paused.
+ *
+ * end() must run on every way out of the crossing that does not bail out: a
+ * normal return, a PHP exception, a refused result. A zend_bailout skips it, and
+ * then nothing restores the timers: the request is ending, and the next arm of
+ * the slot clears the pause.
+ */
+typedef struct {
+	uint8_t paused_on_entry;
+} luaext_host_crossing;
+
+void luaext_timers_crossing_begin(luaext_sandbox *sandbox, uint8_t timers_to_pause,
+								  luaext_host_crossing *crossing);
+void luaext_timers_crossing_end(luaext_sandbox *sandbox, const luaext_host_crossing *crossing);
+
+/*
  * Releases a zval the host handed back (a callback's, FileSystem's or resolver's
  * result) while still counting as a host frame. Dropping the last reference runs
  * host PHP -- a destructor -- which can re-enter the sandbox; with no frame open
@@ -183,9 +210,13 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask);
  */
 static inline void luaext_host_zval_release(luaext_sandbox *sandbox, zval *value)
 {
+	luaext_host_crossing crossing;
+
+	luaext_timers_crossing_begin(sandbox, 0, &crossing);
 	sandbox->in_host_service++;
 	zval_ptr_dtor(value);
 	sandbox->in_host_service--;
+	luaext_timers_crossing_end(sandbox, &crossing);
 }
 
 /*
@@ -204,9 +235,13 @@ static inline void luaext_host_exception_clear(luaext_sandbox *sandbox)
 		return;
 	}
 
+	luaext_host_crossing crossing;
+
+	luaext_timers_crossing_begin(sandbox, 0, &crossing);
 	sandbox->in_host_service++;
 	zend_clear_exception();
 	sandbox->in_host_service--;
+	luaext_timers_crossing_end(sandbox, &crossing);
 }
 
 /*
@@ -217,19 +252,25 @@ static inline void luaext_host_exception_clear(luaext_sandbox *sandbox)
  * with no frame open the outer script's finalisers would run in its window
  * (luaext_finalizers_deferred). A NULL sandbox is a no-op. Neither half can
  * longjmp, and a zend_bailout between them strands the count, which only ever
- * defers finalisers further.
+ * defers finalisers further. The crossing carries the pause state across the
+ * pair, so a pauseTimers() in that host code does not outlive it.
  */
-static inline void luaext_host_frame_enter(luaext_sandbox *sandbox)
+static inline void luaext_host_frame_enter(luaext_sandbox *sandbox, luaext_host_crossing *crossing)
 {
+	crossing->paused_on_entry = 0;
+
 	if (sandbox != NULL) {
+		luaext_timers_crossing_begin(sandbox, 0, crossing);
 		sandbox->in_host_service++;
 	}
 }
 
-static inline void luaext_host_frame_leave(luaext_sandbox *sandbox)
+static inline void luaext_host_frame_leave(luaext_sandbox *sandbox,
+										   const luaext_host_crossing *crossing)
 {
 	if (sandbox != NULL) {
 		sandbox->in_host_service--;
+		luaext_timers_crossing_end(sandbox, crossing);
 	}
 }
 
