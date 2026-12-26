@@ -572,9 +572,9 @@ static luaext_sandbox *luaext_entry_gate_sandbox(const zval *self)
 static ZEND_NAMED_FUNCTION(luaext_entry_gate)
 {
 	HashTable *table = luaext_entry_gate_table(EX(func));
-	zif_handler original = table != NULL
-							   ? (zif_handler)zend_hash_find_ptr(table, EX(func)->common.function_name)
-							   : NULL;
+	zif_handler original =
+		table != NULL ? (zif_handler)zend_hash_find_ptr(table, EX(func)->common.function_name)
+					  : NULL;
 	luaext_sandbox *sandbox;
 	bool reentry;
 

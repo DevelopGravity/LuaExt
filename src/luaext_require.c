@@ -555,11 +555,11 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 		luaext_host_crossing crossing;
 		luaext_host_span host_span;
 
-		luaext_timers_crossing_begin(
-			sandbox,
-			sandbox->policy.limits.bill_host_time ? (uint8_t)0
-												  : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL),
-			&crossing);
+		luaext_timers_crossing_begin(sandbox,
+									 sandbox->policy.limits.bill_host_time
+										 ? (uint8_t)0
+										 : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL),
+									 &crossing);
 
 		/*
 		 * Counted with the same breath that times it. The stub documents

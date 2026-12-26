@@ -732,7 +732,8 @@ bool luaext_openlibs_install(luaext_sandbox *sandbox)
 	 */
 	if (!luaext_sandbox_try_push_globals(L)) {
 		zend_throw_exception(luaext_ce_configuration_error,
-							 "Cannot install the standard library: the globals table is missing", 0);
+							 "Cannot install the standard library: the globals table is missing",
+							 0);
 		return false;
 	}
 

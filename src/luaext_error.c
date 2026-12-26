@@ -1357,12 +1357,17 @@ void luaext_error_trace_to_zval(lua_State *L, int index, zval *out)
 		frame_index = lua_gettop(L);
 
 		array_init_size(&php_frame, 6);
-		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_SOURCE, "source", &php_frame, false);
-		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_WHAT, "what", &php_frame, false);
-		luaext_error_copy_long_field(L, frame_index, LUAEXT_TRACE_CURRENT_LINE, "currentLine", &php_frame);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_SOURCE, "source", &php_frame,
+									   false);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_WHAT, "what", &php_frame,
+									   false);
+		luaext_error_copy_long_field(L, frame_index, LUAEXT_TRACE_CURRENT_LINE, "currentLine",
+									 &php_frame);
 		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_NAME, "name", &php_frame, true);
-		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_NAME_WHAT, "nameWhat", &php_frame, false);
-		luaext_error_copy_long_field(L, frame_index, LUAEXT_TRACE_LINE_DEFINED, "lineDefined", &php_frame);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_NAME_WHAT, "nameWhat",
+									   &php_frame, false);
+		luaext_error_copy_long_field(L, frame_index, LUAEXT_TRACE_LINE_DEFINED, "lineDefined",
+									 &php_frame);
 
 		add_next_index_zval(out, &php_frame);
 		lua_pop(L, 1);
@@ -1765,7 +1770,8 @@ ZEND_COLD ZEND_NORETURN void luaext_fatal_reraise(lua_State *L)
 	}
 
 	/* The latch is taken, so this only supplies a marker for the unwind. */
-	luaext_error_raise(L, kind, true, "%s", "the call already hit a limit that scripts may not catch");
+	luaext_error_raise(L, kind, true, "%s",
+					   "the call already hit a limit that scripts may not catch");
 }
 
 void luaext_fatal_clear(luaext_sandbox *sandbox)

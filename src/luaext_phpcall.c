@@ -654,13 +654,14 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * them in one more. Asked again right before the dispatch, since
 		 * converting the arguments uses memory in between.
 		 */
-		bool host_refused =
-			!luaext_alloc_host_headroom(params_bytes + luaext_phpcall_dispatch_demand(target, (uint32_t)argc));
+		bool host_refused = !luaext_alloc_host_headroom(
+			params_bytes + luaext_phpcall_dispatch_demand(target, (uint32_t)argc));
 
 		if (host_refused || !luaext_alloc_charge(sandbox, params_bytes)) {
-			luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-							   "The host callback %s was refused: its %d argument(s) do not fit in %s",
-							   label, argc, luaext_alloc_refusal_name(host_refused));
+			luaext_error_raise(
+				L, LUAEXT_ERR_MEMORY, true,
+				"The host callback %s was refused: its %d argument(s) do not fit in %s", label,
+				argc, luaext_alloc_refusal_name(host_refused));
 		}
 
 		params = (zval *)safe_emalloc((size_t)argc, sizeof(zval), 0);

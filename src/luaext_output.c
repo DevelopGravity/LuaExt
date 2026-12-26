@@ -290,11 +290,11 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
 	 * Limits::$billHostTime covers it. Resumed here rather than left to a
 	 * boundary sweep, because this path also runs from flush() at teardown,
 	 * where no callback boundary follows. */
-	luaext_timers_crossing_begin(
-		sandbox,
-		sandbox->policy.limits.bill_host_time ? (uint8_t)0
-											  : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL),
-		&crossing);
+	luaext_timers_crossing_begin(sandbox,
+								 sandbox->policy.limits.bill_host_time
+									 ? (uint8_t)0
+									 : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL),
+								 &crossing);
 
 	luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span);
 
@@ -352,8 +352,8 @@ static zend_string *luaext_output_detach(luaext_sandbox *sandbox, bool trim)
 static void luaext_output_raise_copy_refused(size_t take)
 {
 	zend_throw_exception_ex(luaext_ce_memory_limit_error, 0,
-							"Handing %zu byte(s) of output to the callback does not fit in %s", take,
-							luaext_alloc_refusal_name(true));
+							"Handing %zu byte(s) of output to the callback does not fit in %s",
+							take, luaext_alloc_refusal_name(true));
 }
 
 /*
