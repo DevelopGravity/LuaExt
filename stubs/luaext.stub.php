@@ -1049,7 +1049,13 @@ final class Sandbox
      */
     public function stats(): SandboxStats {}
 
-    /** Buffered output, left in place. */
+    /**
+     * Buffered output, left in place.
+     *
+     * @throws Exception\MemoryLimitError if PHP's memory_limit cannot take a copy
+     *     of the buffer (takeOutput() hands it over without one), or cannot take
+     *     the chunk of pending output owed to an output callback.
+     */
     public function getOutput(): string {}
 
     /**
@@ -1081,6 +1087,13 @@ final class Sandbox
      *
      * Idempotent, and run automatically when the object is destroyed. Every
      * other method throws once a sandbox is closed.
+     *
+     * In OutputMode::Callback, output still owed to the callback is delivered
+     * first. A flush that a limit stopped mid-script is delivered here in pieces
+     * of at most outputChunkBytes, except that when PHP is too short of memory
+     * to copy the next piece the whole remainder goes in one larger piece. A
+     * callback that throws during this delivery ends it: the exception reaches
+     * the caller of close() and whatever was still owed is dropped.
      */
     public function close(): void {}
 

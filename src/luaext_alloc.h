@@ -41,6 +41,12 @@ bool luaext_alloc_charge(luaext_sandbox *sandbox, size_t bytes);
  * fatal an emalloc past the limit raises. */
 bool luaext_alloc_host_headroom(size_t demand);
 
+/* Names the limit that refused an allocation, for the error that says so: PHP's
+ * memory_limit when `host_refused`, else the sandbox's own memory budget. One
+ * wording for every site, so no refusal blames the wrong limit. The result is a
+ * static string. */
+const char *luaext_alloc_refusal_name(bool host_refused);
+
 /* Release bytes previously charged. Never called with more than is charged. */
 void luaext_alloc_discharge(luaext_sandbox *sandbox, size_t bytes);
 

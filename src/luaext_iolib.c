@@ -21,6 +21,7 @@
 
 #include "luaext_iolib.h"
 
+#include "luaext_alloc.h"
 #include "luaext_error.h"
 #include "luaext_openlibs.h"
 #include "luaext_output.h"
@@ -83,8 +84,8 @@ static int luaext_iolib_write_values(lua_State *L, int first, bool is_stderr)
 			break;
 
 		case LUAEXT_OUTPUT_REFUSED_MEMORY:
-			luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-							   "The sandbox's memory budget cannot hold this output");
+			luaext_error_raise(L, LUAEXT_ERR_MEMORY, true, "The output does not fit in %s",
+							   luaext_alloc_refusal_name(sandbox->out.refused_by_host));
 			break;
 		}
 
@@ -833,8 +834,24 @@ static int luaext_iolib_file_write(lua_State *L)
 			zend_string *grown;
 
 			if (new_len > old_len &&
-				!luaext_vfs_charge_buffer_public(L, sandbox, handle, new_len - old_len)) {
+				!luaext_vfs_charge_buffer_public(L, sandbox, handle, new_len - old_len,
+												 _ZSTR_STRUCT_SIZE(new_len))) {
 				return lua_error(L);
+			}
+
+			/*
+			 * A buffer the host also holds (shared with the backend that
+			 * returned it, or interned) is copied by the realloc whatever the
+			 * length does, so a write that changes nothing in size still
+			 * allocates a whole new block. The growing case asked above, with
+			 * this same block as the demand.
+			 */
+			if (new_len <= old_len &&
+				(ZSTR_IS_INTERNED(handle->buffer) || GC_REFCOUNT(handle->buffer) > 1) &&
+				!luaext_alloc_host_headroom(_ZSTR_STRUCT_SIZE(new_len))) {
+				luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+								   "Copying %zu byte(s) of file data does not fit in %s", new_len,
+								   luaext_alloc_refusal_name(true));
 			}
 
 			grown = zend_string_realloc(handle->buffer, new_len, 0);

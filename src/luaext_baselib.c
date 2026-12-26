@@ -21,6 +21,7 @@
 
 #include "luaext_openlibs.h"
 
+#include "luaext_alloc.h"
 #include "luaext_error.h"
 #include "luaext_output.h"
 
@@ -304,8 +305,8 @@ static int luaext_baselib_print(lua_State *L)
 		break;
 
 	case LUAEXT_OUTPUT_REFUSED_MEMORY:
-		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-						   "The sandbox's memory budget cannot hold this output");
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true, "The output does not fit in %s",
+						   luaext_alloc_refusal_name(sandbox->out.refused_by_host));
 		break;
 	}
 
@@ -423,8 +424,8 @@ static int luaext_baselib_warn(lua_State *L)
 		break;
 
 	case LUAEXT_OUTPUT_REFUSED_MEMORY:
-		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-						   "The sandbox's memory budget cannot hold this output");
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true, "The output does not fit in %s",
+						   luaext_alloc_refusal_name(sandbox->out.refused_by_host));
 		break;
 	}
 

@@ -451,6 +451,10 @@ typedef struct {
 	size_t chunk;
 	bool truncated;
 
+	/* Whether the last refused buffer growth was PHP's memory_limit (true) or
+	 * the sandbox's own budget, so the error names the limit that said no. */
+	bool refused_by_host;
+
 	/*
 	 * Which stream the bytes currently buffered came from. A write on the other
 	 * channel flushes first, so one chunk handed to the host never mixes the

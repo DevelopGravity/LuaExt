@@ -377,9 +377,14 @@ void luaext_vfs_anchor_adopt_pair(lua_State *L, luaext_sandbox *sandbox, zend_st
  * Called by the write path when a buffered handle grows. Raises a fatal Lua
  * error and returns false when the budget is spent -- fatal because a script
  * able to catch it would keep writing.
+ *
+ * `block_bytes` is the size of the ZendMM block the caller is about to
+ * allocate for the grown buffer, or zero when the bytes already exist. It is
+ * checked against PHP's memory_limit before anything is charged.
  */
 bool luaext_vfs_charge_buffer_public(lua_State *L, luaext_sandbox *sandbox,
-									 luaext_vfs_handle *handle, size_t bytes);
+									 luaext_vfs_handle *handle, size_t bytes,
+									 size_t block_bytes);
 
 /*
  * Release what a handle owns, WITHOUT calling the backend.

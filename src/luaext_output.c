@@ -181,7 +181,24 @@ static bool luaext_output_reserve(luaext_sandbox *sandbox, size_t extra)
 		want *= 2;
 	}
 
+	/*
+	 * The buffer is ZendMM memory, so PHP's own memory_limit bounds it as well
+	 * as memoryBytes does -- and an emalloc past it ends the process rather than
+	 * failing. `want` is the whole new block, not the growth: a resize that
+	 * cannot extend in place holds both blocks for a moment. Asked before the
+	 * charge, so a refusal leaves the ledger, the buffer and the bytes already
+	 * in it exactly as they were.
+	 * The copy a flush makes for the callback is asked about where it is made.
+	 */
+	if (!luaext_alloc_host_headroom(_ZSTR_STRUCT_SIZE(want))) {
+		sandbox->out.refused_by_host = true;
+
+		return false;
+	}
+
 	if (!luaext_alloc_charge(sandbox, want - have)) {
+		sandbox->out.refused_by_host = false;
+
 		return false;
 	}
 
@@ -302,6 +319,44 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
 }
 
 /*
+ * Take the buffer out of the sink, with its charge. Ownership of the returned
+ * string passes to the caller, who releases it; the sink is empty afterwards.
+ *
+ * Allocation-free unless `trim` is set. smart_str_extract() trims, and a trim
+ * reallocates: from a huge block to a smaller size class that is an allocation
+ * and a copy, made just when memory is nearly gone. So the string is handed
+ * over as it is -- terminated, its length right, its block larger than the
+ * length -- and only a caller that knows a trim fits asks for one.
+ */
+static zend_string *luaext_output_detach(luaext_sandbox *sandbox, bool trim)
+{
+	luaext_output *out = &sandbox->out;
+	size_t charged = luaext_output_capacity(out);
+	zend_string *detached;
+
+	smart_str_0(&out->buf);
+
+	if (trim && luaext_alloc_host_headroom(_ZSTR_STRUCT_SIZE(smart_str_get_len(&out->buf)))) {
+		smart_str_trim_to_size(&out->buf);
+	}
+
+	detached = out->buf.s;
+	out->buf.s = NULL;
+	out->buf.a = 0;
+	luaext_alloc_discharge(sandbox, charged);
+
+	return detached;
+}
+
+/* The copy the callback is handed does not fit in PHP's memory_limit. */
+static void luaext_output_raise_copy_refused(size_t take)
+{
+	zend_throw_exception_ex(luaext_ce_memory_limit_error, 0,
+							"Handing %zu byte(s) of output to the callback does not fit in %s", take,
+							luaext_alloc_refusal_name(true));
+}
+
+/*
  * Push what the callback is owed.
  *
  * `all` sends everything pending -- the end of a run, or a host asking what
@@ -309,10 +364,31 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
  * makes a streaming host see line-aligned output without waiting for the
  * chunk threshold.
  *
- * Returns false with EG(exception) set when the callback threw. Nothing this
- * function owns survives that return, so the caller may raise.
+ * `stoppable` says whether a pending limit may end the loop between pieces,
+ * leaving the rest owed. It is true for what the SCRIPT causes (the threshold
+ * flush after a write, the flush a channel change forces) and false for what
+ * the HOST asked for (getOutput(), takeOutput(), close(), the teardown sweeps),
+ * which must run to the end.
+ *
+ * `final` is the flush that ends the sandbox's life (close(), the destructor,
+ * request shutdown). Nothing can retry it and nothing may be lost because PHP is
+ * near its limit, so when the next piece does not fit, everything still owed goes
+ * to the callback in one piece, handed over without a copy. That one piece can be
+ * larger than outputChunkBytes.
+ *
+ * Returns false with EG(exception) set when the callback threw, or when PHP's
+ * memory_limit cannot take the copy of the next piece (a MemoryLimitError). A
+ * flush cannot raise into Lua itself, because its callers own things, so a
+ * refusal comes back the way a throwing callback does: the raise in a write,
+ * RETURN_THROWS in getOutput(). The `final` flush is never refused; there only a
+ * throwing callback leaves an exception pending. The copy is asked about before
+ * anything is consumed, so a refusal leaves every pending byte owed and in order;
+ * a later write, getOutput() or close() sends them. When the piece is everything
+ * pending, no copy is needed: the buffer itself is handed over, so only a piece
+ * smaller than the buffer (at most outputChunkBytes) can be refused.
+ * Nothing this function owns survives that return, so the caller may raise.
  */
-static bool luaext_output_flush(luaext_sandbox *sandbox, bool all)
+static bool luaext_output_flush(luaext_sandbox *sandbox, bool all, bool stoppable, bool final)
 {
 	luaext_output *out = &sandbox->out;
 
@@ -342,7 +418,7 @@ static bool luaext_output_flush(luaext_sandbox *sandbox, bool all)
 		 * by the caller's next check. A flush the host asked for (`all`) never
 		 * stops, since it is the run of the rest.
 		 */
-		if (!all && sandbox->in_lua > 0 && !sandbox->co_sweeping) {
+		if (stoppable && sandbox->in_lua > 0 && !sandbox->co_sweeping) {
 			lua_State *state = luaext_exec_state(sandbox);
 
 			if (state != NULL && luaext_interrupt_pending(state)) {
@@ -352,9 +428,13 @@ static bool luaext_output_flush(luaext_sandbox *sandbox, bool all)
 
 		start = ZSTR_VAL(out->buf.s);
 
-		if (all || out->chunk == 0) {
+		if (out->chunk == 0) {
 			/* chunk == 0 is the host asking for no buffering at all. */
 			take = pending;
+		} else if (all) {
+			/* The rest goes, but in pieces the host sized: a callback told to
+			 * expect chunkBytes at most must not get the whole backlog at once. */
+			take = pending < out->chunk ? pending : out->chunk;
 		} else if (pending >= out->chunk) {
 			take = out->chunk;
 		} else {
@@ -372,8 +452,22 @@ static bool luaext_output_flush(luaext_sandbox *sandbox, bool all)
 		 * that can re-enter this sandbox, and a re-entrant write would realloc
 		 * the buffer `start` points into.
 		 */
-		chunk = zend_string_init(start, take, 0);
-		luaext_output_consume(out, take);
+		if ((take == pending || final) && !luaext_alloc_host_headroom(_ZSTR_STRUCT_SIZE(take))) {
+			/*
+			 * A copy of the next piece does not fit, and either that piece is
+			 * everything pending or this is the last flush: hand the whole buffer
+			 * over instead. That needs no memory, and it is the same hand-over
+			 * takeOutput() makes, so the charge goes with it.
+			 */
+			chunk = luaext_output_detach(sandbox, false);
+		} else if (!luaext_alloc_host_headroom(_ZSTR_STRUCT_SIZE(take))) {
+			luaext_output_raise_copy_refused(take);
+
+			return false;
+		} else {
+			chunk = zend_string_init(start, take, 0);
+			luaext_output_consume(out, take);
+		}
 
 		emitted = luaext_output_emit(sandbox, chunk);
 		zend_string_release(chunk);
@@ -383,7 +477,9 @@ static bool luaext_output_flush(luaext_sandbox *sandbox, bool all)
 		}
 	}
 
-	if (all) {
+	/* Only an empty buffer is given back: a flush a limit stopped leaves bytes
+	 * owed, and releasing the buffer would drop them. */
+	if (all && smart_str_get_len(&out->buf) == 0) {
 		luaext_output_release(sandbox);
 	}
 
@@ -527,7 +623,7 @@ void luaext_output_shutdown(luaext_sandbox *sandbox)
 	 * that throws on the way out leaves its exception pending for the host and
 	 * the rest of the teardown carries on regardless.
 	 */
-	(void)luaext_output_flush(sandbox, true);
+	(void)luaext_output_flush(sandbox, true, false, true);
 
 	luaext_output_release(sandbox);
 
@@ -589,12 +685,32 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 	 * stay owed under their own channel.
 	 */
 	if (is_stderr != out->buffered_is_stderr && smart_str_get_len(&out->buf) > 0) {
-		flush_failed = !luaext_output_flush(sandbox, true);
+		flush_failed = !luaext_output_flush(sandbox, true, true, false);
 
-		bool other_channel_pending =
-			smart_str_get_len(&out->buf) > 0 && out->buffered_is_stderr != is_stderr;
+		/* Only a sink with a callback sends anything, so only there do bytes
+		 * left pending mean a failed or stopped flush; Buffer mode keeps both
+		 * channels in one buffer on purpose. */
+		bool other_channel_pending = out->mode == (uint8_t)LUAEXT_OUTPUT_CALLBACK &&
+									 smart_str_get_len(&out->buf) > 0 &&
+									 out->buffered_is_stderr != is_stderr;
 
-		if (flush_failed && other_channel_pending) {
+		/*
+		 * The flush stopped at a pending limit and left the other channel's
+		 * bytes owed. The write that caused it does not go on: the limit is
+		 * raised here, before the new bytes are counted or kept, so they are
+		 * neither lost nor joined to bytes of the other channel -- the script
+		 * never completed this write. (If nothing raises, the bytes fall to the
+		 * "counted but not kept" rule below.)
+		 */
+		if (!flush_failed && other_channel_pending) {
+			lua_State *state = luaext_exec_state(sandbox);
+
+			if (state != NULL && luaext_interrupt_pending(state)) {
+				luaext_raise_interrupt(state);
+			}
+		}
+
+		if (other_channel_pending) {
 			keep_bytes = false;
 			out->truncated = true;
 		}
@@ -660,7 +776,7 @@ luaext_output_status luaext_output_write_channel(luaext_sandbox *sandbox, const 
 	 * overflowed: the bytes accepted before the cap are still the script's
 	 * output and the host is still owed them in order.
 	 */
-	if (flush_failed || !luaext_output_flush(sandbox, false)) {
+	if (flush_failed || !luaext_output_flush(sandbox, false, true, false)) {
 		/* Normally raises the callback's own exception and never returns. The
 		 * cached fcc cannot be refused by the engine, so the exception-free
 		 * arrival here is the coroutine sweep declining to raise -- which
@@ -692,13 +808,11 @@ zend_string *luaext_output_get(luaext_sandbox *sandbox, bool take)
 {
 	luaext_output *out = &sandbox->out;
 	zend_string *result;
-	size_t charged;
-
 	/*
 	 * Everything the callback is owed goes out before the host is told what
 	 * there is, so a host that mixes the two sees one ordering rather than two.
 	 */
-	if (!luaext_output_flush(sandbox, true)) {
+	if (!luaext_output_flush(sandbox, true, false, false)) {
 		/* An exception is pending; the caller turns a NULL into RETURN_THROWS. */
 		return NULL;
 	}
@@ -718,18 +832,29 @@ zend_string *luaext_output_get(luaext_sandbox *sandbox, bool take)
 	}
 
 	if (!take) {
-		return zend_string_init(ZSTR_VAL(out->buf.s), smart_str_get_len(&out->buf), 0);
+		size_t length = smart_str_get_len(&out->buf);
+
+		/*
+		 * A copy of a buffer the script sized, made while the buffer is still
+		 * live. Refused rather than attempted when PHP's memory_limit cannot
+		 * take it, because the engine's answer to an emalloc past the limit is
+		 * to end the process. takeOutput() hands the buffer over without a copy.
+		 */
+		if (!luaext_alloc_host_headroom(_ZSTR_STRUCT_SIZE(length))) {
+			zend_throw_exception_ex(luaext_ce_memory_limit_error, 0,
+									"Copying %zu byte(s) of output does not fit in PHP's "
+									"memory_limit; takeOutput() hands them over without a copy",
+									length);
+
+			return NULL;
+		}
+
+		return zend_string_init(ZSTR_VAL(out->buf.s), length, 0);
 	}
 
-	charged = luaext_output_capacity(out);
-
-	smart_str_0(&out->buf);
-	result = smart_str_extract(&out->buf);
-
-	/* smart_str_extract() hands the string over and clears the pointer, but
-	 * leaves the recorded capacity behind. */
-	out->buf.a = 0;
-	luaext_alloc_discharge(sandbox, charged);
+	/* Trimmed only when a trim fits: the host may be taking the output because
+	 * memory is short, and the extra capacity is released with the string. */
+	result = luaext_output_detach(sandbox, true);
 
 	/*
 	 * The BUDGET goes with the bytes, so a host that drains in a loop gives

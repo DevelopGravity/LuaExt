@@ -218,6 +218,11 @@ static bool luaext_alloc_host_fits(size_t limit, size_t demand)
 	return used < limit && limit - used > demand && limit - used - demand >= chunk_margin;
 }
 
+const char *luaext_alloc_refusal_name(bool host_refused)
+{
+	return host_refused ? "PHP's memory_limit" : "the sandbox's memory budget";
+}
+
 bool luaext_alloc_host_headroom(size_t demand)
 {
 	zend_long limit = PG(memory_limit);

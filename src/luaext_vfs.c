@@ -525,6 +525,17 @@ static luaext_vfs_string_ud *luaext_vfs_push_box(lua_State *L, luaext_sandbox *s
 }
 
 /*
+ * Charge `size` bytes for a ZendMM block about to be allocated, after asking
+ * whether PHP's memory_limit can take it: an emalloc past that limit ends the
+ * process instead of failing. The check comes first so a refusal charges
+ * nothing.
+ */
+static bool luaext_vfs_charge_host_copy(luaext_sandbox *sandbox, size_t size)
+{
+	return luaext_alloc_host_headroom(size) && luaext_alloc_charge(sandbox, size);
+}
+
+/*
  * Try to bill `size` bytes of host memory to the sandbox's ledger for an EMPTY
  * box, recording it on the box; false when it does not fit. Lua's collector
  * sees only the ~40 byte userdata, so without this a script that writes in a
@@ -546,8 +557,9 @@ static luaext_vfs_string_ud *luaext_vfs_push_box(lua_State *L, luaext_sandbox *s
 static bool luaext_vfs_try_charge_box(lua_State *L, luaext_sandbox *sandbox,
 									  luaext_vfs_string_ud *box, size_t size, bool may_collect)
 {
-	if (luaext_alloc_charge(sandbox, size) ||
-		(may_collect && lua_gc(L, LUA_GCCOLLECT) >= 0 && luaext_alloc_charge(sandbox, size))) {
+	if (luaext_vfs_charge_host_copy(sandbox, size) ||
+		(may_collect && lua_gc(L, LUA_GCCOLLECT) >= 0 &&
+		 luaext_vfs_charge_host_copy(sandbox, size))) {
 		box->charged = size;
 		return true;
 	}
@@ -557,10 +569,9 @@ static bool luaext_vfs_try_charge_box(lua_State *L, luaext_sandbox *sandbox,
 
 static ZEND_NORETURN void luaext_vfs_raise_charge_refused(lua_State *L, size_t size)
 {
-	luaext_error_raise(
-		L, LUAEXT_ERR_MEMORY, true,
-		"Holding %zu more byte(s) for the filesystem does not fit in the sandbox's memory budget",
-		size);
+	luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+					   "Holding %zu more byte(s) for the filesystem does not fit in %s", size,
+					   luaext_alloc_refusal_name(!luaext_alloc_host_headroom(size)));
 }
 
 zend_string *luaext_vfs_anchor_string(lua_State *L, luaext_sandbox *sandbox, const char *data,
@@ -606,7 +617,7 @@ void luaext_vfs_anchor_make_room(lua_State *L, luaext_sandbox *sandbox, size_t l
 
 	/* A charge that fits is given straight back: this only asks whether a
 	 * collection is needed. Nothing runs host code between here and the fill. */
-	if (luaext_alloc_charge(sandbox, size)) {
+	if (luaext_vfs_charge_host_copy(sandbox, size)) {
 		luaext_alloc_discharge(sandbox, size);
 		return;
 	}
@@ -985,7 +996,7 @@ static void luaext_vfs_push_handles(lua_State *L)
  * refused charge would hand both ledgers bytes never taken.
  */
 bool luaext_vfs_charge_buffer_public(lua_State *L, luaext_sandbox *sandbox,
-									 luaext_vfs_handle *handle, size_t bytes)
+									 luaext_vfs_handle *handle, size_t bytes, size_t block_bytes)
 {
 	size_t cap = sandbox->policy.vfs_quota.max_total_bytes;
 
@@ -997,11 +1008,19 @@ bool luaext_vfs_charge_buffer_public(lua_State *L, luaext_sandbox *sandbox,
 		return false;
 	}
 
-	if (!luaext_alloc_charge(sandbox, bytes)) {
+	/*
+	 * `block_bytes` is the ZendMM block the caller allocates next -- the whole
+	 * grown buffer, since a resize holds old and new together for a moment --
+	 * and zero when the bytes already exist (a read shares the host's string).
+	 * Asked before the charge, so a refusal leaves both ledgers and the buffer
+	 * untouched.
+	 */
+	if ((block_bytes != 0 && !luaext_alloc_host_headroom(block_bytes)) ||
+		!luaext_alloc_charge(sandbox, bytes)) {
 		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-						   "Buffering %zu more byte(s) of file data does not fit in the "
-						   "sandbox's memory budget",
-						   bytes);
+						   "Buffering %zu more byte(s) of file data does not fit in %s", bytes,
+						   luaext_alloc_refusal_name(block_bytes != 0 &&
+													 !luaext_alloc_host_headroom(block_bytes)));
 		return false;
 	}
 
@@ -1674,7 +1693,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 		handle->buffer = zend_string_copy(Z_STR(result));
 		luaext_host_zval_release(sandbox, &result);
 
-		if (!luaext_vfs_charge_buffer_public(L, sandbox, handle, ZSTR_LEN(handle->buffer))) {
+		if (!luaext_vfs_charge_buffer_public(L, sandbox, handle, ZSTR_LEN(handle->buffer), 0)) {
 			luaext_vfs_handle_release(sandbox, handle);
 			luaext_vfs_handle_forget(L, -1);
 			return false;

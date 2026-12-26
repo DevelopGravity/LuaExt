@@ -225,6 +225,7 @@ typedef enum {
 	LUAEXT_PHPCALL_ARGS_OK,
 	LUAEXT_PHPCALL_ARGS_MISMATCH,  /* message formatted; raise after cleanup */
 	LUAEXT_PHPCALL_ARGS_EXCEPTION, /* defensive: exception already pending; never produced here */
+	LUAEXT_PHPCALL_ARGS_NO_MEMORY, /* PHP's memory_limit cannot take the dispatch; raise after cleanup */
 } luaext_phpcall_args_verdict;
 
 /*
@@ -535,6 +536,35 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 }
 
 /*
+ * What the engine allocates to make the call itself, beyond the argument array
+ * the boundary already holds: the VM stack frame the arguments are copied into
+ * (which also holds the callee's variables and temporaries), and, for a
+ * variadic callee or a __call trampoline, the packed array the surplus
+ * arguments are collected into, rounded up to a power of two with a minimum of
+ * eight slots. All of it is ZendMM memory sized by how many arguments the script
+ * passed, and an emalloc past memory_limit ends the process instead of failing.
+ */
+static size_t luaext_phpcall_dispatch_demand(const luaext_phpcall_target *target, uint32_t argc)
+{
+	zend_function *fn = target->fcc != NULL ? target->fcc->function_handler : target->fn;
+	size_t demand = (size_t)zend_vm_calc_used_stack(argc, fn);
+
+	if ((fn->common.fn_flags & (ZEND_ACC_VARIADIC | ZEND_ACC_CALL_VIA_TRAMPOLINE)) != 0) {
+		size_t slots = 8;
+
+		while (slots < argc) {
+			slots *= 2;
+		}
+
+		/* The slots plus the hash header; the engine's own page-size rounding
+		 * of a frame is covered by the headroom's chunk of reserve. */
+		demand += slots * sizeof(zval) + 64;
+	}
+
+	return demand;
+}
+
+/*
  * The boundary core every host call goes through — registered callables via
  * the closure below it, proxy dispatch (methods, statics, operators)
  * directly. Exactly one of target->fcc / target->fn is set.
@@ -618,11 +648,19 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	if (argc > 0) {
 		params_bytes = (size_t)argc * sizeof(zval);
 
-		if (!luaext_alloc_charge(sandbox, params_bytes)) {
+		/*
+		 * Asked for the whole call, not just the array: the engine copies the
+		 * arguments to a frame as large again and a variadic callee collects
+		 * them in one more. Asked again right before the dispatch, since
+		 * converting the arguments uses memory in between.
+		 */
+		bool host_refused =
+			!luaext_alloc_host_headroom(params_bytes + luaext_phpcall_dispatch_demand(target, (uint32_t)argc));
+
+		if (host_refused || !luaext_alloc_charge(sandbox, params_bytes)) {
 			luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-							   "The host callback %s was refused: its %d argument(s) do not fit in "
-							   "the sandbox's memory budget",
-							   label, argc);
+							   "The host callback %s was refused: its %d argument(s) do not fit in %s",
+							   label, argc, luaext_alloc_refusal_name(host_refused));
 		}
 
 		params = (zval *)safe_emalloc((size_t)argc, sizeof(zval), 0);
@@ -701,6 +739,17 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 */
 		if (verdict == LUAEXT_PHPCALL_ARGS_OK && EG(exception) != NULL) {
 			verdict = LUAEXT_PHPCALL_ARGS_EXCEPTION;
+		}
+
+		/*
+		 * The last look before the engine allocates the frame: converting the
+		 * arguments took memory the first check could not know about, and the
+		 * array is already held, so only the frame and the collected arguments
+		 * are asked for here.
+		 */
+		if (verdict == LUAEXT_PHPCALL_ARGS_OK && argc > 0 &&
+			!luaext_alloc_host_headroom(luaext_phpcall_dispatch_demand(target, (uint32_t)argc))) {
+			verdict = LUAEXT_PHPCALL_ARGS_NO_MEMORY;
 		}
 
 		/*
@@ -930,6 +979,12 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * Does not return.
 		 */
 		luaext_error_raise_from_exception(L);
+	}
+
+	if (verdict == LUAEXT_PHPCALL_ARGS_NO_MEMORY) {
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+						   "The host callback %s was refused: its %d argument(s) do not fit in %s",
+						   label, argc, luaext_alloc_refusal_name(true));
 	}
 
 	/* After the exception routing on purpose: a real exception outranks the gate's message. */
