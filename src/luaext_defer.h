@@ -86,4 +86,31 @@ void luaext_defer_shutdown(luaext_sandbox *sandbox);
  */
 void luaext_defer_discard(luaext_sandbox *sandbox);
 
+/*
+ * The ledger of host resources a userdata stands for (see luaext_owned in
+ * luaext_types.h).
+ *
+ * luaext_owned_add() lists `payload`, which the caller allocated persistently
+ * and which `release` will free. It cannot fail: the persistent allocator ends
+ * the process on true exhaustion. `charged` is what the caller already billed to
+ * the sandbox's memory ledger for the entry and everything it owns, taken with
+ * luaext_owned_cost() BEFORE the payload was allocated (a refusal can still
+ * raise there); the release gives exactly that back.
+ *
+ * luaext_owned_cost() is the size of an entry plus `payload_bytes`.
+ *
+ * luaext_owned_release() unlinks `node`, calls its release function and frees
+ * it. The caller clears the box's `node` first, so a second finaliser finds
+ * nothing.
+ *
+ * luaext_owned_release_all() releases every entry still listed, each unlinked
+ * before its release runs so a destructor that re-enters cannot meet it twice.
+ * With `run_host_code` false it runs no PHP code (the bailout path).
+ */
+luaext_owned *luaext_owned_add(luaext_sandbox *sandbox, void *payload,
+							   luaext_owned_release_fn release, size_t charged);
+size_t luaext_owned_cost(size_t payload_bytes);
+void luaext_owned_release(luaext_sandbox *sandbox, luaext_owned *node, bool run_host_code);
+void luaext_owned_release_all(luaext_sandbox *sandbox, bool run_host_code);
+
 #endif /* LUAEXT_DEFER_H */

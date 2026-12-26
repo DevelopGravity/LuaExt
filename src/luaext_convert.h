@@ -100,4 +100,7 @@ void luaext_convert_ref_push(luaext_sandbox *sandbox, lua_State *L, int ref);
 /* Return a slot to the freelist. Safe to call with -1. */
 void luaext_convert_ref_release(luaext_sandbox *sandbox, lua_State *L, int ref);
 
+/* Free the freelist of released slots. Close only, after nothing can release another. */
+void luaext_convert_refs_shutdown(luaext_sandbox *sandbox);
+
 #endif /* LUAEXT_CONVERT_H */

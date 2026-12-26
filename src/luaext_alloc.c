@@ -391,6 +391,25 @@ bool luaext_alloc_charge(luaext_sandbox *sandbox, size_t bytes)
 	return true;
 }
 
+void luaext_alloc_charge_over(luaext_sandbox *sandbox, size_t bytes)
+{
+	luaext_alloc *alloc = &sandbox->alloc;
+	size_t live;
+
+	if (bytes == 0) {
+		return;
+	}
+
+	alloc->charged += bytes;
+	live = alloc->usage + alloc->charged;
+
+	if (live > alloc->peak) {
+		alloc->peak = live;
+	}
+
+	luaext_alloc_tune_gc(sandbox);
+}
+
 void luaext_alloc_discharge(luaext_sandbox *sandbox, size_t bytes)
 {
 	luaext_alloc *alloc = &sandbox->alloc;

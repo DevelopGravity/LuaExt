@@ -88,49 +88,90 @@ typedef struct {
 } luaext_phpcall_ud;
 
 /*
- * Release what the storage owns outside the Lua heap.
- *
- * Runs from the collector and from lua_close(). Releasing the fcc can drop the
- * last reference to the bound object and therefore run a PHP destructor; see
- * the note on re-entrancy in luaext_phpcall_metatable().
+ * What the closure's userdata holds: a box naming an entry on the sandbox's
+ * ledger (luaext_owned in luaext_types.h), whose payload is the storage above.
+ * The storage lives in persistent memory the sandbox owns, so a script that
+ * strips the metatable's __gc cannot make it outlive the sandbox: whatever the
+ * finaliser never reached is released at close.
  */
-static int luaext_phpcall_release(lua_State *L)
-{
-	luaext_phpcall_ud *slot = (luaext_phpcall_ud *)lua_touserdata(L, 1);
+#define LUAEXT_PHPCALL_BOX_MAGIC 0x4C584362u /* "LXCb" */
 
-	/* Size before magic, as everywhere else a finaliser reads a payload: the
-	 * metatable a value wears at collection time is not proof of its shape,
-	 * and a light userdata (rawlen 0) or a smaller foreign one must never be
-	 * read past its end. */
-	if (slot == NULL || lua_rawlen(L, 1) != sizeof(luaext_phpcall_ud) ||
-		slot->magic != LUAEXT_PHPCALL_MAGIC) {
-		return 0;
+/*
+ * The storage behind the box at `index` (a stack index or an upvalue index), or
+ * NULL for anything else. A finaliser can be handed any value under
+ * debugMutate, so the type, the size, the box magic and the owning sandbox are
+ * proved before the entry is followed, and the storage's own magic before it is
+ * read.
+ */
+static luaext_phpcall_ud *luaext_phpcall_storage(lua_State *L, int index)
+{
+	const luaext_owned_box *box;
+	luaext_phpcall_ud *slot;
+
+	if (lua_type(L, index) != LUA_TUSERDATA || lua_rawlen(L, index) != sizeof(luaext_owned_box)) {
+		return NULL;
 	}
 
-	/* A finalised closure is no longer one of ours, even if it is resurrected. */
+	box = (const luaext_owned_box *)lua_touserdata(L, index);
+
+	if (box == NULL || box->magic != LUAEXT_PHPCALL_BOX_MAGIC || box->sandbox == NULL ||
+		box->sandbox != LUAEXT_SB(L) || box->node == NULL) {
+		return NULL;
+	}
+
+	slot = (luaext_phpcall_ud *)box->node->payload;
+
+	if (slot == NULL || slot->magic != LUAEXT_PHPCALL_MAGIC) {
+		return NULL;
+	}
+
+	return slot;
+}
+
+/*
+ * The ledger's release for the storage: what it owns, then the storage.
+ *
+ * Releasing the fcc can drop the last reference to the bound object and
+ * therefore run a PHP destructor; see the note on re-entrancy in
+ * luaext_phpcall_metatable().
+ */
+static void luaext_phpcall_release_entry(luaext_sandbox *sandbox, void *payload, bool run_host_code)
+{
+	luaext_phpcall_ud *slot = (luaext_phpcall_ud *)payload;
+
+	/* A released storage is no longer one of ours. */
 	slot->magic = 0;
 
-	if (ZEND_FCC_INITIALIZED(slot->fcc)) {
+	if (run_host_code && ZEND_FCC_INITIALIZED(slot->fcc)) {
 		/*
 		 * Handed to the deferred queue rather than released here. Releasing can
 		 * drop the last reference to the bound object and run its __destruct,
-		 * which is arbitrary host code, and this frame is inside the collector
-		 * of the state that code is free to call back into. See luaext_defer.h.
-		 * With no sandbox left to drain a queue, release directly and accept
-		 * the narrow window -- leaking the reference would be worse.
+		 * which is arbitrary host code, and this frame may be inside the
+		 * collector of the state that code is free to call back into. See
+		 * luaext_defer.h. The queue is drained after this by whoever called.
+		 * (With no host code allowed, a bailout is unwinding: the references
+		 * are request memory the engine reclaims.)
 		 */
-		luaext_sandbox *sandbox = LUAEXT_SB(L);
-
-		if (sandbox != NULL) {
-			luaext_defer_fcc(sandbox, &slot->fcc);
-		} else {
-			zend_fcc_dtor(&slot->fcc);
-		}
+		luaext_defer_fcc(sandbox, &slot->fcc);
 	}
 
 	if (slot->name != NULL) {
 		zend_string_release(slot->name);
 		slot->name = NULL;
+	}
+
+	pefree(slot, 1);
+}
+
+/* __gc: release the entry once, whoever asks first. */
+static int luaext_phpcall_release(lua_State *L)
+{
+	if (luaext_phpcall_storage(L, 1) != NULL) {
+		luaext_owned_box *box = (luaext_owned_box *)lua_touserdata(L, 1);
+		luaext_owned *node = box->node;
+
+		box->node = NULL;
+		luaext_owned_release(LUAEXT_SB(L), node, true);
 	}
 
 	return 0;
@@ -1043,15 +1084,26 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	return 1;
 }
 
-/* The C closure every registered callable is reached through. */
+/*
+ * The C closure every registered callable is reached through.
+ *
+ * THE STORAGE IS ONLY TO BE READ BEFORE THE DISPATCH. A script that replaced the
+ * metatable's __gc with a Lua function of its own can finalise this closure's box
+ * while the callback runs (a finaliser it keeps the closure in, called by hand),
+ * and that releases the storage the pointer below names: the fcc is handed to the
+ * deferred queue, which cannot drain while Lua runs, but the name and the storage
+ * itself are freed. So everything the closure needs (the fcc, the label) is taken
+ * from the storage first, and nothing reads `slot`, `target.fcc` or the label
+ * once the arguments are released.
+ */
 static int luaext_phpcall_invoke(lua_State *L)
 {
-	luaext_phpcall_ud *slot = (luaext_phpcall_ud *)lua_touserdata(L, lua_upvalueindex(1));
+	luaext_phpcall_ud *slot = luaext_phpcall_storage(L, lua_upvalueindex(1));
 	luaext_phpcall_target target = {0};
 
 	/* Only read out of the storage once the storage has been vouched for: a
 	 * userdata that is not ours has no name field to read. */
-	if (slot == NULL || slot->magic != LUAEXT_PHPCALL_MAGIC || !ZEND_FCC_INITIALIZED(slot->fcc)) {
+	if (slot == NULL || !ZEND_FCC_INITIALIZED(slot->fcc)) {
 		luaext_error_raise(L, LUAEXT_ERR_ABORT, true,
 						   "A host callback was invoked after its storage was released");
 	}
@@ -1090,25 +1142,42 @@ static int luaext_phpcall_build_closure(lua_State *L)
 {
 	luaext_phpcall_build *build;
 	luaext_phpcall_ud *slot;
+	luaext_owned_box *box;
+	size_t charged;
 
 	LUAEXT_INTERNAL_ONLY(L, 1);
 	build = (luaext_phpcall_build *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 	luaL_checkstack(L, LUAEXT_PHPCALL_SLOTS, "luaext: no stack to build a host callback");
 
-	slot = (luaext_phpcall_ud *)lua_newuserdatauv(L, sizeof(*slot), 0);
+	box = (luaext_owned_box *)lua_newuserdatauv(L, sizeof(*box), 0);
+	box->magic = LUAEXT_PHPCALL_BOX_MAGIC;
+	box->node = NULL;
+	box->sandbox = LUAEXT_SB(L);
 
-	memset(slot, 0, sizeof(*slot));
-	slot->magic = LUAEXT_PHPCALL_MAGIC;
-	slot->fcc = empty_fcall_info_cache;
-
-	/*
-	 * __gc is armed before the storage owns anything. A raise from any step
-	 * below then still leaves a userdata the collector will finalise, rather
-	 * than one holding references nothing will ever release.
-	 */
+	/* The metatable before the storage exists: a raise here leaves a box that
+	 * names nothing, whose finaliser does nothing. */
 	luaext_phpcall_metatable(L);
 	lua_setmetatable(L, -2);
+
+	/* Billed before anything is allocated, where a refusal can still raise: the
+	 * entry, the storage and the name. Given back when the entry is released. */
+	charged = luaext_owned_cost(sizeof(*slot) + (build->name != NULL && build->name_len > 0
+													 ? _ZSTR_STRUCT_SIZE(build->name_len)
+													 : 0));
+
+	if (!luaext_alloc_charge(box->sandbox, charged)) {
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+						   "A host callback does not fit in the sandbox's memory budget");
+	}
+
+	/* From here nothing can raise until the closure is made: the storage is
+	 * persistent and listed on the sandbox, which releases it at close however
+	 * the box ends. */
+	slot = (luaext_phpcall_ud *)pecalloc(1, sizeof(*slot), 1);
+	slot->magic = LUAEXT_PHPCALL_MAGIC;
+	slot->fcc = empty_fcall_info_cache;
+	box->node = luaext_owned_add(box->sandbox, slot, luaext_phpcall_release_entry, charged);
 
 	zend_fcc_dup(&slot->fcc, &build->fcc);
 

@@ -150,19 +150,92 @@ static void luaext_error_release_payload(luaext_sandbox *sandbox, luaext_error_u
 	error->retained_bytes = 0;
 }
 
-static int luaext_error_gc(lua_State *L)
-{
-	luaext_error_ud *error = (luaext_error_ud *)lua_touserdata(L, 1);
+/*
+ * The box's own magic. The payload (luaext_error_ud) is not in the userdata but
+ * on the sandbox's ledger, so a script that strips this metatable's __gc cannot
+ * make it outlive the sandbox. See luaext_owned in luaext_types.h.
+ */
+#define LUAEXT_ERROR_BOX_MAGIC 0x4C584562u /* "LXEb" */
 
-	/* Size before magic, as in luaext_error_is_ours(): a __gc fires through
-	 * whatever metatable the value wears at collection time, and a smaller
-	 * foreign userdata must never be read past its end. */
-	if (error == NULL || lua_rawlen(L, 1) != sizeof(luaext_error_ud) ||
-		error->magic != LUAEXT_ERROR_MAGIC) {
-		return 0;
+/*
+ * The box is padded to the size the payload used to take inside the userdata:
+ * while the box lives the Lua heap bills the payload struct, and the ledger
+ * entry and a message it carries are billed to the sandbox when it is listed
+ * (see luaext_error_push). The padding also keeps the heap's allocation pattern
+ * what it always was, which the collector pacing the error paths are steered
+ * against depends on.
+ */
+#define LUAEXT_ERROR_BOX_SIZE                                                                      \
+	(sizeof(luaext_error_ud) > sizeof(luaext_owned_box) ? sizeof(luaext_error_ud)                  \
+														: sizeof(luaext_owned_box))
+
+/*
+ * The payload behind the error box at `index`, or NULL for anything else. Under
+ * debugMutate a finaliser or metamethod can be handed ANY value, so the type,
+ * the size, the box magic and the owning sandbox are proved, in that order,
+ * before the entry is followed, and the payload's own magic before it is read.
+ * The metatable is not consulted: luaext_error_is_ours() adds that proof.
+ */
+static luaext_error_ud *luaext_error_payload(lua_State *L, int index)
+{
+	const luaext_owned_box *box;
+	luaext_error_ud *error;
+
+	if (lua_type(L, index) != LUA_TUSERDATA || lua_rawlen(L, index) != LUAEXT_ERROR_BOX_SIZE) {
+		return NULL;
 	}
 
-	luaext_error_release_payload(LUAEXT_SB(L), error);
+	box = (const luaext_owned_box *)lua_touserdata(L, index);
+
+	if (box == NULL || box->magic != LUAEXT_ERROR_BOX_MAGIC || box->sandbox == NULL ||
+		box->sandbox != LUAEXT_SB(L) || box->node == NULL) {
+		return NULL;
+	}
+
+	error = (luaext_error_ud *)box->node->payload;
+
+	if (error == NULL || error->magic != LUAEXT_ERROR_MAGIC) {
+		return NULL;
+	}
+
+	return error;
+}
+
+/* The ledger's release for an error payload: what it owns, then the payload. */
+static void luaext_error_release_entry(luaext_sandbox *sandbox, void *payload, bool run_host_code)
+{
+	luaext_error_ud *error = (luaext_error_ud *)payload;
+
+	if (run_host_code) {
+		luaext_error_release_payload(sandbox, error);
+	} else {
+		/* A bailout is unwinding: no host code may run. The retained exception
+		 * is request memory the engine reclaims; only persistent memory is ours. */
+		if (error->message != NULL) {
+			zend_string_release(error->message);
+		}
+
+		ZVAL_UNDEF(&error->php_exception);
+	}
+
+	pefree(error, 1);
+}
+
+/* Release the entry of the box at `index` once, whoever asks first. */
+static void luaext_error_settle(luaext_sandbox *sandbox, lua_State *L, int index)
+{
+	luaext_owned_box *box = (luaext_owned_box *)lua_touserdata(L, index);
+	luaext_owned *node = box->node;
+
+	box->node = NULL;
+	luaext_owned_release(sandbox, node, true);
+}
+
+static int luaext_error_gc(lua_State *L)
+{
+	if (luaext_error_payload(L, 1) != NULL) {
+		luaext_error_settle(LUAEXT_SB(L), L, 1);
+	}
 
 	return 0;
 }
@@ -173,7 +246,7 @@ void luaext_error_strip(luaext_sandbox *sandbox, lua_State *L, int index)
 		return;
 	}
 
-	luaext_error_release_payload(sandbox, (luaext_error_ud *)lua_touserdata(L, index));
+	luaext_error_settle(sandbox, L, index);
 }
 
 /*
@@ -184,13 +257,12 @@ void luaext_error_strip(luaext_sandbox *sandbox, lua_State *L, int index)
  */
 static int luaext_error_tostring(lua_State *L)
 {
-	const luaext_error_ud *error = (const luaext_error_ud *)lua_touserdata(L, 1);
+	const luaext_error_ud *error = luaext_error_payload(L, 1);
 
 	/* Under debugMutate this metamethod can be handed any value, a light
-	 * userdata (whose "pointer" is an address) included: only a full userdata
-	 * of exactly this struct's size is read, and only then its magic. */
-	if (lua_type(L, 1) != LUA_TUSERDATA || lua_rawlen(L, 1) != sizeof(luaext_error_ud) ||
-		error->magic != LUAEXT_ERROR_MAGIC || error->message == NULL) {
+	 * userdata (whose "pointer" is an address) included: only a box that
+	 * names a live payload is read. */
+	if (error == NULL || error->message == NULL) {
 		lua_pushliteral(L, "luaext error");
 		return 1;
 	}
@@ -301,6 +373,8 @@ static luaext_error_ud *luaext_error_push(lua_State *L, luaext_err_kind kind, bo
 										  const char *message, size_t message_len)
 {
 	luaext_error_ud *error;
+	luaext_owned_box *box;
+	size_t charged;
 
 	/*
 	 * Only a bounded prefix of the text becomes the script-visible message,
@@ -324,7 +398,7 @@ static luaext_error_ud *luaext_error_push(lua_State *L, luaext_err_kind kind, bo
 
 	/*
 	 * A plain string once the state is closing, because a userdata built here
-	 * would leak.
+	 * would never be finalised.
 	 *
 	 * lua_close() sets GCSTPCLS for its whole run, and luaC_checkfinalizer()
 	 * returns early when that bit is set -- so an object created inside a
@@ -343,7 +417,7 @@ static luaext_error_ud *luaext_error_push(lua_State *L, luaext_err_kind kind, bo
 	{
 		const luaext_sandbox *owner = LUAEXT_SB(L);
 
-		if (owner != NULL && owner->closed) {
+		if (owner == NULL || owner->closed) {
 			lua_pushlstring(L, message, message_len);
 			return NULL;
 		}
@@ -357,17 +431,42 @@ static luaext_error_ud *luaext_error_push(lua_State *L, luaext_err_kind kind, bo
 		return NULL;
 	}
 
-	error = (luaext_error_ud *)lua_newuserdatauv(L, sizeof(*error), 1);
+	/*
+	 * The box first, empty, then its metatable, then the entry: a refused
+	 * allocation or a collector step in between leaves a box that names nothing,
+	 * whose finaliser does nothing. The payload is persistent and listed on the
+	 * sandbox, so what it owns is released at close even if this metatable's
+	 * __gc is stripped. What the entry and the payload weigh is billed to the
+	 * sandbox's memory ledger when it is listed and given back when it is
+	 * released, so a script that keeps errors pays for them. The bill may take the
+	 * ledger over the limit: an error must reach the script or the host whatever
+	 * the budget says, and the next ordinary allocation meets the limit.
+	 */
+	box = (luaext_owned_box *)lua_newuserdatauv(L, LUAEXT_ERROR_BOX_SIZE, 1);
+	box->magic = LUAEXT_ERROR_BOX_MAGIC;
+	box->node = NULL;
+	box->sandbox = LUAEXT_SB(L);
 
-	memset(error, 0, sizeof(*error));
+	lua_pushvalue(L, -2);
+	lua_setmetatable(L, -2);
+
+	/*
+	 * Nothing from here to the listing can raise or run Lua. The entry is billed
+	 * to the sandbox's memory ledger and given back when it is released; it may
+	 * take the ledger over the limit, because an error has to reach the script or
+	 * the host whatever the budget says. The payload struct is billed by the Lua
+	 * heap through the box's padding while the box lives, and what the host
+	 * retains (the exception, its message) by the retention charge below.
+	 */
+	charged = luaext_owned_cost(0);
+	luaext_alloc_charge_over(box->sandbox, charged);
+
+	error = (luaext_error_ud *)pecalloc(1, sizeof(*error), 1);
 	error->magic = LUAEXT_ERROR_MAGIC;
 	error->kind = (uint8_t)kind;
 	error->fatal = fatal;
 	ZVAL_UNDEF(&error->php_exception);
-
-	/* Arm __gc before anything the finaliser must release is stored. */
-	lua_pushvalue(L, -2);
-	lua_setmetatable(L, -2);
+	box->node = luaext_owned_add(box->sandbox, error, luaext_error_release_entry, charged);
 
 	/*
 	 * Persistent rather than request-allocated: __gc can run from lua_close()
@@ -435,7 +534,7 @@ static bool luaext_fatal_latch_top(lua_State *L)
 		return false;
 	}
 
-	error = (const luaext_error_ud *)lua_touserdata(L, -1);
+	error = luaext_error_payload(L, -1);
 
 	sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
 	sandbox->fatal.error.kind = error->kind;
@@ -1012,25 +1111,11 @@ ZEND_COLD ZEND_NORETURN void luaext_raise_string_too_long(lua_State *L, size_t l
 
 bool luaext_error_is_ours(lua_State *L, int index)
 {
-	const luaext_error_ud *error;
 	bool ours;
 
-	/* Full userdata only: a light userdata is a bare pointer with no metatable. */
-	if (lua_type(L, index) != LUA_TUSERDATA) {
-		return false;
-	}
-
-	/*
-	 * Checked before the magic word is read, so that a smaller userdata
-	 * belonging to some other extension is never read past its end.
-	 */
-	if (lua_rawlen(L, index) != sizeof(luaext_error_ud)) {
-		return false;
-	}
-
-	error = (const luaext_error_ud *)lua_touserdata(L, index);
-
-	if (error == NULL || error->magic != LUAEXT_ERROR_MAGIC) {
+	/* Full userdata, size, box magic, sandbox and a live payload, before the
+	 * metatable is even looked at. */
+	if (luaext_error_payload(L, index) == NULL) {
 		return false;
 	}
 
@@ -1062,7 +1147,7 @@ bool luaext_error_is_fatal(lua_State *L, int index)
 		return false;
 	}
 
-	return ((const luaext_error_ud *)lua_touserdata(L, index))->fatal;
+	return luaext_error_payload(L, index)->fatal;
 }
 
 /* -------------------------------------------------------------------------
@@ -1976,7 +2061,7 @@ void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int stat
 	}
 
 	if (luaext_error_is_ours(L, -1)) {
-		error = (const luaext_error_ud *)lua_touserdata(L, -1);
+		error = luaext_error_payload(L, -1);
 	}
 
 	luaext_error_trace_to_zval(L, -1, &trace);

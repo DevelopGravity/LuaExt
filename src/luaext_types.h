@@ -127,6 +127,67 @@ typedef struct {
 	size_t retained_bytes;
 } luaext_error_ud;
 
+/*
+ * Host resources a Lua userdata stands for, owned by the SANDBOX rather than by
+ * the userdata. A userdata's __gc is the only thing that releases what it holds,
+ * and a script with debugMutate can strip it from the metatable (or call it by
+ * hand, or replace the registry entry that names it), after which Lua frees the
+ * userdata without a word. So the resource lives in persistent memory on this
+ * list, the userdata holds only a box that names the entry, and whatever the
+ * finaliser never reached is released by luaext_owned_release_all() when the
+ * sandbox closes. `release` frees the payload and everything it owns; with
+ * `run_host_code` false (a bailout is unwinding) it must run no PHP code.
+ */
+typedef void (*luaext_owned_release_fn)(luaext_sandbox *sandbox, void *payload, bool run_host_code);
+
+typedef struct luaext_owned {
+	struct luaext_owned *next;
+	struct luaext_owned *previous;
+	void *payload;
+	luaext_owned_release_fn release;
+
+	/* What was billed to the sandbox's memory ledger when the entry was listed
+	 * (the entry, the payload and what it owns), given back exactly once when it
+	 * is released. */
+	size_t charged;
+} luaext_owned;
+
+/*
+ * What a file handle owns outside the Lua heap: its path, its buffer and what the
+ * buffer was charged. A ledger payload (see luaext_owned), so a handle whose
+ * metatable lost its __gc still gives these back when the sandbox closes. A
+ * handle that was released points at the sandbox's `vfs_dead_resources`, whose
+ * fields stay NULL and zero, which is what a released handle always read as.
+ */
+typedef struct {
+	zend_string *path; /* canonical, owned */
+
+	/* Whole-file contents for a buffered handle, NULL for a ranged one. Owned. */
+	zend_string *buffer;
+
+	/*
+	 * What this handle actually charged against vfs_buffered_bytes and the
+	 * memory ledger -- tracked separately from the buffer's length because a
+	 * refused charge raises with the buffer already attached, and a release
+	 * that refunded the length would hand back bytes never taken.
+	 */
+	size_t buffer_charged;
+
+	luaext_owned *node;
+} luaext_vfs_resources;
+
+/*
+ * What such a userdata holds: its own magic, the entry, and the sandbox whose
+ * list owns the entry. `node` is NULL once the entry was released. A script can
+ * hand any finaliser any userdata, so the type, the size, the magic and the
+ * sandbox are proved before `node` is followed.
+ */
+typedef struct {
+	uint32_t magic;
+	luaext_owned *node;
+	luaext_sandbox *sandbox;
+} luaext_owned_box;
+
 #define LUAEXT_ERROR_MAGIC 0x4C584572u /* "LXEr" */
 
 /*
@@ -703,6 +764,12 @@ struct luaext_sandbox {
 	luaext_proxy_ud **proxy_gc_items;
 	size_t proxy_gc_count;
 	size_t proxy_gc_cap;
+
+	/* Entries of the ledger above; every one is released at close. */
+	luaext_owned *owned_head;
+
+	/* What every released file handle points at; never written. */
+	luaext_vfs_resources vfs_dead_resources;
 
 	/*
 	 * Global names claimed by register* calls, so no registration can ever

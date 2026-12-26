@@ -247,7 +247,9 @@ static void luaext_sandbox_reclaim_after_bailout(luaext_sandbox *sandbox, bool s
 	(void)state_closed;
 
 	luaext_defer_discard(sandbox);
+	luaext_owned_release_all(sandbox, false);
 	luaext_proxy_shutdown(sandbox);
+	luaext_convert_refs_shutdown(sandbox);
 
 	/* Runs no host code and is idempotent; a bailout in output shutdown skips it. */
 	luaext_profiler_shutdown(sandbox);
@@ -370,6 +372,20 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		luaext_proxy_release_abandoned(sandbox);
 
 		/*
+		 * Every host resource a userdata stood for whose finaliser never ran (an
+		 * error value's retained exception, a callable's references): those
+		 * payloads belong to the sandbox, not to Lua, and are released here once.
+		 * Before the drain, so what they defer is drained.
+		 */
+		luaext_owned_release_all(sandbox, true);
+
+		/* The shared record every released file handle points at is never written;
+		 * a released handle that was written would have lost its string for good. */
+		LUAEXT_ASSERT(sandbox->vfs_dead_resources.path == NULL &&
+					  sandbox->vfs_dead_resources.buffer == NULL &&
+					  sandbox->vfs_dead_resources.buffer_charged == 0);
+
+		/*
 		 * After lua_close(), which is the whole point: closing runs every pending
 		 * finaliser, and those hand their PHP references here rather than releasing
 		 * them mid-sweep. By this line the state does not exist, so a __destruct
@@ -382,6 +398,7 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		/* After the drain: registry records are never read by finalisers, and the
 		 * proxy GC list they anchor is gone with the state. */
 		luaext_proxy_shutdown(sandbox);
+		luaext_convert_refs_shutdown(sandbox);
 
 		if (sandbox->claimed_globals != NULL) {
 			zend_hash_destroy(sandbox->claimed_globals);

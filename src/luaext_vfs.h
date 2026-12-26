@@ -168,20 +168,8 @@ typedef struct {
 	 */
 	uint32_t magic;
 
-	zend_string *path; /* canonical, owned */
-
-	/*
-	 * Whole-file contents for a buffered handle, NULL for a ranged one. Owned.
-	 */
-	zend_string *buffer;
-
-	/*
-	 * What this handle actually charged against vfs_buffered_bytes and the
-	 * memory ledger -- tracked separately from the buffer's length because a
-	 * refused charge raises with the buffer already attached, and a release
-	 * that refunded the length would hand back bytes never taken.
-	 */
-	size_t buffer_charged;
+	/* The path and the buffer, with their charge: owned by the sandbox's ledger. */
+	luaext_vfs_resources *res;
 
 	uint64_t offset; /* read/write position */
 

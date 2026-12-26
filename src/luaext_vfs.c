@@ -5,6 +5,7 @@
 #include "luaext_vfs.h"
 
 #include "luaext_alloc.h"
+#include "luaext_defer.h"
 #include "luaext_error.h"
 #include "luaext_timers.h"
 #include "luaext_vfs_path.h"
@@ -411,6 +412,14 @@ bool luaext_vfs_check_range(lua_State *L, const luaext_sandbox *sandbox, lua_Int
  */
 #define LUAEXT_VFS_STRING_MAGIC 0x4C585362u /* "LXSb" */
 
+/*
+ * What the userdata holds is a luaext_owned_box naming an entry on the
+ * sandbox's ledger, whose payload is this struct: a script that strips the
+ * metatable's __gc cannot make the held string outlive the sandbox. The box has
+ * its own magic below; the payload keeps the one above.
+ */
+#define LUAEXT_VFS_STRING_BOX_MAGIC 0x4C585363u /* "LXSc" */
+
 typedef struct {
 	uint32_t magic;
 	zend_string *held;
@@ -420,36 +429,63 @@ typedef struct {
 	size_t charged;
 } luaext_vfs_string_ud;
 
+/*
+ * The payload behind the box at `index`, or NULL for anything else. Nothing is
+ * read out of the payload until it is provably ours: a __gc runs through
+ * whatever metatable the value wears at collection time, and under debugMutate
+ * a script can lift this metatable out of the registry and stamp it onto any
+ * userdata, so the type, the size, the box magic and the owning sandbox are
+ * proved before the entry is followed and the payload's magic before it is read.
+ */
+static luaext_vfs_string_ud *luaext_vfs_string_at(lua_State *L, int index)
+{
+	const luaext_owned_box *box;
+	luaext_vfs_string_ud *payload;
+
+	if (lua_type(L, index) != LUA_TUSERDATA || lua_rawlen(L, index) != sizeof(luaext_owned_box)) {
+		return NULL;
+	}
+
+	box = (const luaext_owned_box *)lua_touserdata(L, index);
+
+	if (box == NULL || box->magic != LUAEXT_VFS_STRING_BOX_MAGIC || box->sandbox == NULL ||
+		box->sandbox != LUAEXT_SB(L) || box->node == NULL) {
+		return NULL;
+	}
+
+	payload = (luaext_vfs_string_ud *)box->node->payload;
+
+	return payload != NULL && payload->magic == LUAEXT_VFS_STRING_MAGIC ? payload : NULL;
+}
+
+/* The ledger's release: the held string and its charge, then the payload. */
+static void luaext_vfs_string_release_entry(luaext_sandbox *sandbox, void *entry,
+											bool run_host_code)
+{
+	luaext_vfs_string_ud *payload = (luaext_vfs_string_ud *)entry;
+
+	(void)run_host_code; /* a zend_string has no destructor */
+
+	if (payload->held != NULL) {
+		zend_string_release(payload->held);
+	}
+
+	if (payload->charged != 0) {
+		luaext_alloc_discharge(sandbox, payload->charged);
+	}
+
+	payload->magic = 0;
+	pefree(payload, 1);
+}
+
 static int luaext_vfs_string_release(lua_State *L)
 {
-	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, 1);
+	if (luaext_vfs_string_at(L, 1) != NULL) {
+		luaext_owned_box *box = (luaext_owned_box *)lua_touserdata(L, 1);
+		luaext_owned *node = box->node;
 
-	/*
-	 * Nothing is read out of the payload until it is provably a box. A __gc
-	 * runs through whatever metatable the value wears at collection time, and
-	 * under debugMutate a script can lift this metatable out of the registry
-	 * and stamp it onto a userdata whose first bytes are anything at all --
-	 * which zend_string_release() would then dereference.
-	 */
-	if (box == NULL || lua_rawlen(L, 1) != sizeof(*box) || box->magic != LUAEXT_VFS_STRING_MAGIC) {
-		return 0;
-	}
-
-	if (box->held != NULL) {
-		zend_string_release(box->held);
-		box->held = NULL;
-	}
-
-	/* A finaliser can run while the state closes, when the sandbox pointer is
-	 * still valid but may be gone in a foreign state; tolerate NULL. */
-	if (box->charged != 0) {
-		luaext_sandbox *sandbox = LUAEXT_SB(L);
-
-		if (sandbox != NULL) {
-			luaext_alloc_discharge(sandbox, box->charged);
-		}
-
-		box->charged = 0;
+		box->node = NULL;
+		luaext_owned_release(LUAEXT_SB(L), node, true);
 	}
 
 	return 0;
@@ -501,9 +537,13 @@ static void luaext_vfs_string_metatable(lua_State *L)
  * a script __gc touching the VFS, which is already torn down by then, so the
  * call had no future anyway.
  */
+static ZEND_NORETURN void luaext_vfs_raise_charge_refused(lua_State *L, size_t size);
+
 static luaext_vfs_string_ud *luaext_vfs_push_box(lua_State *L, luaext_sandbox *sandbox)
 {
 	luaext_vfs_string_ud *box;
+	luaext_owned_box *outer;
+	size_t charged;
 
 	if (sandbox == NULL || sandbox->closed) {
 		luaext_error_raise(L, LUAEXT_ERR_VFS, false, "%s",
@@ -513,13 +553,25 @@ static luaext_vfs_string_ud *luaext_vfs_push_box(lua_State *L, luaext_sandbox *s
 
 	luaL_checkstack(L, 3, "luaext: no stack to hold a string for the filesystem");
 
-	box = (luaext_vfs_string_ud *)lua_newuserdatauv(L, sizeof(*box), 0);
-	box->magic = LUAEXT_VFS_STRING_MAGIC;
-	box->held = NULL;
-	box->charged = 0;
+	outer = (luaext_owned_box *)lua_newuserdatauv(L, sizeof(*outer), 0);
+	outer->magic = LUAEXT_VFS_STRING_BOX_MAGIC;
+	outer->node = NULL;
+	outer->sandbox = sandbox;
 
+	/* Metatable before the payload: a raise here leaves a box naming nothing. */
 	luaext_vfs_string_metatable(L);
 	lua_setmetatable(L, -2);
+
+	/* Billed where a refusal can still raise, before the payload exists. */
+	charged = luaext_owned_cost(sizeof(*box));
+
+	if (!luaext_alloc_charge(sandbox, charged)) {
+		luaext_vfs_raise_charge_refused(L, charged);
+	}
+
+	box = (luaext_vfs_string_ud *)pecalloc(1, sizeof(*box), 1);
+	box->magic = LUAEXT_VFS_STRING_MAGIC;
+	outer->node = luaext_owned_add(sandbox, box, luaext_vfs_string_release_entry, charged);
 
 	return box;
 }
@@ -597,7 +649,7 @@ void luaext_vfs_anchor_reserve(lua_State *L, luaext_sandbox *sandbox)
 bool luaext_vfs_anchor_fill(lua_State *L, luaext_sandbox *sandbox, const char *data, size_t length,
 							zend_string **held)
 {
-	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, -1);
+	luaext_vfs_string_ud *box = luaext_vfs_string_at(L, -1);
 
 	/* Charged before the copy exists; `held` and `charged` are set together
 	 * with nothing that can raise between them. */
@@ -628,7 +680,7 @@ void luaext_vfs_anchor_make_room(lua_State *L, luaext_sandbox *sandbox, size_t l
 bool luaext_vfs_anchor_fill_held(lua_State *L, luaext_sandbox *sandbox, const char *data,
 								 size_t length, zend_string **held)
 {
-	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, -1);
+	luaext_vfs_string_ud *box = luaext_vfs_string_at(L, -1);
 
 	if (!luaext_vfs_try_charge_box(L, sandbox, box, _ZSTR_STRUCT_SIZE(length), false)) {
 		return false;
@@ -653,19 +705,17 @@ void luaext_vfs_anchor_drop(lua_State *L, luaext_sandbox *sandbox)
 
 void luaext_vfs_anchor_release(lua_State *L, luaext_sandbox *sandbox, int index)
 {
-	luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, index);
+	luaext_vfs_string_ud *box = luaext_vfs_string_at(L, index);
 
-	if (box != NULL && lua_rawlen(L, index) == sizeof(*box) &&
-		box->magic == LUAEXT_VFS_STRING_MAGIC) {
-		if (box->held != NULL) {
-			zend_string_release(box->held);
-			box->held = NULL;
-		}
+	if (box != NULL) {
+		/* The held string, its charge and the entry itself, here and now, as the
+		 * finaliser would: the box is dead from this call on, and what it
+		 * stood for is not billed until the collector gets round to it. */
+		luaext_owned_box *outer = (luaext_owned_box *)lua_touserdata(L, index);
+		luaext_owned *node = outer->node;
 
-		if (box->charged != 0) {
-			luaext_alloc_discharge(sandbox, box->charged);
-			box->charged = 0;
-		}
+		outer->node = NULL;
+		luaext_owned_release(sandbox, node, true);
 	}
 }
 
@@ -748,7 +798,7 @@ static void luaext_vfs_anchor_adopt_boxes(lua_State *L, luaext_sandbox *sandbox,
 	/* Plain assignments from here: ownership moves with nothing left that
 	 * can raise between the first transfer and the last. */
 	for (index = 0; index < count; index++) {
-		luaext_vfs_string_ud *box = (luaext_vfs_string_ud *)lua_touserdata(L, -count + index);
+		luaext_vfs_string_ud *box = luaext_vfs_string_at(L, -count + index);
 
 		box->held = strings[index];
 	}
@@ -983,6 +1033,23 @@ static void luaext_vfs_push_handles(lua_State *L)
 }
 
 /*
+ * The resources of a handle that is about to be written. A released handle
+ * points at the sandbox's shared dead record, which must stay zero: it is what a
+ * released handle reads as, and nothing refunds or frees what is put in it. Any
+ * code that crossed into the backend or the collector since the handle was last
+ * checked must look at `closed` before it gets here; a debug build refuses the
+ * write that did not.
+ */
+static luaext_vfs_resources *luaext_vfs_resources_for_write(luaext_sandbox *sandbox,
+															luaext_vfs_handle *handle)
+{
+	LUAEXT_ASSERT(handle->res != &sandbox->vfs_dead_resources &&
+				  "luaext: a released file handle is being written");
+
+	return handle->res;
+}
+
+/*
  * Charge or refund a handle's buffer against both budgets.
  *
  * A buffer is the sandbox's memory as much as a Lua string is, so it answers to
@@ -1025,7 +1092,7 @@ bool luaext_vfs_charge_buffer_public(lua_State *L, luaext_sandbox *sandbox,
 	}
 
 	sandbox->vfs_buffered_bytes += bytes;
-	handle->buffer_charged += bytes;
+	luaext_vfs_resources_for_write(sandbox, handle)->buffer_charged += bytes;
 
 	return true;
 }
@@ -1107,8 +1174,8 @@ void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path)
 
 		lua_pop(L, 1); /* value; the key stays for lua_next */
 
-		if (handle != NULL && !handle->closed && handle->path != NULL &&
-			luaext_vfs_path_covers(path, handle->path)) {
+		if (handle != NULL && !handle->closed && handle->res->path != NULL &&
+			luaext_vfs_path_covers(path, handle->res->path)) {
 			/* `dirty` stays: flush and close refuse on it, so bytes written before
 			 * the remove or rename are reported lost rather than dropped silently. */
 			handle->orphaned = true;
@@ -1117,6 +1184,29 @@ void luaext_vfs_orphan_handles(lua_State *L, const zend_string *path)
 	}
 
 	lua_pop(L, 1);
+}
+
+/* The ledger's release for a handle's resources: strings, then the refund. */
+static void luaext_vfs_resources_release_entry(luaext_sandbox *sandbox, void *payload,
+											   bool run_host_code)
+{
+	luaext_vfs_resources *res = (luaext_vfs_resources *)payload;
+
+	(void)run_host_code; /* a zend_string has no destructor */
+
+	if (res->buffer_charged != 0) {
+		luaext_vfs_refund_buffer(sandbox, res->buffer_charged);
+	}
+
+	if (res->buffer != NULL) {
+		zend_string_release(res->buffer);
+	}
+
+	if (res->path != NULL) {
+		zend_string_release(res->path);
+	}
+
+	pefree(res, 1);
 }
 
 /* Release what a handle owns and stop counting it. Never calls the backend. */
@@ -1133,19 +1223,15 @@ static void luaext_vfs_handle_release(luaext_sandbox *sandbox, luaext_vfs_handle
 		luaext_vfs_note_file_removed(sandbox);
 	}
 
-	if (handle->buffer_charged != 0) {
-		luaext_vfs_refund_buffer(sandbox, handle->buffer_charged);
-		handle->buffer_charged = 0;
-	}
+	/* Hand the resources back and point the handle at the shared dead record:
+	 * a released handle reads as it always did, with no path and no buffer. */
+	{
+		luaext_vfs_resources *res = handle->res;
 
-	if (handle->buffer != NULL) {
-		zend_string_release(handle->buffer);
-		handle->buffer = NULL;
-	}
-
-	if (handle->path != NULL) {
-		zend_string_release(handle->path);
-		handle->path = NULL;
+		if (res != &sandbox->vfs_dead_resources) {
+			handle->res = &sandbox->vfs_dead_resources;
+			luaext_owned_release(sandbox, res->node, true);
+		}
 	}
 
 	handle->revision++;
@@ -1483,10 +1569,36 @@ void luaext_vfs_handle_forget(lua_State *L, int handle_index)
 	lua_pop(L, 1);
 }
 
+/*
+ * After a crossing into the backend, whose code can run Lua: when the handle
+ * under construction was finalised meanwhile (it is already released), give the
+ * crossing's result back, drop the handle from the table and refuse the open.
+ * `result` may be NULL. Returns true when it refused.
+ */
+static bool luaext_vfs_open_refuse_if_closed(lua_State *L, luaext_sandbox *sandbox,
+											 luaext_vfs_handle *handle, zval *result,
+											 zend_string **refusal)
+{
+	if (!handle->closed) {
+		return false;
+	}
+
+	if (result != NULL) {
+		luaext_host_zval_release(sandbox, result);
+	}
+
+	luaext_vfs_handle_release(sandbox, handle);
+	luaext_vfs_handle_forget(L, -1);
+	*refusal = zend_string_init(ZEND_STRL("the file was closed while it was being opened"), 0);
+
+	return true;
+}
+
 bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, const char *mode,
 					 zend_string **refusal)
 {
 	luaext_vfs_handle *handle;
+	size_t resources_charge;
 	uint32_t cap = sandbox->policy.vfs_quota.max_open_handles;
 	bool readable;
 	bool writable;
@@ -1582,12 +1694,30 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 		return false;
 	}
 
+	/* Billed before the resources exist, where a refusal can still be undone:
+	 * the file slot charged above goes back, the unbuilt handle is garbage. */
+	resources_charge = luaext_owned_cost(sizeof(*handle->res));
+
+	if (!luaext_alloc_charge(sandbox, resources_charge)) {
+		lua_pop(L, 2);
+
+		if (!exists) {
+			luaext_vfs_note_file_removed(sandbox);
+		}
+
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+						   "A file handle does not fit in the sandbox's memory budget");
+	}
+
+	handle->res = (luaext_vfs_resources *)pecalloc(1, sizeof(*handle->res), 1);
+	handle->res->node = luaext_owned_add(sandbox, handle->res, luaext_vfs_resources_release_entry,
+										 resources_charge);
 	handle->magic = LUAEXT_VFS_HANDLE_MAGIC;
 	handle->readable = readable;
 	handle->writable = writable;
 	handle->append = append;
 	handle->ranged = sandbox->vfs_ranged;
-	handle->path = zend_string_copy(path);
+	handle->res->path = zend_string_copy(path);
 	/* A ghost until the file reaches the backend: a ranged handle on its first
 	 * writeRange, a buffered one on its first successful flush or close. Either
 	 * way a recount cannot see the file yet, so the slot stays counted. */
@@ -1632,6 +1762,10 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 			}
 
 			luaext_host_zval_release(sandbox, &result);
+
+			if (luaext_vfs_open_refuse_if_closed(L, sandbox, handle, NULL, refusal)) {
+				return false;
+			}
 		}
 
 		if (append && exists) {
@@ -1643,6 +1777,10 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 			if (luaext_vfs_call(L, sandbox, "stat", 1, args, &result, refusal) != LUAEXT_VFS_OK) {
 				luaext_vfs_handle_release(sandbox, handle);
 				luaext_vfs_handle_forget(L, -1);
+				return false;
+			}
+
+			if (luaext_vfs_open_refuse_if_closed(L, sandbox, handle, &result, refusal)) {
 				return false;
 			}
 
@@ -1675,6 +1813,13 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 			return false;
 		}
 
+		/* The backend may have re-entered Lua, and a script with debugMutate can
+		 * finalise the handle from there: it is then released and points at the
+		 * dead record, which takes nothing. */
+		if (luaext_vfs_open_refuse_if_closed(L, sandbox, handle, &result, refusal)) {
+			return false;
+		}
+
 		if (Z_TYPE(result) != IS_STRING) {
 			luaext_host_zval_release(sandbox, &result);
 			luaext_vfs_handle_release(sandbox, handle);
@@ -1690,18 +1835,19 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 		 * the dtor, so a zval still held at that point leaks on every refusal.
 		 */
 		luaext_vfs_note_bytes(sandbox, Z_STRLEN(result));
-		handle->buffer = zend_string_copy(Z_STR(result));
+		luaext_vfs_resources_for_write(sandbox, handle)->buffer = zend_string_copy(Z_STR(result));
 		luaext_host_zval_release(sandbox, &result);
 
-		if (!luaext_vfs_charge_buffer_public(L, sandbox, handle, ZSTR_LEN(handle->buffer), 0)) {
+		if (!luaext_vfs_charge_buffer_public(L, sandbox, handle, ZSTR_LEN(handle->res->buffer),
+											 0)) {
 			luaext_vfs_handle_release(sandbox, handle);
 			luaext_vfs_handle_forget(L, -1);
 			return false;
 		}
 	} else {
-		handle->buffer = zend_string_alloc(0, 0);
-		ZSTR_LEN(handle->buffer) = 0;
-		ZSTR_VAL(handle->buffer)[0] = '\0';
+		luaext_vfs_resources_for_write(sandbox, handle)->buffer = zend_string_alloc(0, 0);
+		ZSTR_LEN(handle->res->buffer) = 0;
+		ZSTR_VAL(handle->res->buffer)[0] = '\0';
 
 		/* A truncating open of an existing file is itself a change, or closing
 		 * without writing would leave the old contents behind. So is opening a
@@ -1712,7 +1858,7 @@ bool luaext_vfs_open(lua_State *L, luaext_sandbox *sandbox, zend_string *path, c
 	}
 
 	if (append) {
-		handle->offset = ZSTR_LEN(handle->buffer);
+		handle->offset = ZSTR_LEN(handle->res->buffer);
 	}
 
 	return true;
@@ -1745,7 +1891,7 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 		return false;
 	}
 
-	if (handle->dirty && handle->buffer != NULL) {
+	if (handle->dirty && handle->res->buffer != NULL) {
 		zval args[2];
 		zval result;
 
@@ -1756,13 +1902,13 @@ static bool luaext_vfs_handle_close_maybe_charged(lua_State *L, luaext_sandbox *
 		 * one flushes once more itself because `dirty` is still set: the
 		 * duplicate write of identical bytes is accepted rather than a guard
 		 * flag a raise could leave stuck. */
-		size_t sent = ZSTR_LEN(handle->buffer);
+		size_t sent = ZSTR_LEN(handle->res->buffer);
 		uint32_t revision = handle->revision;
 		bool was_ghost = handle->slot_charged;
 		bool changed_during_crossing;
 
-		ZVAL_STR(&args[0], handle->path);
-		ZVAL_STR(&args[1], handle->buffer);
+		ZVAL_STR(&args[0], handle->res->path);
+		ZVAL_STR(&args[1], handle->res->buffer);
 
 		if (luaext_vfs_call_maybe_charged(L, sandbox, "write", 2, args, &result, refusal, charge) !=
 			LUAEXT_VFS_OK) {

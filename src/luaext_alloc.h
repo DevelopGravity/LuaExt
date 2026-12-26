@@ -47,6 +47,14 @@ bool luaext_alloc_host_headroom(size_t demand);
  * static string. */
 const char *luaext_alloc_refusal_name(bool host_refused);
 
+/*
+ * Bill bytes that exist already or must exist, whatever the ceiling says: the
+ * charge may take the ledger over the limit, and the next ordinary allocation
+ * then meets it. For the one case where refusing would hide something, an error
+ * on its way to the script or the host. Given back with luaext_alloc_discharge().
+ */
+void luaext_alloc_charge_over(luaext_sandbox *sandbox, size_t bytes);
+
 /* Release bytes previously charged. Never called with more than is charged. */
 void luaext_alloc_discharge(luaext_sandbox *sandbox, size_t bytes);
 

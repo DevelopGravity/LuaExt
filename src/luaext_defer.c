@@ -181,3 +181,62 @@ void luaext_defer_shutdown(luaext_sandbox *sandbox)
 	sandbox->deferred.count = 0;
 	sandbox->deferred.capacity = 0;
 }
+
+/* -------------------------------------------------------------------------
+ * The ledger of owned host resources
+ * ---------------------------------------------------------------------- */
+
+size_t luaext_owned_cost(size_t payload_bytes)
+{
+	return sizeof(luaext_owned) + payload_bytes;
+}
+
+luaext_owned *luaext_owned_add(luaext_sandbox *sandbox, void *payload,
+							   luaext_owned_release_fn release, size_t charged)
+{
+	luaext_owned *node = (luaext_owned *)pemalloc(sizeof(*node), 1);
+
+	node->payload = payload;
+	node->release = release;
+	node->charged = charged;
+	node->previous = NULL;
+	node->next = sandbox->owned_head;
+
+	if (sandbox->owned_head != NULL) {
+		sandbox->owned_head->previous = node;
+	}
+
+	sandbox->owned_head = node;
+
+	return node;
+}
+
+void luaext_owned_release(luaext_sandbox *sandbox, luaext_owned *node, bool run_host_code)
+{
+	void *payload = node->payload;
+	luaext_owned_release_fn release = node->release;
+	size_t charged = node->charged;
+
+	/* Unlinked and freed before the release runs: a destructor it triggers can
+	 * close the sandbox or re-enter, and must not meet the entry again. */
+	if (node->previous != NULL) {
+		node->previous->next = node->next;
+	} else {
+		sandbox->owned_head = node->next;
+	}
+
+	if (node->next != NULL) {
+		node->next->previous = node->previous;
+	}
+
+	pefree(node, 1);
+	luaext_alloc_discharge(sandbox, charged);
+	release(sandbox, payload, run_host_code);
+}
+
+void luaext_owned_release_all(luaext_sandbox *sandbox, bool run_host_code)
+{
+	while (sandbox->owned_head != NULL) {
+		luaext_owned_release(sandbox, sandbox->owned_head, run_host_code);
+	}
+}

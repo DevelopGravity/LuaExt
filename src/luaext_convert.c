@@ -1799,6 +1799,21 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 	return ref;
 }
 
+void luaext_convert_refs_shutdown(luaext_sandbox *sandbox)
+{
+	/* The freelist belongs to the sandbox. The refs table's owner userdata frees
+	 * it too, when its finaliser runs, but a release that arrives after that (or
+	 * after a script ran the finaliser by hand) grows it again, and a stripped
+	 * finaliser never frees it: close is the one place that always does. */
+	if (sandbox->ref_freelist != NULL) {
+		pefree(sandbox->ref_freelist, 1);
+		sandbox->ref_freelist = NULL;
+	}
+
+	sandbox->ref_freelist_len = 0;
+	sandbox->ref_freelist_cap = 0;
+}
+
 void luaext_convert_ref_push(luaext_sandbox *sandbox, lua_State *L, int ref)
 {
 	if (L == NULL) {
