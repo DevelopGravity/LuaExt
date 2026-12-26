@@ -334,6 +334,25 @@ static bool luaext_output_flush(luaext_sandbox *sandbox, bool all)
 			break;
 		}
 
+		/*
+		 * One write can owe the callback as many chunks as the output budget
+		 * holds, and every one is a crossing into the host. Inside a script the
+		 * limits are asked about between chunks. Asked, not raised: the loop is
+		 * called from frames that own things, and a flush with nothing in flight
+		 * is the one place this function can stop cleanly. What is not sent
+		 * stays in the buffer, owed and in order, and goes out on the next write
+		 * or when the host asks for the output; the interrupt itself is raised
+		 * by the caller's next check. A flush the host asked for (`all`) never
+		 * stops, since it is the run of the rest.
+		 */
+		if (!all && sandbox->in_lua > 0 && !sandbox->co_sweeping) {
+			lua_State *state = luaext_exec_state(sandbox);
+
+			if (state != NULL && luaext_interrupt_pending(state)) {
+				break;
+			}
+		}
+
 		start = ZSTR_VAL(out->buf.s);
 
 		if (all || out->chunk == 0) {

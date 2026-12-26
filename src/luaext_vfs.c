@@ -1277,6 +1277,19 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 			break;
 		}
 
+		/*
+		 * Every entry costs a crossing into the host (and a directory costs a
+		 * walk), and a script can build the tree being walked, so the limits
+		 * are asked about on every pass. Asked, not raised: this frame holds
+		 * `result`. Stopping answers false, which the caller turns into the
+		 * raise of the interrupt it finds pending.
+		 */
+		if (luaext_interrupt_pending(L)) {
+			luaext_host_zval_release(sandbox, &result);
+			LUAEXT_NO_RAISE_END(L);
+			return false;
+		}
+
 		if (Z_TYPE_P(entry) != IS_STRING) {
 			continue;
 		}
@@ -1368,6 +1381,9 @@ static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 		uint32_t count = 0;
 
 		if (!luaext_vfs_count_files(L, sandbox, "/", cap, 0, &count)) {
+			/* A walk stopped by a limit raises it here, where nothing is owned. */
+			LUAEXT_CHECK(L);
+
 			return false;
 		}
 
@@ -1389,6 +1405,9 @@ static bool luaext_vfs_charge_new_file(lua_State *L, luaext_sandbox *sandbox)
 		uint64_t crossings_before = sandbox->vfs_operations;
 
 		if (!luaext_vfs_count_files(L, sandbox, "/", cap, 0, &count)) {
+			/* A walk stopped by a limit raises it here, where nothing is owned. */
+			LUAEXT_CHECK(L);
+
 			return false;
 		}
 

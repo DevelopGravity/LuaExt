@@ -87,6 +87,15 @@ static int luaext_iolib_write_values(lua_State *L, int first, bool is_stderr)
 							   "The sandbox's memory budget cannot hold this output");
 			break;
 		}
+
+		/*
+		 * One argument can be one callback into the host, and a call may carry
+		 * thousands of them, so the limits are read between arguments. The frame
+		 * owns nothing here: the arguments are on the Lua stack, the bytes
+		 * already written are counted by the sink, and a raise only ends the
+		 * call early.
+		 */
+		LUAEXT_CHECK(L);
 	}
 
 	return 0;
@@ -454,6 +463,15 @@ static int luaext_iolib_read_line(lua_State *L, luaext_sandbox *sandbox, luaext_
 		size_t take;
 		bool last = false;
 
+		/*
+		 * Every pass is a crossing into the host, and a file with no newline
+		 * makes as many of them as it has pieces. The limits are read at the top
+		 * of the pass, where the frame holds only the line buffer: its box is a
+		 * Lua value the error unwinds with the stack, and the handle's offset is
+		 * already past the pieces taken, so what was read stays read.
+		 */
+		LUAEXT_CHECK(L);
+
 		if (luaext_iolib_read_bytes(L, sandbox, handle, LUAEXT_IOLIB_LINE_CHUNK, refusal) < 0) {
 			/* Hand the box back before leaving, rather than stranding it on the
 			 * stack of a call that is about to report failure. */
@@ -637,6 +655,11 @@ static int luaext_iolib_file_read(lua_State *L)
 	luaL_checkstack(L, top, "luaext: too many read formats");
 
 	for (index = 2; index <= top; index++) {
+		/* One format is at least one crossing into the host. Nothing is owned
+		 * between formats: the results so far are on the Lua stack and the
+		 * handle's offset already covers them. */
+		LUAEXT_CHECK(L);
+
 		if (luaext_iolib_read_one(L, sandbox, handle, index, &refusal) < 0) {
 			return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);
 		}
@@ -671,6 +694,14 @@ static int luaext_iolib_file_write(lua_State *L)
 		uint64_t end;
 		zend_string *payload = NULL;
 		char range_reason[LUAEXT_VFS_RANGE_REASON_SIZE];
+
+		/*
+		 * Read before the payload is anchored, so the frame owns nothing: the
+		 * earlier arguments are written, counted against the quota and past the
+		 * handle's offset, and the raise leaves the file open for a later call
+		 * to write to or close.
+		 */
+		LUAEXT_CHECK(L);
 
 		/* Re-checked each pass: writeRange crosses into the host once per
 		 * argument, and a backend that re-enters the sandbox can close this
@@ -1158,7 +1189,15 @@ static int luaext_iolib_lines_iter(lua_State *L)
 	}
 
 	for (index = 1; index <= formats; index++) {
-		int got = luaext_iolib_read_one(L, sandbox, handle, index, &refusal);
+		int got;
+
+		/* Each format is a crossing, and one step may carry up to the format
+		 * maximum. The handle is only borrowed from the closure and is not
+		 * touched again after a raise; the file stays open, owned by the
+		 * handle table, for a later call to read or close. */
+		LUAEXT_CHECK(L);
+
+		got = luaext_iolib_read_one(L, sandbox, handle, index, &refusal);
 
 		if (got < 0) {
 			return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);

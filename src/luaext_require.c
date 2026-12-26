@@ -305,6 +305,17 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 			continue;
 		}
 
+		/*
+		 * The host decides how many patterns there are, and every one that
+		 * names an existing path costs up to two crossings. The limits are read
+		 * at the top of each pass, where this frame owns nothing: the previous
+		 * pass dropped its path box, no scratch string exists yet, the module
+		 * name is a borrowed pointer into a Lua string the caller keeps on the
+		 * stack, and no no-raise bracket is armed. The pattern array is only
+		 * walked, never locked, so a raise leaves it as it was.
+		 */
+		LUAEXT_CHECK(L);
+
 		/* The box that will hold the path goes up BEFORE any scratch memory
 		 * exists: reserving can raise, and so can a refused charge below, and
 		 * neither may find a buffer this frame still owns. */
