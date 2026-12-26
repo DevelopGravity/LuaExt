@@ -251,12 +251,23 @@ static void createvarargtab (lua_State *L, StkId f, int n) {
 **                 ^ ci->func                    ^ L->top
 ** final stack: func nil ... nil extra1 ... func arg1 ... argn
 **                                          ^ ci->func
+**
+** If 'luaD_checkstack' raises a stack-overflow error, the message
+** handler should not have access to the varargs, as they are not
+** properly initialized yet.
 */
 static void buildhiddenargs (lua_State *L, CallInfo *ci, const Proto *p,
                              int totalargs, int nfixparams, int nextra) {
   int i;
+#if LUAEXT_LUA_HOOKS
+  ci->u.l.nextraargs = 0;  /* in case of errors */
+#else
   ci->u.l.nextraargs = nextra;
+#endif
   luaD_checkstack(L, p->maxstacksize + 1);
+#if LUAEXT_LUA_HOOKS
+  ci->u.l.nextraargs = nextra;
+#endif
   /* copy function to the top of the stack, after extra arguments */
   setobjs2s(L, L->top.p++, ci->func.p);
   /* move fixed parameters to after the copied function */
