@@ -11,6 +11,7 @@ Everything here is enforced by something. Where it isn't, it says so.
 ```bash
 make            # phpize && ./configure && make — a release build
 make test       # the above, then the .phpt suite (its summary prints the live count)
+make test-opcache # the same suite with opcache enabled; fails if opcache did not load
 make dev        # build + test + check — run this before you push
 ```
 
@@ -273,6 +274,11 @@ Three rules that are not obvious:
 `make test TEST_TIMEOUT=60` raises the per-test timeout for a slow machine or a sanitized
 build. The default is 10s because `03-adversarial/` is full of scripts that loop forever
 on purpose.
+
+CI runs the whole suite twice on the release build, once plain and once as
+`make test-opcache`, which enables opcache for the CLI and sets `LUAEXT_EXPECT_OPCACHE=1` so
+`tests/12-configurations/the-suite-knows-whether-opcache-is-on.phpt` fails if opcache did not
+actually load. Run it before pushing a change that touches how the extension sees PHP scripts.
 
 ### Fuzzing
 

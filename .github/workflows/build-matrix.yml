@@ -137,6 +137,7 @@ jobs:
       # the other pass survives. The generated Makefile carries
       # -DLUAEXT_DEBUG=1 exactly when the flag survived.
       - name: "release: assert the configuration survived the build"
+        id: release_assert
         if: ${{ contains(matrix.build_types, 'release') }}
         run: |
           if grep -q -- '-DLUAEXT_DEBUG=1' Makefile; then
@@ -215,6 +216,46 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      # The same suite again with opcache on. The plain pass leaves it off, so a
+      # defect that only shows when opcache rewrites the scripts around a sandbox
+      # call would pass every other step. `!cancelled()` so a failure in the plain
+      # pass does not hide this one; it still needs the release build to have
+      # succeeded. It sits below the plain pass's artifact upload because run-tests
+      # deletes each test's old logs before running it, so this pass would erase the
+      # plain pass's failure logs. LUAEXT_EXPECT_OPCACHE (set by `make test-opcache`) makes the
+      # suite fail if opcache did not load, so this step cannot go green having
+      # covered nothing. Later steps do not depend on this one: the debug pass
+      # names its own predecessors, and the audit below is conditioned on the
+      # plain pass so that a failure here does not skip it.
+      - name: "release with opcache: make test-opcache"
+        id: release_opcache_test
+        if: ${{ !cancelled() && contains(matrix.build_types, 'release') && steps.release_assert.outcome == 'success' }}
+        # See "release: make test" for the path and the check.
+        run: |
+          make test-opcache PHP_EXECUTABLE="$(command -v php)" TESTS="-W phpt-results-release-opcache.txt"
+          grep -q '^PASSED' phpt-results-release-opcache.txt || {
+            echo "::error::make test-opcache succeeded without a single passing test." >&2
+            exit 1
+          }
+        env:
+          REPORT_EXIT_STATUS: '1'
+          NO_INTERACTION: '1'
+          # See "release: make test" for why these values.
+          TEST_TIMEOUT: ${{ startsWith(matrix.os, 'macos') && '45' || '20' }}
+
+      - name: "release with opcache: upload failing test artifacts"
+        if: ${{ !cancelled() && steps.release_opcache_test.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phpt-logs-php-${{ inputs.php-version }}-${{ matrix.os }}-${{ matrix.ts }}-release-opcache
+          path: |
+            tests/**/*.log
+            tests/**/*.diff
+            tests/**/*.out
+            tests/**/*.exp
+          if-no-files-found: ignore
+          retention-days: 7
+
       # Runs HERE rather than in lint.yml's drift-checks job, which sets PHP up
       # with tokenizer only and never builds the extension. Two of the three
       # golden files describe the surface a real sandbox exposes, so without a
@@ -225,7 +266,7 @@ jobs:
       # thread-safety flavour or the optimisation level. It needs the release
       # pass's build, so it sits before the debug pass tears that build down.
       - name: Audit the stdlib surface against the golden files
-        if: ${{ matrix.os == 'ubuntu-latest' && matrix.ts == 'nts' && contains(matrix.build_types, 'release') }}
+        if: ${{ !cancelled() && steps.release_test.outcome == 'success' && matrix.os == 'ubuntu-latest' && matrix.ts == 'nts' && contains(matrix.build_types, 'release') }}
         run: php tools/audit-stdlib.php --check
 
       # =====================================================================

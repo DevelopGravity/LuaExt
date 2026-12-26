@@ -28,7 +28,7 @@ FUZZ_SECONDS ?= 30
 # Bare `make` builds: build is the default goal.
 .DEFAULT_GOAL := build
 
-.PHONY: build reconfigure build-debug test check dev leak-check format format-check vendor-verify gen-stubs gen-stubs-check docs-check fuzz ci-local clean clean-tests
+.PHONY: build reconfigure build-debug test test-opcache check dev leak-check format format-check vendor-verify gen-stubs gen-stubs-check docs-check fuzz ci-local clean clean-tests
 
 ## Build the extension, configuring only when no Makefile exists yet.
 ##
@@ -93,8 +93,20 @@ test: build
 		exit 1; \
 	fi
 	TEST_TIMEOUT=$(TEST_TIMEOUT) \
-	TEST_PHP_ARGS="$(strip $(TEST_PHP_ARGS) -d max_execution_time=$(TEST_CPU_CEILING))" \
-	$(MAKE) -f Makefile test
+	$(MAKE) -f Makefile test \
+		TEST_PHP_ARGS="$(strip $(TEST_PHP_ARGS) -d max_execution_time=$(TEST_CPU_CEILING))"
+
+## The same suite with opcache switched on for the CLI. Opcache is off by default
+## for the CLI but on by default under FPM and Apache, so the plain suite does not
+## cover what most hosts run, and it changes what the engine does to every script,
+## including the ones that drive a sandbox.
+## LUAEXT_EXPECT_OPCACHE=1 makes tests/12-configurations fail when opcache did
+## not actually load, so this target cannot pass while running without it.
+## TESTS, TEST_TIMEOUT and PHP_EXECUTABLE pass through to `test`.
+test-opcache:
+	LUAEXT_EXPECT_OPCACHE=1 \
+	$(MAKE) -f Makefile.dev test \
+		TEST_PHP_ARGS="$(strip $(TEST_PHP_ARGS) -d opcache.enable=1 -d opcache.enable_cli=1)"
 
 ## -------------------------------------------------------------------------
 ## check — every gate CI runs, and nothing else.

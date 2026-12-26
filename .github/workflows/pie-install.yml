@@ -123,3 +123,15 @@ jobs:
             DevelopGravity\LuaExt\Sandbox::extensionVersion(),
             DevelopGravity\LuaExt\Sandbox::luaVersion(),
             PHP_EOL);'
+
+          # The extension must also work under opcache, which is how a host that
+          # installs it from PIE will often run it. Exits non-zero unless the
+          # sandbox returns [2].
+          # shellcheck disable=SC2016 # PHP's variables, not the shell's
+          php -d opcache.enable_cli=1 -r '
+            $result = (new DevelopGravity\LuaExt\Sandbox())->eval("return 1 + 1");
+            if ($result !== [2]) {
+              fwrite(STDERR, "luaext under opcache returned " . var_export($result, true) . "\n");
+              exit(1);
+            }
+          '
