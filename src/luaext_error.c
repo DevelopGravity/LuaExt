@@ -1082,6 +1082,18 @@ static bool luaext_error_is_own_frame(lua_State *L, lua_Debug *frame)
 }
 
 /*
+ * Integer keys of one frame table in the traceback kept on an error value.
+ */
+enum luaext_trace_field {
+	LUAEXT_TRACE_SOURCE = 1,
+	LUAEXT_TRACE_WHAT,
+	LUAEXT_TRACE_CURRENT_LINE,
+	LUAEXT_TRACE_NAME,
+	LUAEXT_TRACE_NAME_WHAT,
+	LUAEXT_TRACE_LINE_DEFINED,
+};
+
+/*
  * Record the erroring stack on the error value, innermost frame first, in the
  * shape LuaThrowable::getLuaTrace() documents.
  *
@@ -1116,35 +1128,37 @@ static void luaext_error_attach_trace(lua_State *L, int error_index)
 	while (captured < LUAEXT_ERROR_TRACE_FRAMES && lua_getstack(L, level, &frame)) {
 		lua_getinfo(L, "Slnt", &frame);
 
-		lua_createtable(L, 0, 6);
+		lua_createtable(L, 6, 0);
 
 		/*
+		 * Integer keys, not names: the host reads the frame back outside any
+		 * protected call, where a name that is not already interned would have
+		 * to be allocated, and a refused allocation there reaches the panic
+		 * handler. A raw integer lookup allocates nothing.
+		 *
 		 * short_src, not source: the raw source of a chunk loaded from a string
 		 * is the script text itself, and a traceback is not the place to hand
 		 * the host a megabyte of it.
 		 */
 		lua_pushstring(L, frame.short_src);
-		lua_setfield(L, -2, "source");
+		lua_rawseti(L, -2, LUAEXT_TRACE_SOURCE);
 
 		lua_pushstring(L, frame.what != NULL ? frame.what : "");
-		lua_setfield(L, -2, "what");
+		lua_rawseti(L, -2, LUAEXT_TRACE_WHAT);
 
 		lua_pushinteger(L, frame.currentline);
-		lua_setfield(L, -2, "currentLine");
+		lua_rawseti(L, -2, LUAEXT_TRACE_CURRENT_LINE);
 
 		if (frame.name != NULL) {
 			lua_pushstring(L, frame.name);
-		} else {
-			lua_pushnil(L);
+			lua_rawseti(L, -2, LUAEXT_TRACE_NAME);
 		}
 
-		lua_setfield(L, -2, "name");
-
 		lua_pushstring(L, frame.namewhat != NULL ? frame.namewhat : "");
-		lua_setfield(L, -2, "nameWhat");
+		lua_rawseti(L, -2, LUAEXT_TRACE_NAME_WHAT);
 
 		lua_pushinteger(L, frame.linedefined);
-		lua_setfield(L, -2, "lineDefined");
+		lua_rawseti(L, -2, LUAEXT_TRACE_LINE_DEFINED);
 
 		lua_rawseti(L, -2, ++captured);
 		level++;
@@ -1266,36 +1280,43 @@ int luaext_error_traceback_handler(lua_State *L)
  * Surfacing the traceback to PHP
  * ---------------------------------------------------------------------- */
 
-static void luaext_error_push_field(lua_State *L, int frame_index, const char *field)
-{
-	lua_pushstring(L, field);
-	lua_rawget(L, frame_index);
-}
-
-static void luaext_error_copy_string_field(lua_State *L, int frame_index, const char *field,
+/*
+ * Read one string field of a frame table into the PHP frame under `name`.
+ *
+ * Runs outside any protected call, so it only raw-reads an integer key and
+ * only takes a value that is already a string: lua_tolstring on a number would
+ * convert it in place and allocate.
+ */
+static void luaext_error_copy_string_field(lua_State *L, int frame_index,
+										   enum luaext_trace_field field, const char *name,
 										   zval *target, bool nullable)
 {
-	luaext_error_push_field(L, frame_index, field);
-
-	if (lua_type(L, -1) == LUA_TSTRING) {
+	if (lua_rawgeti(L, frame_index, field) == LUA_TSTRING) {
 		size_t length = 0;
 		const char *value = lua_tolstring(L, -1, &length);
 
-		add_assoc_stringl(target, field, value, length);
+		add_assoc_stringl(target, name, value, length);
 	} else if (nullable) {
-		add_assoc_null(target, field);
+		add_assoc_null(target, name);
 	} else {
-		add_assoc_string(target, field, "");
+		add_assoc_string(target, name, "");
 	}
 
 	lua_pop(L, 1);
 }
 
-static void luaext_error_copy_long_field(lua_State *L, int frame_index, const char *field,
+/* Read one integer field of a frame table; anything but a number reads as 0. */
+static void luaext_error_copy_long_field(lua_State *L, int frame_index,
+										 enum luaext_trace_field field, const char *name,
 										 zval *target)
 {
-	luaext_error_push_field(L, frame_index, field);
-	add_assoc_long(target, field, (zend_long)lua_tointeger(L, -1));
+	zend_long value = 0;
+
+	if (lua_rawgeti(L, frame_index, field) == LUA_TNUMBER) {
+		value = (zend_long)lua_tointeger(L, -1);
+	}
+
+	add_assoc_long(target, name, value);
 	lua_pop(L, 1);
 }
 
@@ -1330,12 +1351,12 @@ void luaext_error_trace_to_zval(lua_State *L, int index, zval *out)
 		frame_index = lua_gettop(L);
 
 		array_init_size(&php_frame, 6);
-		luaext_error_copy_string_field(L, frame_index, "source", &php_frame, false);
-		luaext_error_copy_string_field(L, frame_index, "what", &php_frame, false);
-		luaext_error_copy_long_field(L, frame_index, "currentLine", &php_frame);
-		luaext_error_copy_string_field(L, frame_index, "name", &php_frame, true);
-		luaext_error_copy_string_field(L, frame_index, "nameWhat", &php_frame, false);
-		luaext_error_copy_long_field(L, frame_index, "lineDefined", &php_frame);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_SOURCE, "source", &php_frame, false);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_WHAT, "what", &php_frame, false);
+		luaext_error_copy_long_field(L, frame_index, LUAEXT_TRACE_CURRENT_LINE, "currentLine", &php_frame);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_NAME, "name", &php_frame, true);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_NAME_WHAT, "nameWhat", &php_frame, false);
+		luaext_error_copy_long_field(L, frame_index, LUAEXT_TRACE_LINE_DEFINED, "lineDefined", &php_frame);
 
 		add_next_index_zval(out, &php_frame);
 		lua_pop(L, 1);
