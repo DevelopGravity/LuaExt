@@ -256,6 +256,8 @@ tests of CPU for reasons GitHub's runners never have.
 | `08-require` | module resolution |
 | `09-conversion` | the PHP↔Lua value boundary |
 | `10-lua` | **Lua language conformance** — that the patched interpreter still computes Lua's answers |
+| `11-object-proxies` | PHP objects and classes exposed to Lua |
+| `12-configurations` | the same scripts under PHP configurations that change how the extension is called: opcache, its JIT, preload, file cache. Each test names its own `--INI--` and asserts it took effect |
 
 Three rules that are not obvious:
 

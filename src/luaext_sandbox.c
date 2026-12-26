@@ -508,14 +508,18 @@ void luaext_sandbox_startup(void)
 
 /*
  * The handlers the gate replaced, one table per class, keyed by the method's name
- * string (interned, so the pointer is its identity). A table of our own rather
- * than the function's reserved[] slots: those are a small shared pool
- * (zend_get_resource_handle() answers -1 once extensions have used it up). The key
- * is not the zend_function: a closure made from a method (`$sandbox->eval(...)`,
- * Closure::fromCallable(), ReflectionMethod::getClosure()) carries a memcpy of the
- * function, so its address differs while its scope and name are unchanged. The name
- * alone is not enough, since Sandbox::call and LuaFunction::call share one, hence a
- * table per scope. Filled once at startup and only read afterwards.
+ * text. Not by the name string's address: opcache moves internal function names into
+ * shared memory after startup, so the pointer a method carries at call time is not
+ * the one it carried when it was installed, and an address-keyed lookup misses every
+ * time. The text is the same either way, and each table owns a persistent copy of
+ * its keys. A table of our own rather than the function's reserved[] slots: those are
+ * a small shared pool (zend_get_resource_handle() answers -1 once extensions have
+ * used it up). The key is not the zend_function: a closure made from a method
+ * (`$sandbox->eval(...)`, Closure::fromCallable(), ReflectionMethod::getClosure())
+ * carries a memcpy of the function, so its address differs while its scope and name
+ * are unchanged. The name alone is not enough, since Sandbox::call and
+ * LuaFunction::call share one, hence a table per scope. Filled once at startup and
+ * only read afterwards.
  */
 #define LUAEXT_ENTRY_GATE_CLASSES 2
 
@@ -565,8 +569,7 @@ static ZEND_NAMED_FUNCTION(luaext_entry_gate)
 {
 	HashTable *table = luaext_entry_gate_table(EX(func));
 	zif_handler original = table != NULL
-							   ? (zif_handler)zend_hash_index_find_ptr(
-									 table, (zend_ulong)(uintptr_t)EX(func)->common.function_name)
+							   ? (zif_handler)zend_hash_find_ptr(table, EX(func)->common.function_name)
 							   : NULL;
 	luaext_sandbox *sandbox;
 	bool reentry;
@@ -595,7 +598,7 @@ static ZEND_NAMED_FUNCTION(luaext_entry_gate)
 	}
 }
 
-void luaext_entry_gate_install(void)
+zend_result luaext_entry_gate_install(void)
 {
 	zend_class_entry *classes[] = {luaext_ce_sandbox, luaext_ce_lua_function};
 	zend_function *method;
@@ -613,13 +616,19 @@ void luaext_entry_gate_install(void)
 				continue;
 			}
 
-			zend_hash_index_add_ptr(luaext_entry_gate_table(method),
-									(zend_ulong)(uintptr_t)method->common.function_name,
-									(void *)method->internal_function.handler);
+			if (zend_hash_str_add_ptr(luaext_entry_gate_table(method),
+									  ZSTR_VAL(method->common.function_name),
+									  ZSTR_LEN(method->common.function_name),
+									  (void *)method->internal_function.handler) == NULL) {
+				return FAILURE;
+			}
+
 			method->internal_function.handler = luaext_entry_gate;
 		}
 		ZEND_HASH_FOREACH_END();
 	}
+
+	return SUCCESS;
 }
 
 void luaext_entry_gate_shutdown(void)

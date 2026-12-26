@@ -347,7 +347,9 @@ static PHP_MINIT_FUNCTION(luaext)
 	luaext_register_exceptions();
 	luaext_sandbox_startup();
 	luaext_function_startup();
-	luaext_entry_gate_install();
+	if (luaext_entry_gate_install() == FAILURE) {
+		return FAILURE;
+	}
 
 #ifdef LUAEXT_DEBUG
 	/* A test probe, registered under no module so the extension's own function list

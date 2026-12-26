@@ -23,9 +23,10 @@ void luaext_sandbox_startup(void);
  * Structural on purpose: the engine runs destructors of its own accord wherever a
  * refcount drops, so host code can re-enter at places no bracket names, and a
  * finaliser of the outer script that ran in such an entry would latch its fatal
- * where the host can catch it. Call after both classes are registered.
+ * where the host can catch it. Call after both classes are registered. Returns
+ * FAILURE if a method's handler could not be recorded, which fails startup.
  */
-void luaext_entry_gate_install(void);
+zend_result luaext_entry_gate_install(void);
 void luaext_entry_gate_shutdown(void);
 
 #ifdef LUAEXT_DEBUG
