@@ -277,13 +277,27 @@ jobs:
         with:
           path: luaext
 
+      # A plain clone rather than actions/checkout: php-src is public, and the
+      # action insists on a token even for a public repository, which a local run
+      # (tools/ci-local.sh) deliberately does not have. The ref is always a tag
+      # (see the include entries above); --branch takes tags too. Nothing is
+      # persisted, so no credential is left in php-src/.git. The action retried
+      # on network errors, so this does too, from a clean directory each time.
       - name: Checkout php-src ${{ matrix.php_src_ref }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: php/php-src
-          ref: ${{ matrix.php_src_ref }}
-          path: php-src
-          fetch-depth: 1
+        env:
+          PHP_SRC_REF: ${{ matrix.php_src_ref }}
+        run: |
+          for attempt in 1 2 3; do
+            rm -rf php-src
+            if git clone --depth 1 --branch "$PHP_SRC_REF" https://github.com/php/php-src.git php-src; then
+              exit 0
+            fi
+            echo "::warning::git clone of php-src $PHP_SRC_REF failed (attempt $attempt of 3)"
+            sleep $((attempt * 5))
+          done
+          rm -rf php-src
+          echo "::error::could not clone php-src $PHP_SRC_REF after 3 attempts" >&2
+          exit 1
 
       - name: Install build dependencies
         run: |

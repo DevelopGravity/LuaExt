@@ -45,12 +45,14 @@ use DevelopGravity\LuaExt\SandboxConfig;
  * index rather than on the limit, and keeping them here would have made this
  * whole file XFAIL for a reason that has nothing to do with these five.
  *
- * The wall-clock limit is an order of magnitude above the CPU limit, purely so
- * a regression fails in half a second instead of hanging CI.
+ * The wall-clock limit is only a backstop, so that a regression fails instead of
+ * hanging CI. It sits far above the CPU limit because a busy machine can take
+ * many times longer than CPU_SECONDS to give this process that much CPU, and a
+ * backstop that fires first reports the wrong error class.
  */
 
 const CPU_SECONDS = 0.05;
-const WALL_BACKSTOP_SECONDS = 0.5;
+const WALL_BACKSTOP_SECONDS = 10.0;
 
 $attacks = [
 	'pcall' => 'pcall(function() while true do end end) return "swallowed"',
