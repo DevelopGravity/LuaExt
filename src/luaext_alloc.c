@@ -391,6 +391,62 @@ bool luaext_alloc_charge(luaext_sandbox *sandbox, size_t bytes)
 	return true;
 }
 
+/* The line the reserve and the pressure test share: an eighth of the limit is kept. */
+static size_t luaext_alloc_reserve_line(const luaext_alloc *alloc)
+{
+	return alloc->limit - alloc->limit / 8;
+}
+
+bool luaext_alloc_under_pressure(luaext_sandbox *sandbox)
+{
+	luaext_alloc *alloc = &sandbox->alloc;
+	size_t live = alloc->usage + alloc->charged;
+
+	if (alloc->limit == 0) {
+		return false;
+	}
+
+	/* The floor follows the ledger down: after the errors that held it up are
+	 * released, the next climb is measured from where the ledger is now. */
+	if (alloc->pressure_floor > live) {
+		alloc->pressure_floor = live;
+	}
+
+	/*
+	 * The second test bounds the cost: live data that stays above the line is
+	 * collected again only after the ledger has grown by a step, not for every
+	 * error. The step is a sixteenth of the limit, shrinking to half of what is
+	 * left below the limit as the floor climbs (or the last bytes could never be
+	 * asked for), but never under a 256th. The floor is at most the ledger here, and
+	 * the room is taken only when the floor is below the limit, so nothing wraps.
+	 */
+	size_t room =
+		alloc->limit > alloc->pressure_floor ? (alloc->limit - alloc->pressure_floor) / 2 : 0;
+	size_t step = MIN(alloc->limit / 16, room);
+
+	if (step < alloc->limit / 256) {
+		step = alloc->limit / 256;
+	}
+
+	return live > luaext_alloc_reserve_line(alloc) && live - alloc->pressure_floor >= step;
+}
+
+bool luaext_alloc_within_reserve(const luaext_sandbox *sandbox, size_t bytes)
+{
+	const luaext_alloc *alloc = &sandbox->alloc;
+	size_t live = alloc->usage + alloc->charged;
+
+	return alloc->limit == 0 || (live <= luaext_alloc_reserve_line(alloc) &&
+								 bytes <= luaext_alloc_reserve_line(alloc) - live);
+}
+
+void luaext_alloc_pressure_collected(luaext_sandbox *sandbox)
+{
+	luaext_alloc *alloc = &sandbox->alloc;
+
+	alloc->pressure_floor = alloc->usage + alloc->charged;
+}
+
 void luaext_alloc_charge_over(luaext_sandbox *sandbox, size_t bytes)
 {
 	luaext_alloc *alloc = &sandbox->alloc;

@@ -52,7 +52,8 @@ No stable release exists yet and the latest tag is `0.1.0-rc.3`, so this section
 - **A sandbox busy in one Fiber refuses calls from another.** A host callback that suspends its Fiber leaves its call open; until that call ends, a call from any other Fiber, including one the callback starts, raises `ConfigurationError` (`This sandbox is busy: a call into it is still open in another Fiber`). `interrupt()`, `isClosed()`, `stats()` and `limits()` still answer from any Fiber. See [docs/cookbook.md](docs/cookbook.md#coroutine-patterns).
 - **`debug.setlocal` answers nil for a C frame.**
 - **`registerLibrary()` reports a `RuntimeError` unless memory ran out.** A registration that fails for any reason other than a refused allocation raises `RuntimeError`; only a refused allocation raises `MemoryLimitError`.
-- **PHP's `memory_limit` bounds the memory output, file and argument buffers take.** A request that would pass it, or come within about 2 MiB of it, is refused with `MemoryLimitError` naming the limit that refused, whatever `memoryBytes` is. See [docs/configuration.md](docs/configuration.md).
+- **PHP's `memory_limit` bounds the memory output, file, argument and call buffers take.** A request that would pass it, or come within about 2 MiB of it, is refused with `MemoryLimitError` naming the limit that refused, whatever `memoryBytes` is. See [docs/configuration.md](docs/configuration.md).
+- **A host exception is kept as an object only while there is room for it.** In the last eighth of `memoryBytes`, or within about 4 MiB of PHP's `memory_limit`, a host `RuntimeError` subclass reaches the script and the host as a plain `RuntimeError` with its message, shortened if need be. See [docs/configuration.md](docs/configuration.md).
 - **`getOutput()` can raise `MemoryLimitError` where `takeOutput()` does not**, because it copies the buffer and the copy is held to PHP's `memory_limit`; the stub documents it.
 - **Output still owed is delivered in pieces.** A flush that a limit stopped leaves the rest owed, in order; the next flush point delivers it in pieces of at most `outputChunkBytes`, and `close()` hands over what remains in one piece only when PHP has no memory to copy the next one. A callback that throws while the rest is delivered at `close()` ends the delivery and the rest is dropped. See [docs/cookbook.md](docs/cookbook.md).
 
@@ -151,6 +152,7 @@ Each of these is recorded because it came with a regression test and, where the 
 
 Every capability the extension defines is implemented, and `Sandbox::features()['capabilities']` reports so. What remains:
 
+- **Finalisers wait while a host callback is running.** A script that does most of its allocating inside Lua functions the host calls can reach `MemoryLimitError` in one long call although it keeps little, and may then hold too little memory to release what it has. See [docs/configuration.md](docs/configuration.md).
 - The **Windows build compiles and gates**, but runs only `tests/10-lua/` — the
   platform-neutral conformance suite. `tests/02-limits/` asserts far below Windows'
   ~15.6 ms scheduler tick and needs guards written against observed failures rather

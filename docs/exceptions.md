@@ -17,7 +17,7 @@ That split is enforced in C, not by convention. The extension replaces `pcall`, 
 including through a `__gc` finaliser and a `<close>` handler. The guarantee holds even if a
 `<close>` handler or `__tostring` raises during the unwind: the host sees the class of the first
 fatal breach — including one that happens inside that `__tostring` itself — and, for callback
-exceptions, the original object. See
+exceptions, the original object. A fatal ends the call but does not stop Lua's own unwinding, so a `<close>` handler may still run script code, host callbacks included, before the host receives the error. See
 [SECURITY.md](../SECURITY.md) for the nine escapes that are covered and gating.
 
 ## The hierarchy

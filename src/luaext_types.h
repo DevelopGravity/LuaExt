@@ -463,6 +463,11 @@ typedef struct {
 	size_t peak;
 	size_t gc_last_tune;
 
+	/* The ledger's size right after the last collection an error value forced
+	 * (luaext_alloc_under_pressure), so live data that stays above the pressure
+	 * line is not collected again for every error. */
+	size_t pressure_floor;
+
 	/* Growth requests the allocator has refused, ever. Lets a caller tell a
 	 * budget refusal from a failure that never reached the allocator by
 	 * comparing the count around the call. */

@@ -606,6 +606,26 @@ static size_t luaext_phpcall_dispatch_demand(const luaext_phpcall_target *target
 }
 
 /*
+ * Raises the memory error for a host call the memory limits cannot take. Does
+ * not return. `host_refused` says whether PHP's memory_limit refused it rather
+ * than the sandbox's own budget. A call without arguments has none to count,
+ * so its message does not mention them.
+ */
+static ZEND_NORETURN void luaext_phpcall_raise_refused(lua_State *L, const char *label, int argc,
+													   bool host_refused)
+{
+	if (argc > 0) {
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+						   "The host callback %s was refused: its %d argument(s) do not fit in %s",
+						   label, argc, luaext_alloc_refusal_name(host_refused));
+	}
+
+	luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+					   "The host callback %s was refused: the call does not fit in %s", label,
+					   luaext_alloc_refusal_name(host_refused));
+}
+
+/*
  * The boundary core every host call goes through — registered callables via
  * the closure below it, proxy dispatch (methods, statics, operators)
  * directly. Exactly one of target->fcc / target->fn is set.
@@ -699,13 +719,13 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 			params_bytes + luaext_phpcall_dispatch_demand(target, (uint32_t)argc));
 
 		if (host_refused || !luaext_alloc_charge(sandbox, params_bytes)) {
-			luaext_error_raise(
-				L, LUAEXT_ERR_MEMORY, true,
-				"The host callback %s was refused: its %d argument(s) do not fit in %s", label,
-				argc, luaext_alloc_refusal_name(host_refused));
+			luaext_phpcall_raise_refused(L, label, argc, host_refused);
 		}
 
 		params = (zval *)safe_emalloc((size_t)argc, sizeof(zval), 0);
+	} else if (!luaext_alloc_host_headroom(luaext_phpcall_dispatch_demand(target, 0))) {
+		/* No arguments to bill, but the engine still allocates the call's frame. */
+		luaext_phpcall_raise_refused(L, label, 0, true);
 	}
 
 	ZVAL_UNDEF(&result);
@@ -789,7 +809,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * array is already held, so only the frame and the collected arguments
 		 * are asked for here.
 		 */
-		if (verdict == LUAEXT_PHPCALL_ARGS_OK && argc > 0 &&
+		if (verdict == LUAEXT_PHPCALL_ARGS_OK &&
 			!luaext_alloc_host_headroom(luaext_phpcall_dispatch_demand(target, (uint32_t)argc))) {
 			verdict = LUAEXT_PHPCALL_ARGS_NO_MEMORY;
 		}
@@ -1024,9 +1044,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	}
 
 	if (verdict == LUAEXT_PHPCALL_ARGS_NO_MEMORY) {
-		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-						   "The host callback %s was refused: its %d argument(s) do not fit in %s",
-						   label, argc, luaext_alloc_refusal_name(true));
+		luaext_phpcall_raise_refused(L, label, argc, true);
 	}
 
 	/* After the exception routing on purpose: a real exception outranks the gate's message. */

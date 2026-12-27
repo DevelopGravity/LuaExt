@@ -55,6 +55,28 @@ const char *luaext_alloc_refusal_name(bool host_refused);
  */
 void luaext_alloc_charge_over(luaext_sandbox *sandbox, size_t bytes);
 
+/*
+ * Whether the ledger is within an eighth of the ceiling and has grown by a sixteenth
+ * of it since the last collection pressure asked for. A limit of zero is never
+ * under pressure. Asked by the code that makes error values, which are billed
+ * past the limit rather than refused: it collects first, so garbage errors
+ * waiting on their finalisers give their bill back instead of piling up against
+ * the limit.
+ */
+bool luaext_alloc_under_pressure(luaext_sandbox *sandbox);
+
+/*
+ * Whether `bytes` more still leave the ledger at or below the line the pressure
+ * test uses (an eighth of the limit is kept free). A limit of zero always does.
+ * Asked before a retained host exception is charged, so the objects an error can
+ * keep never fill the budget to its last byte and leave nothing for the errors
+ * that follow.
+ */
+bool luaext_alloc_within_reserve(const luaext_sandbox *sandbox, size_t bytes);
+
+/* Record the ledger's size after a collection that really ran, for the pressure test. */
+void luaext_alloc_pressure_collected(luaext_sandbox *sandbox);
+
 /* Release bytes previously charged. Never called with more than is charged. */
 void luaext_alloc_discharge(luaext_sandbox *sandbox, size_t bytes);
 
