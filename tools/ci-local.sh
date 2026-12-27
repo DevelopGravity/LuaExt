@@ -252,8 +252,20 @@ ensure_image() {
 write_workflow_without_needs() {
 	local source_file="$1" target_file="$2"
 	local label="${LABEL_KEY}=${run_identifier}"
+	# A sanitized php-src build records absolute paths (its Makefile names every
+	# source file), so a cache made in another checkout fails here with "No rule
+	# to make target". act's cache is shared by every checkout of this machine,
+	# so the cache key gets a hash of this checkout's path. GitHub's workspace
+	# path never changes, so there the key stays as written.
+	local checkout_scope
+	checkout_scope="$(printf '%s' "$PWD" | shasum -a 256 | cut -c1-12)"
 	grep -v -E '^    needs: ' "$source_file" |
-		awk -v label="$label" '
+		awk -v label="$label" -v scope="$checkout_scope" '
+			/^          key: php-src-/ {
+				sub(/key: php-src-/, "key: php-src-checkout" scope "-")
+				print
+				next
+			}
 			/^    container: [^{[:space:]]/ {
 				image = $0
 				sub(/^    container: /, "", image)
@@ -266,6 +278,12 @@ write_workflow_without_needs() {
 	if grep -q -E '^    needs:' "$target_file"; then
 		echo "ci-local: a job-level 'needs:' is left in the copy of ${source_file} (block-list form?):" >&2
 		grep -n -E '^    needs:' "$target_file" >&2
+		exit 1
+	fi
+	# The sanitized php-src cache is scoped to this checkout (see above); a key in a
+	# form that cannot be rewritten would share one with every other checkout.
+	if grep -q -E '^          key: php-src-' "$source_file" && ! grep -q -F "key: php-src-checkout${checkout_scope}-" "$target_file"; then
+		echo "ci-local: the php-src cache key in ${source_file} is in a form this script cannot scope to this checkout" >&2
 		exit 1
 	fi
 	# act ignores --container-options for a job that has its own container, so the
@@ -546,9 +564,14 @@ build_act_arguments() {
 # `make test` steps that will run.
 expected_from_dry_run() {
 	jq -nR '[inputs | fromjson? | select(type == "object")] as $lines
+		| ([$lines[] | select((.msg // "") | test("Run Set up job")) | .job | sub("\\s+$"; "")] | unique) as $numbered_names
+		| ($numbered_names | map(sub("-[0-9]+$"; "")) | unique) as $names
 		| {
-			jobs: ([$lines[] | select((.msg // "") | test("Run Set up job")) | .job | sub("\\s+$"; "")] | unique),
-			tests: ([$lines[] | select((.msg // "") | test("^⭐ Run Main .*make test")) | {job: (.job | sub("\\s+$"; "")), step: .step}]
+			jobs: $names,
+			# Dropping the number must not make two planned jobs one: their results
+			# would be counted once, and one of them could be missing unnoticed.
+			merged_jobs: (($numbered_names | length) - ($names | length)),
+			tests: ([$lines[] | select((.msg // "") | test("^⭐ Run Main .*make test")) | {job: (.job | sub("\\s+$"; "") | sub("-[0-9]+$"; "")), step: .step}]
 				| group_by(.job) | map({key: .[0].job, value: (map(.step) | unique)}) | from_entries)
 		}' <"$1"
 }
@@ -592,18 +615,36 @@ show_progress() {
 # $upload_steps (the workflows' artifact upload step names) come from outside.
 # shellcheck disable=SC2016 # a jq program: its $variables are jq's, not the shell's
 JOB_VERDICT_FILTER='
-def trimmed: sub("\\s+$"; "");
+# act numbers a matrix job by its position in a map it iterates in a random
+# order, so the same leg is "...-1" in the dry run and "...-3" in the real run.
+# The rest of the name names the leg, so the number is dropped.
+def trimmed: sub("\\s+$"; "") | sub("-[0-9]+$"; "");
 def plain: gsub("\u001b\\[[0-9;]*[A-Za-z]"; "");
 [inputs | fromjson? | select(type == "object" and (.job // "") != "")]
 | group_by(.job | trimmed)
+| . as $groups
+| ([$groups[] | select(any(.[]; .stepResult == "failure")) | .[0].jobID] | unique) as $job_ids_with_failed_steps
+| $groups
 | map(
 	. as $lines
 	| def count_after($step; $label): ([$lines[]
 		| select(.step == $step and ((.msg // "") | plain | test($label + "\\s*:\\s*[0-9]+")))
 		| (.msg | plain | capture($label + "\\s*:\\s*(?<count>[0-9]+)").count | tonumber)] | max // 0);
 	($lines[0].job | trimmed) as $job
-	| ([$lines[] | select(.jobResult != null) | .jobResult] | last) as $job_result
+	| ([$lines[] | select(.jobResult != null) | .jobResult] | last) as $reported_result
 	| ([$lines[] | select(.stepResult == "failure") | .step] | unique) as $failed_steps
+	# act keeps an error record per job, but a matrix job that finishes after a
+	# sibling of the same matrix failed inherits the failure as its RESULT, so it
+	# is reported "failure" although none of its steps failed. That counts as
+	# passed only if the job is a matrix job, a sibling with the same job id really
+	# had a failed step, and act removed the container of this job: act does that only
+	# for a job with no error of its own (ci-local never passes --rm), so a job
+	# whose own error was never logged as a failed step is still a failure.
+	| (($failed_steps | length) == 0 and $reported_result == "failure"
+		and (($lines[0].matrix // {}) | length) > 0
+		and (($lines[0].jobID // "") as $job_id | $job_ids_with_failed_steps | index($job_id) != null)
+		and any($lines[]; (.msg // "") | startswith("Cleaning up container for job"))) as $inherited_failure
+	| (if $inherited_failure then "success" else $reported_result end) as $job_result
 	| ($failed_steps | map(select(. as $step | $upload_steps | index($step) | not))) as $fatal_steps
 	| (($failed_steps | length) > 0 and ($fatal_steps | length) == 0 and $job_result == "failure") as $upload_failure_only
 	| ([$lines[] | select((.stepResult == "success" or .stepResult == "failure") and ((.step // "") | test("make test"))) | .step] | unique) as $ran_steps
@@ -630,8 +671,9 @@ def plain: gsub("\u001b\\[[0-9;]*[A-Za-z]"; "");
 		tests: $tests,
 		verdict: (if $reason == "" then "pass" else "fail" end),
 		reason: $reason,
-		explains_failure: (($failed_steps | length) > 0 or $job_result == "failure"),
-		warnings: ([(if $upload_failure_only then "artifact upload failed (no artifact store locally): " + ($failed_steps | join(", ")) else empty end),
+		explains_failure: (($failed_steps | length) > 0 or $reported_result == "failure"),
+		warnings: ([(if $inherited_failure then "act reported the job failed although every step succeeded: it finished after another job of its matrix had failed, and a later matrix job inherits that result from act" else empty end),
+			(if $upload_failure_only then "artifact upload failed (no artifact store locally): " + ($failed_steps | join(", ")) else empty end),
 			(if $reason == "" then ($tests[] | select(.failed > 0) | "\(.step): \(.failed) test(s) FAILED, but the job passes: valgrind output mismatches are warnings, as on GitHub") else empty end)])
 	}
 )'
@@ -641,7 +683,7 @@ write_job_log() {
 	local raw_file="$1" job_name="$2" slug log_file
 	slug="$(printf '%s' "$job_name" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g')"
 	log_file="${logs_directory}/${slug}.log"
-	jq -rR --arg job "$job_name" 'fromjson? | select(type == "object" and ((.job // "") | sub("\\s+$"; "")) == $job)
+	jq -rR --arg job "$job_name" 'fromjson? | select(type == "object" and ((.job // "") | sub("\\s+$"; "") | sub("-[0-9]+$"; "")) == $job)
 		| (.msg // "") | gsub("\u001b\\[[0-9;]*[A-Za-z]"; "")' <"$raw_file" >"$log_file"
 	failed_log_notes+=("${job_name}: ${log_file}")
 }
@@ -655,7 +697,7 @@ collect_failed_test_output() {
 	while read -r identifier name; do
 		[ -n "$identifier" ] || continue
 		output_file="${logs_directory}/failed-test-diffs-${name}.txt"
-		docker exec "$identifier" sh -c 'cd "$1" 2>/dev/null && find tests -name "*.diff" -type f | while read -r file; do echo "=== $file"; head -c 20000 "$file"; done' sh "$PWD" >"$output_file" 2>/dev/null || true
+		docker exec "$identifier" sh -c 'cd "$1" 2>/dev/null && find tests \( -name "*.diff" -o -name "*.mem" \) -type f | while read -r file; do echo "=== $file"; head -c 20000 "$file"; done' sh "$PWD" >"$output_file" 2>/dev/null || true
 		if [ -s "$output_file" ]; then
 			failed_log_notes+=("diffs of the tests that failed in container ${name}: ${output_file}")
 		else
@@ -696,7 +738,11 @@ prepare_plan_item() {
 		return 0
 	fi
 	plan_expected[index]="$(expected_from_dry_run "$dry_output")"
-	if [ "$(jq '.jobs | length' <<<"${plan_expected[$index]}")" -eq 0 ]; then
+	if [ "$(jq '.merged_jobs' <<<"${plan_expected[$index]}")" -ne 0 ]; then
+		result_lines+=("FAIL  ${label}: two planned jobs have the same name once act's job number is dropped, so their results cannot be told apart")
+		failure_count=$((failure_count + 1))
+		plan_skip[index]="no jobs"
+	elif [ "$(jq '.jobs | length' <<<"${plan_expected[$index]}")" -eq 0 ]; then
 		result_lines+=("FAIL  ${label}: act selected no jobs, so nothing would have run")
 		failure_count=$((failure_count + 1))
 		plan_skip[index]="no jobs"
@@ -732,6 +778,8 @@ run_plan_item() {
 	build_act_arguments "$index" run
 	started="$(date +%s)"
 	progress_shown=0
+	# Created here: the background shell opens it later, and show_progress reads it at once.
+	: >"$raw_file"
 	act "${act_arguments[@]}" >"$raw_file" 2>"$error_file" &
 	child_process_identifier=$!
 	while kill -0 "$child_process_identifier" 2>/dev/null; do
