@@ -482,6 +482,49 @@ static const char *luaext_phpcall_arg_name(const zend_function *fn, const zend_a
 }
 
 /*
+ * Whether `function` declares no signature at all, so that the engine hands every
+ * argument on to something that takes any number: the trampoline of a __call or
+ * __callStatic method, and the closure PHP builds from one (Closure::fromCallable()
+ * leaves it an internal function with no argument information, neither variadic nor
+ * typed, where the first-class callable syntax keeps a variadic one). An extension
+ * function registered without argument information has the same shape, and
+ * accepting every argument is right for it too.
+ *
+ * A user function with no parameters does not match: its arg_info is empty too, but
+ * it declares that it takes none and owes exact arity. Only an internal function
+ * can have no arg_info and still be callable with arguments.
+ */
+static bool luaext_phpcall_forwards_all_arguments(const zend_function *function)
+{
+	if ((function->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) != 0) {
+		return true;
+	}
+
+	return function->type == ZEND_INTERNAL_FUNCTION && function->common.arg_info == NULL;
+}
+
+/*
+ * The function whose signature a call is held to. Almost always the one the engine will
+ * call; `[$closure, '__invoke']` is the exception: PHP builds a trampoline for it (flagged
+ * like a __call trampoline, with no signature of its own) that forwards to the closure, so
+ * the closure's own function is what declares the parameters.
+ */
+static const zend_function *luaext_phpcall_signature_function(const luaext_phpcall_target *target)
+{
+	const zend_function *function =
+		target->fcc != NULL ? target->fcc->function_handler : target->fn;
+
+	if (target->fcc != NULL && target->fcc->object != NULL &&
+		target->fcc->object->ce == zend_ce_closure &&
+		(function->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) != 0 &&
+		function->common.scope == zend_ce_closure) {
+		return zend_get_closure_method_def(target->fcc->object);
+	}
+
+	return function;
+}
+
+/*
  * Arity and per-argument types for the call about to be made. On MISMATCH the
  * refusal is formatted into `message` and raised by the caller once the frame
  * owns nothing; nothing here raises. Pure C: no user PHP runs, and the
@@ -492,7 +535,7 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 															 const char *label, char *message,
 															 size_t message_size)
 {
-	const zend_function *fn = target->fcc != NULL ? target->fcc->function_handler : target->fn;
+	const zend_function *fn = luaext_phpcall_signature_function(target);
 	uint32_t required = fn->common.required_num_args;
 	uint32_t declared = fn->common.num_args;
 	bool variadic = (fn->common.fn_flags & ZEND_ACC_VARIADIC) != 0;
@@ -504,12 +547,11 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 		return LUAEXT_PHPCALL_ARGS_MISMATCH;
 	}
 
-	/* Only a __call trampoline is excused from everything below: the engine
-	 * builds it without a signature, so the floor above is all there is to
-	 * hold the call to. An empty arg_info alone cannot identify it -- a
-	 * callee declaring no parameters and no return type leaves arg_info
-	 * empty too, and that one still owes exact arity. */
-	if ((fn->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) != 0) {
+	/* A function with no signature is excused from everything below: the floor
+	 * above is all there is to hold the call to. Types, by-reference parameters
+	 * and named arguments need a declared parameter to apply to, and the
+	 * boundary passes none by name. */
+	if (luaext_phpcall_forwards_all_arguments(fn)) {
 		return LUAEXT_PHPCALL_ARGS_OK;
 	}
 
@@ -578,7 +620,7 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
  * What the engine allocates to make the call itself, beyond the argument array
  * the boundary already holds: the VM stack frame the arguments are copied into
  * (which also holds the callee's variables and temporaries), and, for a
- * variadic callee or a __call trampoline, the packed array the surplus
+ * variadic callee or one that forwards every argument, the packed array the surplus
  * arguments are collected into, rounded up to a power of two with a minimum of
  * eight slots. All of it is ZendMM memory sized by how many arguments the script
  * passed, and an emalloc past memory_limit ends the process instead of failing.
@@ -587,8 +629,10 @@ static size_t luaext_phpcall_dispatch_demand(const luaext_phpcall_target *target
 {
 	zend_function *fn = target->fcc != NULL ? target->fcc->function_handler : target->fn;
 	size_t demand = (size_t)zend_vm_calc_used_stack(argc, fn);
+	const zend_function *signature = luaext_phpcall_signature_function(target);
 
-	if ((fn->common.fn_flags & (ZEND_ACC_VARIADIC | ZEND_ACC_CALL_VIA_TRAMPOLINE)) != 0) {
+	if ((signature->common.fn_flags & ZEND_ACC_VARIADIC) != 0 ||
+		luaext_phpcall_forwards_all_arguments(signature)) {
 		size_t slots = 8;
 
 		while (slots < argc) {
