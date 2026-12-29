@@ -577,6 +577,20 @@ typedef struct {
  * Sandbox
  * ---------------------------------------------------------------------- */
 
+/*
+ * Where a sandbox is in its construction. Nothing from outside enters before it is
+ * complete (every public method and every handle goes through the guards in
+ * luaext_sandbox.h), so a constructor that fails has no call open to tear down.
+ */
+typedef enum {
+	/* Not constructed (zero-initialised): also what a constructor that failed before the
+	 * interpreter existed goes back to, so the object can be constructed again. */
+	LUAEXT_CONSTRUCTION_NEW = 0,
+	/* The constructor is running; host code it runs (an autoloader) is refused entry. */
+	LUAEXT_CONSTRUCTION_RUNNING,
+	LUAEXT_CONSTRUCTION_DONE,
+} luaext_construction_state;
+
 struct luaext_sandbox {
 	/*
 	 * Must stay first: every lua_State's extra space holds a luaext_sandbox *,
@@ -741,6 +755,7 @@ struct luaext_sandbox {
 	/* Nesting depth of require() calls in flight, for maxRequireDepth. */
 	uint32_t require_depth;
 
+	luaext_construction_state construction;
 	bool allow_pause;
 	bool closed;
 	bool panicked;

@@ -64,6 +64,12 @@ bool luaext_sandbox_check_usable(const luaext_sandbox *sandbox);
  * non-allocating, PHP-free view of the state (stats()). */
 bool luaext_sandbox_check_reachable(const luaext_sandbox *sandbox);
 
+/* The guards of luaext_sandbox_check_usable() for the constructor's own registration
+ * code, which runs while the sandbox is still being constructed: the same checks, but a
+ * sandbox in the middle of its construction passes. Nothing from outside can reach such
+ * code, because every public entry refuses until construction is complete. */
+bool luaext_sandbox_check_building(const luaext_sandbox *sandbox);
+
 /*
  * The registration namespace. Every register* call — registerLibrary(),
  * registerObject(), registerClass() — claims its global name for the

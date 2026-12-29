@@ -1788,7 +1788,7 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 	 * ran the autoloader and evaluating #[LuaClass] instantiated its carrier —
 	 * both arbitrary PHP that may have closed this very sandbox.
 	 */
-	if (!luaext_sandbox_check_usable(sandbox)) {
+	if (!luaext_sandbox_check_building(sandbox)) {
 		return false;
 	}
 
@@ -1902,7 +1902,7 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 	 * step AND the link-and-claim tail below, because an instance-only class
 	 * plants no table and would otherwise claim a name on a dead sandbox.
 	 */
-	if (collected && !luaext_sandbox_check_usable(sandbox)) {
+	if (collected && !luaext_sandbox_check_building(sandbox)) {
 		collected = false;
 	}
 
