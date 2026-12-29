@@ -189,7 +189,10 @@ static void luaext_error_release_payload(luaext_sandbox *sandbox, luaext_error_u
  * debugMutate a finaliser or metamethod can be handed ANY value, so the type,
  * the size, the box magic and the owning sandbox are proved, in that order,
  * before the entry is followed, and the payload's own magic before it is read.
- * The metatable is not consulted: luaext_error_is_ours() adds that proof.
+ * The metatable is not consulted, and must not be: a script can remove or replace the registry
+ * entry at any moment (debugMutate), also in the middle of the allocation that builds the value,
+ * and what the extension raised must stay what it was. Nothing in a box or its payload is
+ * writable by a script, and no other userdata has this size and these two magics.
  */
 static luaext_error_ud *luaext_error_payload(lua_State *L, int index)
 {
@@ -560,11 +563,13 @@ static bool luaext_fatal_latch_top(lua_State *L)
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	const luaext_error_ud *error;
 
-	if (!luaext_fatal_latch_available(sandbox) || !luaext_error_is_fatal(L, -1)) {
+	/* The payload's own flag, not the metatable: building the value can run a finaliser that
+	 * removes the registry entry, and a fatal must be latched whatever a script did meanwhile. */
+	error = luaext_error_payload(L, -1);
+
+	if (!luaext_fatal_latch_available(sandbox) || error == NULL || !error->fatal) {
 		return false;
 	}
-
-	error = luaext_error_payload(L, -1);
 
 	sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
 	sandbox->fatal.error.kind = error->kind;
@@ -588,6 +593,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise(lua_State *L, luaext_err_kind ki
 {
 	char message[LUAEXT_ERROR_MESSAGE_MAX];
 	va_list arguments;
+	luaext_error_ud *error;
 	int length;
 
 	luaext_error_assert_may_raise(L);
@@ -602,9 +608,28 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise(lua_State *L, luaext_err_kind ki
 		length = (int)sizeof(message) - 1;
 	}
 
-	luaext_error_push(L, kind, fatal, message, (size_t)length);
+	error = luaext_error_push(L, kind, fatal, message, (size_t)length);
 
-	luaext_fatal_latch_top(L);
+	/*
+	 * No error value could be built (its metatable is gone, or no stack): the string on the
+	 * stack is all a script gets, and a fatal must not depend on a value a script can have
+	 * stripped of its meaning. It is latched from the text, as the value would have been.
+	 */
+	if (!luaext_fatal_latch_top(L) && fatal && error == NULL) {
+		luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+		if (luaext_fatal_latch_available(sandbox)) {
+			sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
+			sandbox->fatal.error.kind = (uint8_t)kind;
+			sandbox->fatal.error.fatal = true;
+			sandbox->fatal.error.host_text = false;
+			sandbox->fatal.error.message = zend_string_init(message, (size_t)length, 1);
+			ZVAL_UNDEF(&sandbox->fatal.error.php_exception);
+			sandbox->fatal.error.retained_bytes = 0;
+			sandbox->fatal.set = true;
+		}
+	}
+
 	lua_error(L);
 	ZEND_UNREACHABLE();
 }
@@ -1367,10 +1392,17 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	}
 
 	/*
-	 * Otherwise the exception deliberately stays pending: with no value to
-	 * retain it on, leaving it in flight at least chains it onto whatever this
-	 * unwind eventually throws instead of discarding it.
+	 * No error value to carry it (its metatable is gone, or the state is closing): a fatal
+	 * exception goes to the latch all the same, as when the push fails, and is cleared from
+	 * the engine, so the script cannot catch it and the host receives the original object.
+	 * A catchable one deliberately stays pending: with no value to retain it on, leaving it
+	 * in flight at least chains it onto whatever this unwind eventually throws instead of
+	 * discarding it.
 	 */
+	if (error == NULL && fatal && luaext_fatal_latch_available(sandbox)) {
+		luaext_error_latch_host_exception(sandbox, exception);
+		luaext_host_exception_clear(sandbox);
+	}
 
 	latched = luaext_fatal_latch_top(L);
 
@@ -1447,43 +1479,19 @@ ZEND_COLD ZEND_NORETURN void luaext_raise_string_too_long(lua_State *L, size_t l
 
 bool luaext_error_is_ours(lua_State *L, int index)
 {
-	bool ours;
-
-	/* Full userdata, size, box magic, sandbox and a live payload, before the
-	 * metatable is even looked at. */
-	if (luaext_error_payload(L, index) == NULL) {
-		return false;
-	}
-
-	if (!lua_checkstack(L, 2)) {
-		return false;
-	}
-
-	index = lua_absindex(L, index);
-
-	if (!lua_getmetatable(L, index)) {
-		return false;
-	}
-
 	/*
-	 * The proof. The magic word only says the memory looks right; identity with
-	 * the registry's own table is what a script cannot reproduce, because it
-	 * can neither read the table out of a userdata nor write it onto one.
+	 * Full userdata, size, box magic, sandbox and a live payload. The metatable is not part of
+	 * the proof: a script can remove it from the registry or replace it on the value, and a
+	 * value the extension raised would then no longer be recognised, a fatal one included.
 	 */
-	lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_errmt);
-	ours = lua_rawequal(L, -1, -2) != 0;
-	lua_pop(L, 2);
-
-	return ours;
+	return luaext_error_payload(L, index) != NULL;
 }
 
 bool luaext_error_is_fatal(lua_State *L, int index)
 {
-	if (!luaext_error_is_ours(L, index)) {
-		return false;
-	}
+	const luaext_error_ud *error = luaext_error_payload(L, index);
 
-	return luaext_error_payload(L, index)->fatal;
+	return error != NULL && error->fatal;
 }
 
 /* -------------------------------------------------------------------------

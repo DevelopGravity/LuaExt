@@ -115,7 +115,9 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L);
 /*
  * Whether the value at `index` is one of our error userdata, and if so whether
  * it is fatal. Never allocates and never raises, so it is safe to call from an
- * error handler.
+ * error handler. Decided by the box and its payload on the sandbox's ledger, which a
+ * script cannot write, and not by the metatable, which a debugMutate script can remove
+ * or replace at any moment.
  */
 bool luaext_error_is_ours(lua_State *L, int index);
 bool luaext_error_is_fatal(lua_State *L, int index);

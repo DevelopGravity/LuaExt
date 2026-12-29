@@ -18,7 +18,9 @@ function child(string $code): string
 {
 	$process = proc_open(
 		[PHP_BINARY, '-n', '-d', 'max_execution_time=30', '-d', 'display_errors=0',
-		 '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=luaext', '-r', $code],
+		 '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=luaext',
+		 // The Lua heap in request memory: a fatal error in the middle of a close abandons it, and PHP frees it.
+		 '-d', 'luaext.use_zend_mm=1', '-r', $code],
 		[1 => ['pipe', 'w'], 2 => ['redirect', 1]],
 		$pipes,
 	);

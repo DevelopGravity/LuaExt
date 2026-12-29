@@ -218,7 +218,7 @@ static bool luaext_require_load(lua_State *L, luaext_sandbox *sandbox, const cha
 		 * as-is (a CpuLimitError a script cannot catch), never be wrapped into a
 		 * catchable module error.
 		 */
-		if (luaext_error_is_fatal(L, -1)) {
+		if (luaext_error_is_fatal(L, -1) || luaext_fatal_pending(L)) {
 			lua_error(L);
 		}
 
