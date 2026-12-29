@@ -41,6 +41,21 @@ extern const zend_function_entry luaext_debug_functions[];
 void luaext_sandbox_close(luaext_sandbox *sandbox);
 
 /*
+ * The close of a sandbox whose constructor failed: the exception the constructor threw is
+ * pending and stays what the host receives, so what the close throws is chained beneath it
+ * by the plain rules of the last drain, not above it.
+ */
+void luaext_sandbox_close_keeping_pending(luaext_sandbox *sandbox);
+
+/*
+ * Whether a call into Lua is open in any sandbox of this thread: `sandbox` (which may
+ * already have left the live list because it is being closed) or any on the list. A call
+ * suspended in a Fiber counts, as it stays open. Where an exception goes while one is
+ * open is decided by what a script's pcall may catch, not by plain PHP's order.
+ */
+bool luaext_sandbox_any_call_open(const luaext_sandbox *sandbox);
+
+/*
  * The guard every method that touches the interpreter starts with: refuse a
  * closed sandbox, and refuse one belonging to another thread.
  *

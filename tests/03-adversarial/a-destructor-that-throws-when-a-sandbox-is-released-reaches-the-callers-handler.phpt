@@ -20,17 +20,22 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 final class Boom
 {
+	/** Counts the destructors that ran, so the messages say in which order they threw. */
+	public static int $thrown = 0;
+
 	#[LuaMethod]
 	public function __construct() {}
 
 	public function __destruct()
 	{
-		throw new LogicException('from a destructor');
+		throw new LogicException('destructor ' . ++self::$thrown);
 	}
 }
 
 function build(int $count): Sandbox
 {
+	Boom::$thrown = 0;
+
 	$sandbox = new Sandbox(new SandboxConfig());
 	$sandbox->registerClass(Boom::class);
 	(void) $sandbox->eval('held = {}' . str_repeat(' held[#held + 1] = Boom.new()', $count));
@@ -156,26 +161,26 @@ foreach (['throwsTwoDestructors', 'returnsTwoDestructors'] as $name) {
 }
 ?>
 --EXPECT--
-throwsOneDestructor: caught own <- from a destructor
+throwsOneDestructor: caught destructor 1 <- own
 throwsOneDestructor: finally ran
-throwsTwoDestructors: caught own <- from a destructor <- from a destructor
+throwsTwoDestructors: caught destructor 2 <- destructor 1 <- own
 throwsTwoDestructors: finally ran
-returnsOneDestructor: caught from a destructor
+returnsOneDestructor: caught destructor 1
 returnsOneDestructor: finally ran
-returnsTwoDestructors: caught from a destructor <- from a destructor
+returnsTwoDestructors: caught destructor 2 <- destructor 1
 returnsTwoDestructors: finally ran
-insideAGenerator: caught from a destructor <- from a destructor
+insideAGenerator: caught destructor 2 <- destructor 1
 insideAGenerator: finally ran
-the Fiber caught from a destructor <- from a destructor
-insideAFiber: caught from a destructor <- from a destructor
+the Fiber caught destructor 2 <- destructor 1
+insideAFiber: caught destructor 2 <- destructor 1
 insideAFiber: finally ran
-unsetInTheMiddleOfAStatement: caught from a destructor <- from a destructor
+unsetInTheMiddleOfAStatement: caught destructor 2 <- destructor 1
 unsetInTheMiddleOfAStatement: finally ran
-its own catch got from a destructor <- from a destructor
+its own catch got destructor 2 <- destructor 1
 its own finally ran
 releaseUnderItsOwnHandler: nothing thrown
 releaseUnderItsOwnHandler: finally ran
 throwsTwoDestructors: finally ran
-throwsTwoDestructors: then the outer handler got own <- from a destructor <- from a destructor
+throwsTwoDestructors: then the outer handler got destructor 2 <- destructor 1 <- own
 returnsTwoDestructors: finally ran
-returnsTwoDestructors: then the outer handler got from a destructor <- from a destructor
+returnsTwoDestructors: then the outer handler got destructor 2 <- destructor 1

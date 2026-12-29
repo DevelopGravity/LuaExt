@@ -187,6 +187,16 @@ typedef enum {
 	LUAEXT_MEET_FATAL_ABOVE_TOP_TIES,
 	/* The same, but between equal kinds `later` is above. */
 	LUAEXT_MEET_FATAL_ABOVE_LATER_TIES,
+	/*
+	 * The order of what a sandbox's teardown throws while an exception is under way: the
+	 * later one is above, as plain PHP chains what destructors throw, unless a call into
+	 * Lua is open in any sandbox of the thread (luaext_sandbox_any_call_open): the script
+	 * there catches only what is on top, so a fatal exception (not a RuntimeError) is
+	 * above a catchable one whichever came first, and of equal kinds the later is above.
+	 * Decided when the two meet. A later one that holds the top on its own chain leaves
+	 * the top where it is, as with TOP_STAYS_UNLESS_CHAINED.
+	 */
+	LUAEXT_MEET_DESTRUCTION_ORDER,
 } luaext_meet_policy;
 
 void luaext_exception_meet(luaext_sandbox *sandbox, zend_object **top, zend_object *later,
@@ -233,6 +243,22 @@ void luaext_user_frame_end(const luaext_user_frame_guard *guard);
  * Anything a destructor still queues after the last pass is not released.
  */
 void luaext_defer_final_drain(luaext_sandbox *sandbox);
+
+/*
+ * A bailout (a fatal error, a hard exit) unwinding through a drain or a close that holds an
+ * exception aside drops it: not released (no destructor may run during a bailout) and not
+ * given back to the engine (a pending exception makes PHP refuse calls during shutdown, so
+ * shutdown functions would not run). PHP does the same with the exception it sets aside
+ * around a destructor: it stays in the cut-off C frame, and the object store frees the object
+ * at the end of the request without running a destructor.
+ */
+
+/*
+ * The same, for a sandbox destroyed while an exception is under way: what the destructors
+ * throw is chained as plain PHP does, each later one above the earlier ones and the one
+ * pending (the exception under way, set aside by the caller and put back here) at the bottom.
+ */
+void luaext_defer_final_drain_later_above(luaext_sandbox *sandbox);
 
 /*
  * Free the queue's storage after a bailout WITHOUT releasing what it holds: no

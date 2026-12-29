@@ -93,6 +93,21 @@ A script's open files are flushed to your `FileSystem` when the outermost call e
 
 If the call had already ended with an exception (a script error, a limit, an interrupt), that exception is thrown, and the flush's exception is on its `getPrevious()` chain, unless the two share a previous exception (then the flush's is released after the call), or the flush's exception was built with the call's own as its previous (then the flush's is thrown, with the call's own beneath it).
 
+## Exceptions from destructors
+
+A script's dropped host objects are released when a host callback returns, at the outermost return of a call, and when a sandbox is destroyed. A destructor that throws is handled where it runs:
+
+| When | What a destructor's exception does |
+|---|---|
+| a host callback returns | it is raised there, as the failure of the callback that was returning, although that callback succeeded. A `RuntimeError` is catchable by the script; any other exception ends the call; `exit()` ends the request. While Lua still runs, a fatal exception is above a catchable one in the chain, whoever threw it |
+| the outermost call returns | the exception the call ended with stays on top, and what destructors throw (or the end-of-call file flush) is chained beneath it with `getPrevious()`; with no exception, it is thrown from the call. When a call is open in any sandbox of the thread (the call ran inside a callback of another sandbox, or one is suspended in a Fiber), a fatal exception is above a catchable one whichever came first. `exit()` ends the request |
+| a sandbox is destroyed while an exception is on its way out | the output callback gets what is owed, then the objects the sandbox held are released one by one (the file system, the module resolver, the output callback and what it captures, the configuration, the proxies it still listed, the objects its finalisers queued); what they throw is chained as PHP chains destructors, the newest on top and the exception on its way out at the bottom. While a call into Lua is open in any sandbox of the thread (a callback of a running sandbox made and dropped this one; a call suspended in a Fiber counts, as it stays open), a fatal exception is above a catchable one whichever came first, so the script that is running cannot catch it, also when the catchable one was built around the fatal one (the fatal one is kept, the catchable one released once), and of two of a kind the newest is on top. `exit()` wins over all of them |
+| a sandbox is destroyed, or `close()` is called, with nothing on its way out (including a `finally` block and a generator, where PHP has put the exception away) | what the teardown throws is chained as above, newest on top, and thrown from the place that released it, to the `catch` and `finally` of that frame's caller; the open-call rule applies to `close()` too |
+
+An ordinary PHP object whose destructor throws while a callback is unwinding gives the script the exception the destructor threw: PHP chains it above the earlier one before the extension sees either. What leaves the callback decides by its class, whether a script's `pcall` may catch it.
+
+Two exceptions that have a previous exception in common cannot be chained to each other. The one that ranks above is kept with the shared chain, and the other is released once without being reported: of two destructors' exceptions that both carry the same previous exception, the second is the one you catch.
+
 ## Reading a failure
 
 `LuaThrowable` adds five accessors on top of `Throwable`:

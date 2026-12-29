@@ -2179,8 +2179,11 @@ static void luaext_proxy_free_listed(luaext_sandbox *sandbox, bool run_destructo
 		if (run_destructors && object != NULL) {
 			zval carrier;
 
+			/* Queued, one by one, so each destructor's exception meets the rest under the rule
+			 * for the order, whatever the state of the collector (the close's last drain
+			 * releases them). */
 			ZVAL_OBJ(&carrier, object);
-			zval_ptr_dtor(&carrier);
+			luaext_defer_zval(sandbox, &carrier);
 		}
 	}
 }

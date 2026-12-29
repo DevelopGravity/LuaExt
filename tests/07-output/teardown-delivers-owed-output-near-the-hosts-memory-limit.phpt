@@ -105,7 +105,8 @@ function unwinding(int &$received): void
 try {
 	unwinding($received);
 } catch (Throwable $error) {
-	echo get_class($error), ': ', $error->getMessage(), ' previous=', var_export($error->getPrevious(), true), "\n";
+	echo get_class($error), ': ', $error->getMessage(), ' previous=', var_export($error->getPrevious(), true),
+		' delivered=', $received - $delivered, "\n";
 }
 
 $filler = null;
@@ -139,6 +140,6 @@ echo "script ends\n";
 before: 0
 close: 5001
 dropped: 5001
-RuntimeException: host failure previous=NULL
+RuntimeException: host failure previous=NULL delivered=5001
 script ends
 shutdown delivered: 5001

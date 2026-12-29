@@ -2,6 +2,7 @@
  * luaext — require(). See luaext_require.h for the six steps and why.
  */
 
+#include "luaext_defer.h"
 #include "luaext_require.h"
 
 #include "luaext_error.h"
@@ -59,12 +60,14 @@ void luaext_require_shutdown(luaext_sandbox *sandbox)
 		return;
 	}
 
+	/* Queued, not released: the resolver may be the last reference to a host object, and its
+	 * destructor runs in the last drain (see luaext_output_shutdown). */
 	if (Z_TYPE(sandbox->module_resolver_zv) == IS_OBJECT) {
-		zval_ptr_dtor(&sandbox->module_resolver_zv);
+		luaext_defer_zval(sandbox, &sandbox->module_resolver_zv);
 	}
 
 	if (Z_TYPE(sandbox->module_paths_zv) == IS_ARRAY) {
-		zval_ptr_dtor(&sandbox->module_paths_zv);
+		luaext_defer_zval(sandbox, &sandbox->module_paths_zv);
 	}
 
 	ZVAL_UNDEF(&sandbox->module_resolver_zv);

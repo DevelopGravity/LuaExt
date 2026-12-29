@@ -786,8 +786,11 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	 * outermost call drains it, or luaext_defer_final_drain() does at close or
 	 * request end, where every item is still released exactly once and its
 	 * charge discharged. Any other exception the call ended with is held aside by
-	 * the drain itself (see luaext_defer_drain), so a destructor never changes
-	 * which exception the host receives.
+	 * the drain itself (see luaext_defer_drain), so a destructor's exception is
+	 * chained beneath it. The one exception is a call open elsewhere on the thread
+	 * (an enclosing sandbox's, or one suspended in a Fiber): what leaves this call
+	 * reaches that script, so a fatal exception from a destructor is then placed
+	 * above a catchable one (luaext_exception_meet).
 	 */
 	if (sandbox->in_lua == 0 &&
 		!(EG(exception) != NULL &&

@@ -11,6 +11,7 @@
 #include "luaext_error.h"
 #include "luaext_phpcall.h"
 #include "luaext_proxy.h"
+#include "luaext_sandbox.h"
 #include "php_luaext.h"
 #include "luaext_timers.h"
 
@@ -364,7 +365,13 @@ void luaext_exception_meet(luaext_sandbox *sandbox, zend_object **top, zend_obje
 		return;
 	}
 
-	/* The ranking that applies where the two meet decides which is above. */
+	/*
+	 * The ranking that applies where the two meet decides which is above. While a call into
+	 * Lua is open in any sandbox of the thread, whichever policy applies, a fatal exception is
+	 * never placed beneath a catchable one: what leaves the callback that is running decides by
+	 * its class whether the script's pcall may catch it. The question is asked only when the
+	 * two differ that way.
+	 */
 	switch (policy) {
 	case LUAEXT_MEET_FATAL_ABOVE_TOP_TIES:
 		later_above =
@@ -374,10 +381,18 @@ void luaext_exception_meet(luaext_sandbox *sandbox, zend_object **top, zend_obje
 		later_above =
 			luaext_defer_exception_is_fatal(later) || !luaext_defer_exception_is_fatal(current);
 		break;
+	case LUAEXT_MEET_DESTRUCTION_ORDER:
+		/* Plain PHP's order, unless the earlier is fatal, the later catchable and a call is open. */
+		later_above = luaext_defer_exception_is_fatal(later) ||
+					  !luaext_defer_exception_is_fatal(current) ||
+					  !luaext_sandbox_any_call_open(sandbox);
+		break;
 	case LUAEXT_MEET_TOP_STAYS:
 	case LUAEXT_MEET_TOP_STAYS_UNLESS_CHAINED:
 	default:
-		later_above = false;
+		later_above = luaext_defer_exception_is_fatal(later) &&
+					  !luaext_defer_exception_is_fatal(current) &&
+					  luaext_sandbox_any_call_open(sandbox);
 		break;
 	}
 
@@ -392,8 +407,15 @@ void luaext_exception_meet(luaext_sandbox *sandbox, zend_object **top, zend_obje
 		return;
 
 	case LUAEXT_CHAINS_LOWER_HOLDS_UPPER:
-		/* Nothing is lost if `lower` is the top: `upper` is on its chain. */
-		if (policy == LUAEXT_MEET_TOP_STAYS_UNLESS_CHAINED) {
+		/*
+		 * Nothing is lost if `lower` is the top: `upper` is on its chain. Not while a call is
+		 * open and `upper` is fatal and `lower` is not: the catchable one must not be on top,
+		 * and cannot be chained beneath, so it is given up below.
+		 */
+		if ((policy == LUAEXT_MEET_TOP_STAYS_UNLESS_CHAINED ||
+			 policy == LUAEXT_MEET_DESTRUCTION_ORDER) &&
+			!(luaext_defer_exception_is_fatal(upper) && !luaext_defer_exception_is_fatal(lower) &&
+			  luaext_sandbox_any_call_open(sandbox))) {
 			*top = lower;
 			GC_DELREF(upper);
 
@@ -501,7 +523,7 @@ static void luaext_defer_take_thrown(luaext_sandbox *sandbox, zend_object *volat
  * runs, and the held exception goes back to the engine, never released here.
  */
 static void luaext_defer_release_queued(luaext_sandbox *sandbox, luaext_defer_stop stop,
-										const luaext_user_frame_guard *guard)
+										const luaext_user_frame_guard *guard, bool later_above)
 {
 	luaext_defer_item *volatile pending;
 	size_t count;
@@ -530,9 +552,13 @@ static void luaext_defer_release_queued(luaext_sandbox *sandbox, luaext_defer_st
 
 	zend_try
 	{
-		const luaext_meet_policy policy = (call_exception == NULL || sandbox->in_lua > 0)
-											  ? LUAEXT_MEET_FATAL_ABOVE_TOP_TIES
-											  : LUAEXT_MEET_TOP_STAYS;
+		luaext_meet_policy policy = LUAEXT_MEET_TOP_STAYS;
+
+		if (later_above) {
+			policy = LUAEXT_MEET_DESTRUCTION_ORDER;
+		} else if (call_exception == NULL || sandbox->in_lua > 0) {
+			policy = LUAEXT_MEET_FATAL_ABOVE_TOP_TIES;
+		}
 
 		while (index < count) {
 			/* Counted before the release: a release that leaves an exception pending has used its item up. */
@@ -558,18 +584,7 @@ static void luaext_defer_release_queued(luaext_sandbox *sandbox, luaext_defer_st
 	zend_catch
 	{
 		pefree(pending, 1);
-
-		if (top != NULL) {
-			if (EG(exception) == NULL) {
-				EG(exception) = top;
-			} else {
-				zend_object *above = EG(exception);
-
-				EG(exception) = NULL;
-				luaext_exception_meet(sandbox, &above, top, LUAEXT_MEET_TOP_STAYS);
-				EG(exception) = above;
-			}
-		}
+		/* `top` is dropped, not released and not given back: see luaext_defer.h. */
 
 		zend_bailout();
 	}
@@ -590,7 +605,7 @@ static void luaext_defer_release_queued(luaext_sandbox *sandbox, luaext_defer_st
 /* Passes the last drain makes: a destructor that queues on every pass cannot hold it. */
 #define LUAEXT_DEFER_FINAL_PASSES 8
 
-void luaext_defer_final_drain(luaext_sandbox *sandbox)
+static void luaext_defer_final_drain_ordered(luaext_sandbox *sandbox, bool later_above)
 {
 	zend_object *volatile top = NULL;
 	const zend_op *volatile top_opline = NULL;
@@ -616,29 +631,23 @@ void luaext_defer_final_drain(luaext_sandbox *sandbox)
 
 	zend_try
 	{
-		const luaext_meet_policy policy =
-			held == NULL ? LUAEXT_MEET_FATAL_ABOVE_TOP_TIES : LUAEXT_MEET_TOP_STAYS;
+		luaext_meet_policy policy = LUAEXT_MEET_TOP_STAYS;
+
+		if (later_above) {
+			policy = LUAEXT_MEET_DESTRUCTION_ORDER;
+		} else if (held == NULL) {
+			policy = LUAEXT_MEET_FATAL_ABOVE_TOP_TIES;
+		}
 
 		for (pass = 0; pass < LUAEXT_DEFER_FINAL_PASSES && sandbox->deferred.count > 0; pass++) {
-			luaext_defer_release_queued(sandbox, LUAEXT_DEFER_STOP_AT_EXIT, &guard);
+			luaext_defer_release_queued(sandbox, LUAEXT_DEFER_STOP_AT_EXIT, &guard, later_above);
 			luaext_defer_take_thrown(sandbox, &top, policy);
 		}
 	}
 	zend_catch
 	{
 		luaext_defer_discard(sandbox);
-
-		if (top != NULL) {
-			if (EG(exception) == NULL) {
-				EG(exception) = top;
-			} else {
-				zend_object *above = EG(exception);
-
-				EG(exception) = NULL;
-				luaext_exception_meet(sandbox, &above, top, LUAEXT_MEET_TOP_STAYS);
-				EG(exception) = above;
-			}
-		}
+		/* `top` is dropped, not released and not given back: see luaext_defer.h. */
 
 		zend_bailout();
 	}
@@ -658,13 +667,23 @@ void luaext_defer_final_drain(luaext_sandbox *sandbox)
 	luaext_user_frame_end(&guard);
 }
 
+void luaext_defer_final_drain(luaext_sandbox *sandbox)
+{
+	luaext_defer_final_drain_ordered(sandbox, false);
+}
+
+void luaext_defer_final_drain_later_above(luaext_sandbox *sandbox)
+{
+	luaext_defer_final_drain_ordered(sandbox, true);
+}
+
 void luaext_defer_drain(luaext_sandbox *sandbox)
 {
 	if (sandbox == NULL || sandbox->deferred.count == 0) {
 		return;
 	}
 
-	luaext_defer_release_queued(sandbox, LUAEXT_DEFER_STOP_AT_EXIT, NULL);
+	luaext_defer_release_queued(sandbox, LUAEXT_DEFER_STOP_AT_EXIT, NULL, false);
 
 	/* A destructor closed the sandbox, and an exit or a destroyed Fiber cut this pass short. */
 	if (sandbox->closed) {
@@ -692,7 +711,7 @@ static void luaext_defer_release_as_crossing(luaext_sandbox *sandbox, luaext_def
 	sandbox->in_host_service++;
 	luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span);
 
-	luaext_defer_release_queued(sandbox, stop, NULL);
+	luaext_defer_release_queued(sandbox, stop, NULL, false);
 
 	luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
 						   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);

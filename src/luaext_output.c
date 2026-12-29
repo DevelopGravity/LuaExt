@@ -39,6 +39,7 @@
  */
 
 #include "luaext_output.h"
+#include "luaext_defer.h"
 
 #include "luaext_alloc.h"
 #include "luaext_error.h"
@@ -627,14 +628,18 @@ void luaext_output_shutdown(luaext_sandbox *sandbox)
 
 	luaext_output_release(sandbox);
 
+	/*
+	 * Queued, not released: the callback (and what a closure captured) may hold the last
+	 * reference to a host object, and its destructor must run in the last drain, where what
+	 * it throws meets the rest under the rule for the order. Queueing cannot fail.
+	 */
 	if (ZEND_FCC_INITIALIZED(out->fcc)) {
-		zend_fcc_dtor(&out->fcc);
+		luaext_defer_fcc(sandbox, &out->fcc);
 		out->fcc = empty_fcall_info_cache;
 	}
 
 	if (Z_TYPE(out->callback) != IS_UNDEF) {
-		zval_ptr_dtor(&out->callback);
-		ZVAL_UNDEF(&out->callback);
+		luaext_defer_zval(sandbox, &out->callback);
 	}
 }
 

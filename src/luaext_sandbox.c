@@ -283,7 +283,66 @@ static void luaext_sandbox_reclaim_after_bailout(luaext_sandbox *sandbox, bool s
 	ZVAL_UNDEF(&sandbox->config_zv);
 }
 
-void luaext_sandbox_close(luaext_sandbox *sandbox)
+bool luaext_sandbox_any_call_open(const luaext_sandbox *sandbox)
+{
+	if (sandbox != NULL && sandbox->in_lua > 0) {
+		return true;
+	}
+
+	for (const luaext_sandbox *other = LUAEXT_G(live_sandboxes); other != NULL;
+		 other = other->live_next) {
+		if (other->in_lua > 0) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * The exception a destroyed sandbox's close holds aside while it runs host code (see
+ * luaext_sandbox_dtor_object): `top` is one reference owned by the close, the chain of the
+ * exception that was under way with what the close's steps threw above it. NULL means the
+ * close runs the plain way. After each step the close takes what the step left pending off
+ * the engine and chains it above `top`, so the next step runs with nothing pending.
+ */
+typedef struct {
+	zend_object *volatile top;
+	const luaext_user_frame_guard *guard;
+} luaext_close_aside;
+
+/*
+ * Ends a step of a close that holds an exception aside: whatever the step left pending
+ * meets `top` through luaext_exception_meet (the newest above, an exit above everything), and
+ * the frame is armed again for the next step, as PHP does before each destructor it runs.
+ */
+static void luaext_sandbox_close_settle(luaext_sandbox *sandbox, luaext_close_aside *aside)
+{
+	zend_object *thrown;
+
+	if (aside == NULL) {
+		return;
+	}
+
+	thrown = EG(exception);
+
+	if (thrown != NULL) {
+		zend_object *above = aside->top;
+
+		EG(exception) = NULL;
+
+		if (above == NULL) {
+			aside->top = thrown;
+		} else {
+			luaext_exception_meet(sandbox, &above, thrown, LUAEXT_MEET_DESTRUCTION_ORDER);
+			aside->top = above;
+		}
+	}
+
+	luaext_user_frame_rearm(aside->guard);
+}
+
+static void luaext_sandbox_close_with(luaext_sandbox *sandbox, luaext_close_aside *aside)
 {
 	lua_State *volatile L = NULL;
 	volatile bool lua_closed = false;
@@ -322,13 +381,28 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		 * aborting the close.
 		 */
 		luaext_timers_detach(sandbox);
+
+		/*
+		 * The configuration is queued FIRST, before the references the sandbox holds of the
+		 * objects in it (file system, module resolver, output callback). Released first, it
+		 * drops only its own references; each of those objects is then released on its own,
+		 * and what its destructor throws meets the rest under the rule for the order. Queued
+		 * after them it would be the last reference to all of them at once, and PHP orders
+		 * what they throw. Queueing cannot fail, and the final drain releases it.
+		 */
+		if (Z_TYPE(sandbox->config_zv) != IS_UNDEF) {
+			luaext_defer_zval(sandbox, &sandbox->config_zv);
+		}
+
 		luaext_output_shutdown(sandbox);
+		luaext_sandbox_close_settle(sandbox, aside);
 		luaext_vfs_shutdown(sandbox);
 		luaext_require_shutdown(sandbox);
 		luaext_profiler_shutdown(sandbox);
 
 		/* Deferred with the rest, so a retained exception is drained rather than leaked. */
 		luaext_fatal_clear(sandbox);
+		luaext_sandbox_close_settle(sandbox, aside);
 
 		L = sandbox->L;
 		sandbox->L = NULL;
@@ -376,6 +450,7 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		if (L != NULL && sandbox->in_lua == 0 && !sandbox->panicked) {
 			lua_close(L);
 			lua_closed = true;
+			luaext_sandbox_close_settle(sandbox, aside);
 		}
 
 		/*
@@ -386,6 +461,7 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		 * drained.
 		 */
 		luaext_proxy_release_abandoned(sandbox);
+		luaext_sandbox_close_settle(sandbox, aside);
 
 		/*
 		 * Every host resource a userdata stood for whose finaliser never ran (an
@@ -394,6 +470,7 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		 * Before the drain, so what they defer is drained.
 		 */
 		luaext_owned_release_all(sandbox, true);
+		luaext_sandbox_close_settle(sandbox, aside);
 
 		/* The shared record every released file handle points at is never written;
 		 * a released handle that was written would have lost its string for good. */
@@ -408,7 +485,14 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		 * marked closed and a destructor that touches it gets a ClosedSandboxError. This is
 		 * the one place that releases everything, whatever exit is pending.
 		 */
-		luaext_defer_final_drain(sandbox);
+		if (aside != NULL) {
+			/* The drain takes what is pending as the chain it adds to, and leaves the result pending. */
+			EG(exception) = aside->top;
+			aside->top = NULL;
+			luaext_defer_final_drain_later_above(sandbox);
+		} else {
+			luaext_defer_final_drain(sandbox);
+		}
 
 		/* After the drain: registry records are never read by finalisers, and the
 		 * proxy GC list they anchor is gone with the state. */
@@ -420,16 +504,76 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 			pefree(sandbox->claimed_globals, 1);
 			sandbox->claimed_globals = NULL;
 		}
-
-		zval_ptr_dtor(&sandbox->config_zv);
-		ZVAL_UNDEF(&sandbox->config_zv);
 	}
 	zend_catch
 	{
 		luaext_sandbox_reclaim_after_bailout(sandbox, lua_closed);
+
+		/*
+		 * The exception held aside is dropped, not released and not given back: a bailout is
+		 * unwinding, no destructor may run, and PHP does the same with the one it sets aside
+		 * around a destructor (it stays in the C frame that was cut off). The object store
+		 * frees it at the end of the request without running its destructor.
+		 */
+		if (aside != NULL) {
+			aside->top = NULL;
+		}
+
 		zend_bailout();
 	}
 	zend_end_try();
+}
+
+void luaext_sandbox_close_keeping_pending(luaext_sandbox *sandbox)
+{
+	luaext_sandbox_close_with(sandbox, NULL);
+}
+
+/*
+ * The close that ends a sandbox, by destruction, close() or the shutdown sweep. Whatever
+ * it throws is chained as PHP chains the exceptions of destructors that run one after the
+ * other: the newest on top, and the exception under way, if one is pending, at the bottom
+ * (luaext_exception_meet with LUAEXT_MEET_DESTRUCTION_ORDER, which also keeps a fatal
+ * exception above a catchable one while a call into Lua is open). Every step runs with
+ * nothing pending, so the engine does not refuse host code.
+ *
+ * An exit pending is left pending as it is: it ends the request, and nothing is delivered
+ * after it. The frame is the PHP user frame that released the sandbox (a function's end, an
+ * unset(), a destroyed Fiber) or an internal one (close(), the collector), and the guard
+ * puts a user frame where PHP puts it for a destructor (luaext_user_frame_guard); the last
+ * drain's own guard nests inside it.
+ */
+void luaext_sandbox_close(luaext_sandbox *sandbox)
+{
+	zend_object *under_way = EG(exception);
+	luaext_user_frame_guard guard;
+	luaext_close_aside aside;
+
+	if (sandbox->closed) {
+		return;
+	}
+
+	if (under_way != NULL && (zend_is_unwind_exit(under_way) || zend_is_graceful_exit(under_way))) {
+		luaext_sandbox_close_with(sandbox, NULL);
+
+		return;
+	}
+
+	luaext_user_frame_begin(&guard);
+
+	aside.top = under_way;
+	aside.guard = &guard;
+	EG(exception) = NULL;
+
+	luaext_sandbox_close_with(sandbox, &aside);
+
+	/* A close that returned before its last drain: nothing of it is pending, so the original is. */
+	if (aside.top != NULL) {
+		EG(exception) = aside.top;
+		aside.top = NULL;
+	}
+
+	luaext_user_frame_end(&guard);
 }
 
 /* -------------------------------------------------------------------------
@@ -735,7 +879,7 @@ static void luaext_sandbox_fail_construction(luaext_sandbox *sandbox)
 {
 	/* Nothing could enter while the constructor ran, so no call is open. */
 	LUAEXT_ASSERT(sandbox->in_lua == 0 && sandbox->in_php == 0);
-	luaext_sandbox_close(sandbox);
+	luaext_sandbox_close_keeping_pending(sandbox);
 	sandbox->construction = LUAEXT_CONSTRUCTION_DONE;
 }
 

@@ -83,8 +83,10 @@ void luaext_vfs_shutdown(luaext_sandbox *sandbox)
 		return;
 	}
 
+	/* Queued, not released: it may be the last reference to the backend, and its destructor
+	 * runs in the last drain (see luaext_output_shutdown). */
 	if (Z_TYPE(sandbox->filesystem_zv) == IS_OBJECT) {
-		zval_ptr_dtor(&sandbox->filesystem_zv);
+		luaext_defer_zval(sandbox, &sandbox->filesystem_zv);
 	}
 
 	ZVAL_UNDEF(&sandbox->filesystem_zv);
