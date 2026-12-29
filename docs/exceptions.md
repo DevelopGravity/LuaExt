@@ -70,6 +70,17 @@ suspends its Fiber leaves the call open, and until that call ends only the Fiber
 made it may enter the sandbox again; `interrupt()`, `isClosed()`, `stats()` and `limits()`
 still answer from any Fiber. See the [cookbook](cookbook.md) for the pattern that avoids it.
 
+## What a script reads of a host failure
+
+A host callback, a `FileSystem` backend, a module resolver, an object method or an output callback may throw. What a script can read of it depends on the class, by the same split as above:
+
+| The host throws | The script reads (`tostring`, `string.format("%s", ...)`, `<close>` arguments, tracebacks, anything else) |
+|---|---|
+| a `RuntimeError` of this extension, a `VfsError` included | its message, at most 8 KiB. A previous exception it carries is never shown |
+| anything else | `a host callback failed`, whatever the message, the class, the file, the line or the previous exceptions are, and also when the message is empty |
+
+The text of an unexpected failure may hold a credential or a path, so it stays with the host. The host loses nothing: it still gets the exception object itself, and a message it reads itself (an error value a script kept, raised again, reaches you as a `HostAbortError`) is the original text.
+
 ## Files left open at the end of a call
 
 A script's open files are flushed to your `FileSystem` when the outermost call ends. Every open file is tried, so one backend failure does not cost another file its write. What reaches you depends on what the backend threw:

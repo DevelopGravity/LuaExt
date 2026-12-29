@@ -111,6 +111,13 @@ typedef struct {
 	uint32_t magic;
 	uint8_t kind; /* luaext_err_kind */
 	bool fatal;
+
+	/*
+	 * Whether the message was copied from a host exception that is not a
+	 * RuntimeError of this extension. Its text belongs to the host and a script
+	 * reads a generic one instead; the host reads the message as it was.
+	 */
+	bool host_text;
 	zend_string *message;
 
 	/*

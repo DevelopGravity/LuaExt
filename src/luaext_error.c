@@ -75,6 +75,14 @@
  */
 #define LUAEXT_ERROR_DEGRADED_MESSAGE_MAX ((size_t)128)
 
+/*
+ * What a script reads in place of the text of a host exception that is not a
+ * RuntimeError of this extension. That text is the host's: it may hold a
+ * credential or a path. The host still gets the exception itself, and the
+ * message of an error it reads again keeps the original text.
+ */
+#define LUAEXT_ERROR_HOST_TEXT_GENERIC "a host callback failed"
+
 /* How many exceptions thrown by destructors a dropped host error drains. */
 #define LUAEXT_ERROR_DRAIN_LIMIT 16
 
@@ -272,6 +280,13 @@ static int luaext_error_tostring(lua_State *L)
 	 * names a live payload is read. */
 	if (error == NULL || error->message == NULL) {
 		lua_pushliteral(L, "luaext error");
+		return 1;
+	}
+
+	/* The only reader of the message a script has: the text of a host failure that is
+	 * not the host speaking to the script stays with the host. */
+	if (error->host_text) {
+		lua_pushliteral(L, LUAEXT_ERROR_HOST_TEXT_GENERIC);
 		return 1;
 	}
 
@@ -554,6 +569,7 @@ static bool luaext_fatal_latch_top(lua_State *L)
 	sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
 	sandbox->fatal.error.kind = error->kind;
 	sandbox->fatal.error.fatal = true;
+	sandbox->fatal.error.host_text = error->host_text;
 	sandbox->fatal.error.message = error->message != NULL ? zend_string_copy(error->message) : NULL;
 
 	if (Z_TYPE(error->php_exception) == IS_OBJECT) {
@@ -930,6 +946,7 @@ static void luaext_error_latch_host_exception(luaext_sandbox *sandbox, zend_obje
 	sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
 	sandbox->fatal.error.kind = (uint8_t)LUAEXT_ERR_ABORT;
 	sandbox->fatal.error.fatal = true;
+	sandbox->fatal.error.host_text = true;
 	sandbox->fatal.error.message =
 		zend_string_init(message != NULL ? ZSTR_VAL(message) : "", length, 1);
 	sandbox->fatal.error.retained_bytes = 0;
@@ -1188,6 +1205,14 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 		error = luaext_error_payload(L, -1);
 	}
 
+	/*
+	 * Decided by the class alone, never by what the message turns out to hold: an
+	 * empty one is the host's too, and so is one the later steps shorten or drop.
+	 */
+	if (error != NULL) {
+		error->host_text = fatal;
+	}
+
 	message = luaext_error_exception_message(sandbox, exception);
 
 	if (message != NULL) {
@@ -1211,7 +1236,12 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 		char plain[LUAEXT_ERROR_SCRIPT_MESSAGE_MAX];
 		size_t plain_length = MIN(message_length, sizeof(plain));
 
-		if (plain_length > 0) {
+		if (fatal) {
+			/* No payload to mark: the string is all the script can get, and the
+			 * exception stays pending for the host. */
+			plain_length = sizeof(LUAEXT_ERROR_HOST_TEXT_GENERIC) - 1;
+			memcpy(plain, LUAEXT_ERROR_HOST_TEXT_GENERIC, plain_length);
+		} else if (plain_length > 0) {
 			memcpy(plain, ZSTR_VAL(message), plain_length);
 		}
 
