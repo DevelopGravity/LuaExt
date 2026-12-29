@@ -513,7 +513,7 @@ static luaext_proxy_box *luaext_proxy_box_at(lua_State *L, int index)
  * times: size and metatable are checked before the box is followed, and a box
  * already settled holds NULL.
  */
-static int luaext_proxy_release(lua_State *L)
+int luaext_proxy_release(lua_State *L)
 {
 	luaext_proxy_box *box;
 
@@ -790,7 +790,8 @@ static int luaext_proxy_new_call(lua_State *L)
 
 	if (EG(exception) != NULL) {
 		/* Init SUCCEEDED, so the zval holds a fresh object this raise would
-		 * strand; the defer queue carries it to the next boundary drain. */
+		 * strand; the defer queue carries it to the next callback window or the
+		 * outermost drain. */
 		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
 		luaext_proxy_unpin(sandbox, L, cls);
@@ -889,8 +890,9 @@ static const char *luaext_proxy_operand_name(luaext_sandbox *sandbox, lua_State 
  * Keeps BOTH operands anchored on the stack: removing the left proxy's only
  * anchor would let a mid-call GC finalise it while its zend_object is in use
  * as the receiver — survivable only because the defer queue holds the
- * reference until a drain that cannot run while in_lua > 0, and that is
- * nothing to lean on. The right operand converts from a pushed copy instead;
+ * reference until a drain, and the callback window that drains it runs after
+ * the dispatch has finished with the receiver, which is nothing to lean on.
+ * The right operand converts from a pushed copy instead;
  * slots 1-2 stay put.
  */
 static int luaext_proxy_call_binary(lua_State *L, luaext_proxy_ud *left, zend_function *method,

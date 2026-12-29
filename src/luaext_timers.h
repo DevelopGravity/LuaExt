@@ -34,6 +34,7 @@
 #ifndef LUAEXT_TIMERS_H
 #define LUAEXT_TIMERS_H
 
+#include "luaext_defer.h"
 #include "luaext_types.h"
 
 #include <zend_exceptions.h>
@@ -211,12 +212,17 @@ void luaext_timers_crossing_end(luaext_sandbox *sandbox, const luaext_host_cross
 static inline void luaext_host_zval_release(luaext_sandbox *sandbox, zval *value)
 {
 	luaext_host_crossing crossing;
+	const zend_op *held_opline;
+	/* With an exception pending the chain goes on into the script, so a fatal one a
+	 * destructor throws is ranked above a catchable one (luaext_exception_put_back). */
+	zend_object *held = luaext_exception_hold_aside(sandbox, &held_opline);
 
 	luaext_timers_crossing_begin(sandbox, 0, &crossing);
 	sandbox->in_host_service++;
 	zval_ptr_dtor(value);
 	sandbox->in_host_service--;
 	luaext_timers_crossing_end(sandbox, &crossing);
+	luaext_exception_put_back(sandbox, held, held_opline, false);
 }
 
 /*
@@ -336,6 +342,21 @@ double luaext_timers_wall_seconds(const luaext_sandbox *sandbox);
  */
 void luaext_timers_request(luaext_sandbox *sandbox, luaext_irq_reason reason);
 
+/*
+ * Whether a finaliser of the script must wait where it is asked: the collector is
+ * parked around a callback's result push, a host frame or nested scope is open. The
+ * question luaext_finalizers_deferred() answers, with no effect, for the callback
+ * window.
+ */
+bool luaext_finalizers_would_defer(const luaext_sandbox *sandbox);
+
+/*
+ * Count a finaliser start and look after the watchdog, as the collector does when
+ * it is allowed one. Called by whoever runs the queue other than through the
+ * collector, immediately before it does, so luaext_pcall_internal sees every start.
+ */
+void luaext_finalizers_note_start(luaext_sandbox *sandbox);
+
 /* The always-armed count hook. Installed at construction, never removed. */
 void luaext_timers_hook(lua_State *L, lua_Debug *ar);
 
@@ -358,6 +379,13 @@ void luaext_timers_hook(lua_State *L, lua_Debug *ar);
  * gets past.
  */
 bool luaext_timers_throw_if_interrupted(luaext_sandbox *sandbox);
+
+/*
+ * Whether the sticky interrupt flag is already raised, by the watchdog thread,
+ * interrupt(), an output limit or a host abort, and not yet thrown. One relaxed
+ * load. luaext_timers_final_check() does not report it: it asks the clocks only.
+ */
+bool luaext_timers_interrupt_flagged(const luaext_sandbox *sandbox);
 
 /*
  * Sample the deadline once, raising the sticky flag if a budget is spent.

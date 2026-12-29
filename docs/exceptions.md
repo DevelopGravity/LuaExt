@@ -70,6 +70,18 @@ suspends its Fiber leaves the call open, and until that call ends only the Fiber
 made it may enter the sandbox again; `interrupt()`, `isClosed()`, `stats()` and `limits()`
 still answer from any Fiber. See the [cookbook](cookbook.md) for the pattern that avoids it.
 
+## Files left open at the end of a call
+
+A script's open files are flushed to your `FileSystem` when the outermost call ends. Every open file is tried, so one backend failure does not cost another file its write. What reaches you depends on what the backend threw:
+
+| The backend's `write()` throws | `eval()` / `call()` |
+|---|---|
+| a `VfsError`, or another `RuntimeError` of this extension | returns normally: nothing is left to hear it |
+| anything else (a `LogicException`, a database error, a fatal exception) | throws the first of them; later ones are on its `getPrevious()` chain unless they share a previous exception with it (then they are released after the call), and no result is returned |
+| `exit()`, or the Fiber running it destroyed | the request ends; the files not yet flushed are released without a backend call |
+
+If the call had already ended with an exception (a script error, a limit, an interrupt), that exception is thrown, and the flush's exception is on its `getPrevious()` chain, unless the two share a previous exception (then the flush's is released after the call), or the flush's exception was built with the call's own as its previous (then the flush's is thrown, with the call's own beneath it).
+
 ## Reading a failure
 
 `LuaThrowable` adds five accessors on top of `Throwable`:

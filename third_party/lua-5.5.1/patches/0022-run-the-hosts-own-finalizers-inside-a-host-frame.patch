@@ -1,0 +1,360 @@
+Subject: run the host's own finalizers inside a host frame
+
+Patch 0015 makes the collector leave every queued finalizer alone while a host
+frame is open, and patch 0017 lets the host run them once it returns to a window
+that may. One host callback that stays open for a long time and calls back into
+Lua many times (array_map, a sort with a Lua comparator, an event loop) never
+reaches that window, so what the script drops during it (caught errors, object
+proxies, callables, and the memory behind them) waits for the end of the call and
+fills the memory limit.
+
+Most of the extension's finalizers run no script code and no host PHP: an error
+value's, a callable's and a proxy's only hand a reference to the host's own queue
+and give a charge back. They are safe wherever the collector runs, and need no
+limit to stop them. The collector now calls those, and only those, where it was
+refused ('callhostonlyfinalizers'), asking the extension two questions: whether a
+finalizer is one of them ('luaext_gc_is_host_only', by the C function's address,
+which is read from the object's '__gc' exactly as 'GCTM' reads it, so nothing a
+script can rewrite decides) and whether the host is parking the collector for a
+walk it is making ('luaext_host_finalizers_allowed'). A script may give one of
+these functions to a table of its own, or call one by hand; each proves a value is
+its own before it follows it, and on any other does nothing. What a script wrote
+as '__gc' is never called here.
+
+The walk runs the extension's own finalizers batch by batch. A cycle appends the
+objects it separates to 'tobefnz' as one batch, newest-marked first, the order
+'GCTM' calls them in and the one a script relies on (an owner whose __gc uses the
+proxy it holds is marked after the proxy, so it is called first and finds the
+proxy alive), and the first object of each batch carries a mark bit ('BATCHBIT',
+the free bit 7, set in 'separatetobefnz', cleared by 'udata2finalize' when the
+object leaves, and handed to its successor when its holder is taken from the
+middle). Within a batch the walk stops running at the first object whose finalizer
+is the script's (or any other that stays queued): what stands behind it in that
+batch may be reached by it, and running a proxy that stands behind a waiting
+finalizer of the script would settle it before its owner could use it. The next
+batch starts afresh, so one finalizer of the script that waits no longer holds back
+every host value queued after it.
+
+That is sound because a host value reachable from a waiting object is never
+separated into a later batch than the waiting object. Incremental and major
+collections start every cycle with 'restartcollection', which marks everything in
+'tobefnz' and what it reaches before the atomic step separates anything. A minor
+collection does not, and 'markold' marks only the OLD1 objects of 'tobefnz': a
+waiting object of another age is white after the sweep of its own batch, so what
+only it reaches would be separated in a later batch. 'atomic' therefore marks
+'tobefnz' again before it separates, in minor mode (the marking 'restartcollection'
+does), and nothing a waiting object reaches is white then. Both changes are needed:
+without the marking an owner's '__gc' can find its proxy already finalized in
+generational mode, and without the batches a single finalizer of the script holds
+back everything queued after it. A change of mode between cycles goes through
+'entergen' (a complete cycle that starts with 'restartcollection') or 'minor2inc'
+(a sweep followed by cycles that start with it); an old waiting object is black and
+reaches only old objects, which no minor collection separates. The bit is kept only
+while the object is in 'tobefnz', and the bits above 'maskgcbits' survive every
+sweep and every change of color or age, so nothing else reads or keeps it. The
+cost is a walk of the whole waiting list when the refused walk runs (it can no
+longer stop at the first blocked object) and one more marking of 'tobefnz' per
+minor collection.
+
+An object is taken from wherever it stands in 'tobefnz'. It is put at the head and
+'GCTM' is called, which takes the head with 'udata2finalize', so it is relinked
+into 'allgc', its FINALIZEDBIT cleared, made white in a sweep phase and noted in
+'firstold1' when OLD1, by the code that already does that for the head. That is
+sound because nothing points into 'tobefnz' except the sweep cursor, which
+exists only in GCSswptobefnz, and the new calls are made only where the collector
+itself calls finalizers, never there:
+ * incremental mode, and the major collections of generational mode (which step
+   as incremental ones): in 'GCScallfin', after every sweep has ended. Every
+   object of 'tobefnz' was marked and swept to the current white, the same as the
+   head, and no gray list is live.
+ * minor generational mode: in 'finishgencycle', after 'sweepgen' has aged
+   'tobefnz' and the gray lists are corrected. Ages are per object, and
+   'tobefnz' has no 'survival' or 'old1' pointer of its own (as 'finobj' does), so
+   removing an element from the middle corrects nothing.
+The relative order of the objects left in 'tobefnz' is unchanged. An object that
+leaves 'tobefnz' and is finalized once is a normal object again, as for any
+finalizer; a finalizer of the script that runs later may reach one, and the
+extension's accessors refuse a value whose payload was settled.
+
+'luaD_checkminstack' guarantees the stack and CallInfos the call needs, so the
+call allocates nothing that can fail; these functions raise nothing. Were one to,
+the object has already left 'tobefnz', and 'GCTM' treats the error as for any
+finalizer. Nothing runs in an emergency collection, as before.
+
+'luaext_gc_call_pending_host_finalizers' is the same run for a host that wants it
+from a window when the collector was refused during a walk and the walk has
+ended; it declines in the same states as 'luaext_gc_call_pending_finalizers'.
+'luaext_gc_finalizers_pending' says whether anything waits.
+
+Guarded by LUAEXT_LUA_HOOKS, so a build without it is byte-identical to stock
+upstream Lua.
+
+--- a/src/lgc.c	2026-12-29 12:00:00
++++ b/src/lgc.c	2026-12-29 12:00:00
+@@ -46,7 +46,21 @@
+ /* mask with all GC bits */
+ #define maskgcbits      (maskcolors | AGEBITS)
+ 
++#if LUAEXT_LUA_HOOKS
++/*
++** luaext: the first object of each batch 'separatetobefnz' appends to
++** 'tobefnz' carries this bit (the free bit 7, which only Lua's own test
++** build uses and which this tree never compiles). 'callhostonlyfinalizers'
++** reads it to tell where one batch ends and the next begins. It is kept only
++** while the object is in 'tobefnz': 'udata2finalize' clears it when the object
++** leaves, and 'callhostonlyfinalizers' hands it to the successor first when
++** the holder leaves from the middle. Every sweep and every change of color or
++** age keeps the bits above 'maskgcbits', so nothing else touches it.
++*/
++#define BATCHBIT	TESTBIT
++#endif
+ 
++
+ /* macro to erase all color bits then set only the current white bit */
+ #define makewhite(g,x)	\
+   (x->marked = cast_byte((x->marked & ~maskcolors) | luaC_white(g)))
+@@ -951,6 +965,9 @@
+   o->next = g->allgc;  /* return it to 'allgc' list */
+   g->allgc = o;
+   resetbit(o->marked, FINALIZEDBIT);  /* object is "normal" again */
++#if LUAEXT_LUA_HOOKS
++  resetbit(o->marked, BATCHBIT);  /* it no longer starts a batch of 'tobefnz' */
++#endif
+   if (issweepphase(g))
+     makewhite(g, o);  /* "sweep" object */
+   else if (getage(o) == G_OLD1)
+@@ -1125,7 +1142,150 @@
+ #endif
+ 
+ 
++#if LUAEXT_LUA_HOOKS
+ /*
++** luaext: call, from the queue the collector had to leave ('deferfinalizers'
++** answered yes), only the finalizers the extension itself owns that run
++** neither script code nor host PHP (see 'luaext_gc_is_host_only'). They hand
++** what they hold to the host's own queue and touch no Lua value of the script,
++** so they may run where a script finalizer may not, in the middle of a host
++** callback. What the script wrote as '__gc' is never run here.
++**
++** 'tobefnz' is a sequence of batches, one for each call of 'separatetobefnz',
++** and the first object of each carries 'BATCHBIT'. Within a batch the order is the
++** one 'GCTM' would call them in (newest-marked first), which a script can rely on:
++** an owner whose '__gc' uses the proxy it holds was marked after that proxy, so it
++** stands before it and is called first, and finds the proxy alive. So the walk
++** STOPS RUNNING at the first object of a batch whose finalizer is not one of
++** those (or is not gone): the rest of that batch stays queued behind it, since
++** any of it may be reached by that finalizer. The next batch starts afresh. That
++** is sound because an object reachable from a waiting object is never separated
++** into a later batch than the waiting object:
++**   - incremental and major collections start each cycle with
++**     'restartcollection', which marks everything in 'tobefnz' and so what it
++**     reaches, before the cycle's atomic step separates anything;
++**   - a minor collection does not restart, and 'markold' marks only the OLD1
++**     objects of 'tobefnz', while a waiting object of any other age is white after
++**     the sweep that followed its own batch. 'atomic' therefore marks 'tobefnz'
++**     again before it separates, in that mode (the same marking 'restartcollection'
++**     does), and what the waiting objects reach is no longer white;
++**   - a change of mode between cycles goes through 'entergen' (a complete cycle
++**     that starts with 'restartcollection') or 'minor2inc' (which only sweeps and
++**     is followed by a cycle that starts with 'restartcollection'); a waiting
++**     object that is old is black and reaches only old objects, which no minor
++**     collection separates;
++**   - what is reached after the waiting object was marked is marked by the write
++**     barrier, as for any black object.
++** The cost: the refused walk visits every waiting object (it cannot stop at the
++** first that is blocked, because a later batch may start behind it), and a minor
++** collection marks 'tobefnz' once more. Neither runs any code.
++**
++** An object is chosen by looking up its '__gc' exactly as 'GCTM' does and
++** comparing the C function's ADDRESS; no field, name or metatable a script can
++** rewrite decides it. A script may give one of these functions to a table of
++** its own, or call one by hand: each checks what it is handed before it reads
++** it, so on a value that is not its own it does nothing.
++**
++** The chosen object is put at the head of 'tobefnz' and 'GCTM' is called, which
++** takes the head with 'udata2finalize'. So the object is relinked into 'allgc',
++** its FINALIZEDBIT cleared and, in a sweep phase, made white, or, when OLD1,
++** noted in 'firstold1', by the very code that does it for the head. Taking it
++** from the middle is sound because nothing points into 'tobefnz' except the
++** sweep cursor, and that exists only in GCSswptobefnz, a state the two callers
++** are never in:
++**   incremental (and the major generational collections, which step as
++**     incremental ones): 'GCScallfin', after every sweep has ended. All objects
++**     of 'tobefnz' have been marked and swept to the current white, the same as
++**     the head.
++**   minor generational: 'finishgencycle', after 'sweepgen' has aged 'tobefnz'
++**     and the lists have been corrected. The ages are per object; 'tobefnz' has
++**     no 'survival' or 'old1' pointer of its own (unlike 'finobj'), so no
++**     pointer needs correcting when an element leaves the middle.
++** These are the places the collector itself calls finalizers; it is not called
++** from anywhere else. The script's own finalizers keep their relative order and
++** stay queued for the window that may run them. An object that starts a batch
++** and leaves from the middle hands 'BATCHBIT' to its successor first (the rest
++** of its batch, or the first object of the next, which has it already); 'GCTM'
++** then clears it on the object itself.
++**
++** 'luaD_checkminstack' leaves room for the call (twenty slots and two CallInfos
++** exist before it starts), so the call itself allocates nothing that can fail.
++** These functions raise nothing; if a future one did, the object has already
++** left 'tobefnz' and GCTM's rules for an error apply, as for any finalizer.
++*/
++static void callhostonlyfinalizers (lua_State *L) {
++  global_State *g = G(L);
++  GCObject **link = &g->tobefnz;
++  int blocked = 0;  /* an object of the current batch stays queued */
++  if (g->tobefnz == NULL || g->gcemergency || !luaext_host_finalizers_allowed(L) ||
++      !luaD_checkminstack(L))
++    return;
++  g->gcstopem = 0;  /* ok collections during finalizers, as in 'GCScallfin' */
++  while (*link != NULL) {
++    GCObject *o = *link;
++    TValue v;
++    const TValue *tm;
++    if (testbit(o->marked, BATCHBIT))
++      blocked = 0;  /* a new batch starts here */
++    else if (blocked) {  /* behind a finalizer that stays queued, in its batch */
++      link = &o->next;
++      continue;
++    }
++    setgcovalue(L, &v, o);
++    tm = luaT_gettmbyobj(L, &v, TM_GC);
++    if (ttislcf(tm) && luaext_gc_is_host_only(fvalue(tm))) {
++      if (testbit(o->marked, BATCHBIT) && o->next != NULL)
++        l_setbit(o->next->marked, BATCHBIT);  /* its batch goes on, or the next starts */
++      *link = o->next;  /* take it out of the middle... */
++      o->next = g->tobefnz;  /* ...and put it at the head, */
++      g->tobefnz = o;
++      GCTM(L);  /* where 'udata2finalize' takes it; 'link' now holds its old successor */
++    }
++    else {
++      if (!notm(tm))
++        blocked = 1;  /* a finalizer that stays queued: the rest of its batch waits */
++      link = &o->next;  /* (no finalizer any more: neither runs nor blocks) */
++    }
++  }
++}
++
++
++/*
++** luaext: whether any finalizer waits. Lets the host see, before its call,
++** that a collection would have something to run.
++*/
++int luaext_gc_finalizers_pending (lua_State *L) {
++  return G(L)->tobefnz != NULL;
++}
++
++
++/*
++** luaext: the host's window for 'callhostonlyfinalizers', for a collector step
++** that was refused while the host could not allow even those (an argument or
++** result walk) and has since ended. Same contract and same states as
++** 'luaext_gc_call_pending_finalizers' (see there for why each is refused), and
++** the same return: zero only when the collector is mid-cycle and the caller
++** should try again later. The script's own finalizers are left queued.
++*/
++int luaext_gc_call_pending_host_finalizers (lua_State *L) {
++  global_State *g = G(L);
++  if (g->tobefnz == NULL || g->gcstp != 0 || g->gcemergency)
++    return 1;
++  if (g->gcstopem != 0)
++    return 0;
++  if (g->gckind == KGC_INC) {
++    if (g->gcstate != GCSpause && g->gcstate != GCScallfin)
++      return 0;
++  }
++  else if (g->gckind != KGC_GENMINOR || g->gcstate != GCSpropagate)
++    return 0;
++  callhostonlyfinalizers(L);
++  return 1;
++}
++#endif
++
++
++/*
+ ** find last 'next' field in list 'p' list (to add elements in its end)
+ */
+ static GCObject **findlast (GCObject **p) {
+@@ -1146,6 +1306,9 @@
+   GCObject *curr;
+   GCObject **p = &g->finobj;
+   GCObject **lastnext = findlast(&g->tobefnz);
++#if LUAEXT_LUA_HOOKS
++  GCObject **batchstart = lastnext;  /* where this batch's first object will go */
++#endif
+   while ((curr = *p) != g->finobjold1) {  /* traverse all finalizable objects */
+     lua_assert(tofinalize(curr));
+     if (!(iswhite(curr) || all))  /* not being collected? */
+@@ -1159,6 +1322,10 @@
+       lastnext = &curr->next;
+     }
+   }
++#if LUAEXT_LUA_HOOKS
++  if (*batchstart != NULL)  /* did this call append anything? */
++    l_setbit((*batchstart)->marked, BATCHBIT);  /* its first object starts a batch */
++#endif
+ }
+ 
+ 
+@@ -1418,6 +1585,10 @@
+   if (g->tobefnz != NULL && !g->gcemergency && !deferfinalizers(L) &&
+       luaD_checkminstack(L))
+     callallpendingfinalizers(L);
++#if LUAEXT_LUA_HOOKS
++  else
++    callhostonlyfinalizers(L);  /* refused: only the host's own run */
++#endif
+ }
+ 
+ 
+@@ -1675,6 +1846,14 @@
+   /* registry and global metatables may be changed by API */
+   markvalue(g, &g->l_registry);
+   markmt(g);  /* mark global metatables */
++#if LUAEXT_LUA_HOOKS
++  /* A minor collection does not restart the cycle ('restartcollection' marks the
++  ** objects still waiting in 'tobefnz' there), and 'markold' marks only the old
++  ** ones among them, so a waiting object that is not old would be white here and
++  ** what only it reaches would be separated below, in a later batch than it. */
++  if (g->gckind == KGC_GENMINOR)
++    markbeingfnz(g);
++#endif
+   propagateall(g);  /* empties 'gray' list */
+   /* remark occasional upvalues of (maybe) dead threads */
+   remarkupvals(g);
+@@ -1798,6 +1977,9 @@
+       }
+       else {  /* no more finalizers or emergency mode or not enough stack
+                  to run finalizers */
++#if LUAEXT_LUA_HOOKS
++        callhostonlyfinalizers(L);  /* refused: only the host's own run */
++#endif
+         g->gcstate = GCSpause;  /* finish collection */
+         stepresult = step2pause;
+       }
+--- a/src/luaext_lua_hooks.h	2026-12-29 12:00:00
++++ b/src/luaext_lua_hooks.h	2026-12-29 12:00:00
+@@ -63,6 +63,24 @@
+    when the collector is mid-cycle (mark or sweep) and the caller should try
+    again later; non-zero when the queue was run, was empty or must be left. */
+ extern int luaext_gc_call_pending_finalizers(struct lua_State *L);
++/* Non-zero when 'finalizer', the C function a light C value gives as '__gc', is
++   one of the extension's own that runs neither script code nor host PHP: it
++   hands what it holds to the host's own queue and nothing more. Defined by the
++   extension (src/luaext_defer.c). Decided by the function's address alone. */
++extern int luaext_gc_is_host_only(int (*finalizer)(struct lua_State *L));
++/* Non-zero when finalizers of that kind may run now although
++   'luaext_finalizers_deferred' made the collector leave the queue alone: the
++   host is not parking the collector (an argument or result walk, or no call at
++   all). Defined by the extension (src/luaext_timers.c). Counts nothing and has
++   no effect of its own. */
++extern int luaext_host_finalizers_allowed(struct lua_State *L);
++/* Non-zero when finalizers wait in the queue of objects to be finalized.
++   Defined by lgc.c. */
++extern int luaext_gc_finalizers_pending(struct lua_State *L);
++/* Runs, now, only the finalizers luaext_gc_is_host_only() names, from the queue
++   the collector left. Defined by lgc.c. Returns zero only when the collector is
++   mid-cycle and the caller should try again later. */
++extern int luaext_gc_call_pending_host_finalizers(struct lua_State *L);
+ #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
+ /* The hot-path load is relaxed: it only answers "is anything pending?", and
+    costs nothing when nothing is. Ordering is established on the slow path

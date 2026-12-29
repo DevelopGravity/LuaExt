@@ -111,7 +111,7 @@ $cases = [
 foreach ($cases as [$trigger, $entry, $reenter, $finaliser]) {
 	$backend = new Backend();
 	$sandbox = new Sandbox(new SandboxConfig(
-		capabilities: (new Capabilities())->with(vfs: true),
+		capabilities: (new Capabilities())->with(vfs: true, gcControl: true),
 		filesystem: $backend,
 		limits: new Limits(cpuSeconds: 20.0, wallClockSeconds: 25.0, memoryBytes: 32 * 1024 * 1024),
 	));
@@ -126,7 +126,7 @@ foreach ($cases as [$trigger, $entry, $reenter, $finaliser]) {
 		 * destructor runs mid-loop, never at the callback's own return.
 		 */
 		'queue' => static function () use (&$sandbox): void {
-			(void) $sandbox->eval('collectgarbage()', '=queue');
+			(void) $sandbox->eval('collectgarbage() collectgarbage("stop")', '=queue');
 
 			gc_collect_cycles();
 			new Cycle(true);
@@ -146,7 +146,7 @@ foreach ($cases as [$trigger, $entry, $reenter, $finaliser]) {
 	Cycle::$caught = [];
 
 	try {
-		(void) $sandbox->eval("probe = 'never ran'\nsetmetatable({}, {__gc = function() probe = 'started' $finaliser probe = 'finished' end})\nhost.queue()\n" . $triggers[$trigger] . "\nlocal garbage for i = 1, 400000 do garbage = {i} end", '=outer');
+		(void) $sandbox->eval("probe = 'never ran'\nsetmetatable({}, {__gc = function() probe = 'started' $finaliser probe = 'finished' end})\nhost.queue()\ncollectgarbage('restart')\n" . $triggers[$trigger] . "\nlocal garbage for i = 1, 400000 do garbage = {i} end", '=outer');
 		$outcome = 'returned';
 	} catch (Throwable $error) {
 		$outcome = (new ReflectionClass($error))->getShortName();

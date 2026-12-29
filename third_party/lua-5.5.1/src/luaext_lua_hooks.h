@@ -63,6 +63,24 @@ extern int luaext_finalizers_deferred(struct lua_State *L);
    when the collector is mid-cycle (mark or sweep) and the caller should try
    again later; non-zero when the queue was run, was empty or must be left. */
 extern int luaext_gc_call_pending_finalizers(struct lua_State *L);
+/* Non-zero when 'finalizer', the C function a light C value gives as '__gc', is
+   one of the extension's own that runs neither script code nor host PHP: it
+   hands what it holds to the host's own queue and nothing more. Defined by the
+   extension (src/luaext_defer.c). Decided by the function's address alone. */
+extern int luaext_gc_is_host_only(int (*finalizer)(struct lua_State *L));
+/* Non-zero when finalizers of that kind may run now although
+   'luaext_finalizers_deferred' made the collector leave the queue alone: the
+   host is not parking the collector (an argument or result walk, or no call at
+   all). Defined by the extension (src/luaext_timers.c). Counts nothing and has
+   no effect of its own. */
+extern int luaext_host_finalizers_allowed(struct lua_State *L);
+/* Non-zero when finalizers wait in the queue of objects to be finalized.
+   Defined by lgc.c. */
+extern int luaext_gc_finalizers_pending(struct lua_State *L);
+/* Runs, now, only the finalizers luaext_gc_is_host_only() names, from the queue
+   the collector left. Defined by lgc.c. Returns zero only when the collector is
+   mid-cycle and the caller should try again later. */
+extern int luaext_gc_call_pending_host_finalizers(struct lua_State *L);
 #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
 /* The hot-path load is relaxed: it only answers "is anything pending?", and
    costs nothing when nothing is. Ordering is established on the slow path

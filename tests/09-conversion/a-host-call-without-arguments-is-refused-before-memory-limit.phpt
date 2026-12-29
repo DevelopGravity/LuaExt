@@ -24,12 +24,12 @@ use DevelopGravity\LuaExt\LuaMethod;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
 
-// The PHP objects behind finalised proxies are released only when the outermost
-// call returns, and the sandbox's own budget does not count them. A loop that makes
-// and drops them therefore grows PHP's memory with Lua's staying small, so the
-// check against PHP's own headroom is all that stands between the loop and an
-// uncatchable "Allowed memory size exhausted". It must hold with and without
-// arguments.
+// The sandbox's own budget does not count the PHP objects behind the proxies a
+// script keeps. A loop that makes and keeps them therefore grows PHP's memory much
+// faster than Lua's, so the check against PHP's own headroom is all that stands
+// between the loop and an uncatchable "Allowed memory size exhausted". It must hold
+// with and without arguments, and the sandbox must work again once the refused
+// script has let go of them.
 
 final class Small
 {
@@ -56,11 +56,11 @@ final class Small
 }
 
 $cases = [
-	'callback, no argument' => 'while true do local o = host.row() end',
-	'callback, one argument' => 'local i = 0 while true do i = i + 1 local o = host.rowfor(i) end',
-	'static factory' => 'while true do local o = Small.make() end',
-	'constructor' => 'while true do local o = Small.new() end',
-	'instance method' => 'local o = Small.new() while true do local p = o:next() end',
+	'callback, no argument' => 'local kept = {} while true do kept[#kept + 1] = host.row() end',
+	'callback, one argument' => 'local kept = {} while true do kept[#kept + 1] = host.rowfor(#kept) end',
+	'static factory' => 'local kept = {} while true do kept[#kept + 1] = Small.make() end',
+	'constructor' => 'local kept = {} while true do kept[#kept + 1] = Small.new() end',
+	'instance method' => 'local o, kept = Small.new(), {} while true do kept[#kept + 1] = o:next() end',
 ];
 
 foreach ($cases as $name => $script) {

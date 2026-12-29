@@ -74,6 +74,56 @@ bool luaext_alloc_under_pressure(luaext_sandbox *sandbox);
  */
 bool luaext_alloc_within_reserve(const luaext_sandbox *sandbox, size_t bytes);
 
+/* The two places that ask whether PHP's memory is short; each has its own floor. */
+typedef enum {
+	LUAEXT_HOST_PRESSURE_WINDOW = 0, /* a host callback's return */
+	LUAEXT_HOST_PRESSURE_RETURN = 1, /* the outermost call's return */
+} luaext_host_pressure_site;
+
+/*
+ * Whether PHP's own memory is short: a limit is set, real usage
+ * (zend_memory_usage(true)) is within the larger of 4 MiB and an eighth of it, and
+ * used bytes (zend_memory_usage(false)) have grown by a sixteenth of it above a floor.
+ * The floor follows used bytes down and is set by luaext_alloc_host_pressure_collected(),
+ * after the drain that follows a collection, so the objects the collection released
+ * are not counted as growth. Asked after the queue that already exists has been
+ * drained. Makes no ZendMM collection of its own and changes nothing but the floor.
+ */
+bool luaext_alloc_host_under_pressure(luaext_sandbox *sandbox, luaext_host_pressure_site site);
+
+/* Set the floor of `site` to PHP's used bytes now. */
+void luaext_alloc_host_pressure_collected(luaext_sandbox *sandbox, luaext_host_pressure_site site);
+
+/*
+ * The bytes the ceiling is raised by for one run of waiting finalisers, at the start
+ * of a call whose sandbox the finalisers' own garbage has filled.
+ */
+#define LUAEXT_ALLOC_RECOVERY_RESERVE ((size_t)64 * 1024)
+
+/*
+ * Whether the ledger stands above the line the pressure test uses (an eighth of the
+ * limit is kept free). A plain comparison with no memory of earlier asks, unlike
+ * luaext_alloc_under_pressure(); a limit of zero never does.
+ */
+bool luaext_alloc_above_reserve_line(const luaext_sandbox *sandbox);
+
+/*
+ * Raise the ceiling by LUAEXT_ALLOC_RECOVERY_RESERVE until luaext_alloc_recovery_end(),
+ * and say whether it was raised. Refused (false, nothing changed) when there is no
+ * limit, a raise is already open, or the ledger already stands past the limit by more
+ * than the reserve. The ceiling during the run is the limit plus the reserve, an
+ * absolute line and not a grant that stacks: whatever a finaliser keeps, the ledger
+ * never stands above it, so a script that kept the reserve (data a finaliser made and
+ * holds) gains no second one and only refuses its own later allocations, and nothing
+ * is ever added to the ceiling that later code sees. The caller calls
+ * luaext_alloc_recovery_end() on every path out when this answers true.
+ */
+bool luaext_alloc_recovery_begin(luaext_sandbox *sandbox);
+
+/* Put the ceiling back. The ledger may stand above it afterwards; allocations then
+ * refuse until it falls, as after Sandbox::setLimits() lowers the limit. */
+void luaext_alloc_recovery_end(luaext_sandbox *sandbox);
+
 /* Record the ledger's size after a collection that really ran, for the pressure test. */
 void luaext_alloc_pressure_collected(luaext_sandbox *sandbox);
 

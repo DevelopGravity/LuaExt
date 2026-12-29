@@ -82,6 +82,13 @@ void luaext_error_init(luaext_sandbox *sandbox);
 bool luaext_error_is_ready(const luaext_sandbox *sandbox);
 
 /*
+ * The __gc of an error value, exposed for luaext_finalizer_is_host_only() to
+ * compare by address. Never call it: the collector does, and a script under
+ * debugMutate can by hand with any value, which it proves its own before use.
+ */
+int luaext_error_gc(lua_State *L);
+
+/*
  * Push a luaext_error_ud describing `kind` and raise it with lua_error().
  * Does not return.
  *
@@ -245,5 +252,34 @@ int luaext_error_traceback_handler(lua_State *L);
  * matching LuaThrowable::getLuaTrace(), or null when there is none.
  */
 void luaext_error_trace_to_zval(lua_State *L, int index, zval *out);
+
+/*
+ * Settles a protected call that failed while this frame held a host exception it
+ * had set aside (the callback window, luaext_phpcall.c): Lua's error is on top of
+ * the stack and this frame owns one reference to `exception`, which is consumed.
+ * Never returns. Lua's own error is the one that reaches the script and the host
+ * (a breach is latched and delivered as its own class); the host exception is
+ * released exactly once, never on top of what is pending, and is not chained
+ * beneath the breach. With `fatal` it is latched instead, as for a failed push.
+ * The order of the cases is documented where it is defined.
+ */
+ZEND_NORETURN void luaext_error_raise_after_failed_push(lua_State *L, luaext_sandbox *sandbox,
+														zend_object *exception, bool fatal);
+
+/*
+ * Whether what is pending ends the call and must not be cleared: the exit sentinel
+ * or a fatal exception (anything but a RuntimeError).
+ */
+bool luaext_error_pending_is_final(void);
+
+/*
+ * Clears what is pending and a script may catch, running its destructors as host
+ * code and clearing what they leave behind, up to the bound used everywhere an
+ * exception is dropped. A final exception (luaext_error_pending_is_final) is never
+ * cleared, and is looked for again before every clear, since the destructor of the
+ * one just cleared can leave one behind. Returns true when what is pending afterwards
+ * is final; false with an exception still pending means the bound was reached.
+ */
+bool luaext_error_drain_pending(luaext_sandbox *sandbox);
 
 #endif /* LUAEXT_ERROR_H */

@@ -158,6 +158,21 @@ static void luaext_function_invoke(zval *this_zv, zval *return_value, zval *args
 	}
 
 	/*
+	 * Before the interpreter is read or anything is pushed: the drain it may run
+	 * calls destructors, which can close the sandbox or release this handle's
+	 * function, so the handle is checked again after it.
+	 */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	sandbox = luaext_function_sandbox(function);
+
+	if (sandbox == NULL) {
+		RETURN_THROWS();
+	}
+
+	/*
 	 * The state luaext_exec_pcall() will resolve for itself, not sandbox->L.
 	 * Those differ while a coroutine is running, and a host callback invoked
 	 * from inside one can reach here: pushing the function on the main thread

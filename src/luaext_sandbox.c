@@ -359,15 +359,11 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		}
 
 		/*
-		 * Whatever proxy the finalisers never reached: an abandoned state's, whose
-		 * finalisers never run (the heap's loss is the price documented above; the
-		 * objects need not be lost with it), and those whose metatable lost its
-		 * __gc under debugMutate, which lua_close() freed without a word to the
-		 * list. The list owns every payload, so this is the one place they are
-		 * released; each is delisted and freed before its destructor runs, so an
-		 * exit() or a throw from one cannot see it twice, and the bailout catch
-		 * below frees what is left without running anything. Before the drain, so
-		 * what these destructors defer is drained.
+		 * The proxies the finalisers never reached (an abandoned state's, or those whose
+		 * metatable lost its __gc under debugMutate): the list owns every payload, so this
+		 * is where they are released, each delisted before its destructor runs so an exit()
+		 * or a throw cannot see it twice. Before the final drain, so what they defer is
+		 * drained.
 		 */
 		luaext_proxy_release_abandoned(sandbox);
 
@@ -386,14 +382,13 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 					  sandbox->vfs_dead_resources.buffer_charged == 0);
 
 		/*
-		 * After lua_close(), which is the whole point: closing runs every pending
-		 * finaliser, and those hand their PHP references here rather than releasing
-		 * them mid-sweep. By this line the state does not exist, so a __destruct
-		 * released below cannot re-enter it -- the sandbox is already marked closed,
-		 * so one that touches it gets a ClosedSandboxError rather than undefined
-		 * behaviour.
+		 * After lua_close(): closing runs every pending finaliser, and those hand their
+		 * PHP references to the queue rather than releasing them mid-sweep. The state no
+		 * longer exists, so a __destruct released here cannot re-enter it: the sandbox is
+		 * marked closed and a destructor that touches it gets a ClosedSandboxError. This is
+		 * the one place that releases everything, whatever exit is pending.
 		 */
-		luaext_defer_shutdown(sandbox);
+		luaext_defer_final_drain(sandbox);
 
 		/* After the drain: registry records are never read by finalisers, and the
 		 * proxy GC list they anchor is gone with the state. */
@@ -447,13 +442,19 @@ static zend_object *luaext_sandbox_create_object(zend_class_entry *ce)
  */
 static void luaext_sandbox_dtor_object(zend_object *object)
 {
-	luaext_sandbox_close(luaext_sandbox_from_obj(object));
+	luaext_sandbox *sandbox = luaext_sandbox_from_obj(object);
+
+	luaext_sandbox_close(sandbox);
+
 	zend_objects_destroy_object(object);
 }
 
 static void luaext_sandbox_free_object(zend_object *object)
 {
-	luaext_sandbox_close(luaext_sandbox_from_obj(object));
+	luaext_sandbox *sandbox = luaext_sandbox_from_obj(object);
+
+	luaext_sandbox_close(sandbox);
+
 	zend_object_std_dtor(object);
 }
 
@@ -1231,6 +1232,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, compile)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	if (!luaext_exec_load(sandbox, ZSTR_VAL(code), ZSTR_LEN(code),
 						  luaext_sandbox_chunk_name(chunk_name, "=(load)"), false)) {
 		RETURN_THROWS();
@@ -1287,6 +1293,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, validate)
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
 	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -1374,6 +1385,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, compileBinary)
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
 	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -1553,6 +1569,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	resolved_name = luaext_sandbox_chunk_name(chunk_name, "=(eval)");
 	L = luaext_exec_state(sandbox);
 
@@ -1674,6 +1695,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, call)
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
 	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 

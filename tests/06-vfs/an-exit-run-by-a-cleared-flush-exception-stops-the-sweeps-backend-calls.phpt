@@ -54,7 +54,7 @@ function run_child(string $script, int $deadlineSeconds = 15): array
 $script = <<<'PHP'
 	use DevelopGravity\LuaExt\{Capabilities, FileStat, FileSystem, Sandbox, SandboxConfig};
 
-	final class ExitOnRelease extends RuntimeException
+	final class ExitOnRelease extends \DevelopGravity\LuaExt\Exception\RuntimeError
 	{
 		public function __destruct() { echo "destructor -> exit(6)\n"; exit(6); }
 	}

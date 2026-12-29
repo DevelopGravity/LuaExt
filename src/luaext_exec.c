@@ -28,6 +28,8 @@
 #include "luaext_defer.h"
 #include "luaext_error.h"
 #include "luaext_openlibs.h"
+#include "luaext_sandbox.h"
+#include "luaext_alloc.h"
 #include "luaext_timers.h"
 #include "luaext_vfs.h"
 
@@ -51,6 +53,155 @@
 /* -------------------------------------------------------------------------
  * Shared guards
  * ---------------------------------------------------------------------- */
+
+/* The body of luaext_exec_collect_protected(): a full collection, inside a protected call. */
+static int luaext_exec_collect_trampoline(lua_State *L)
+{
+	(void)lua_gc(L, LUA_GCCOLLECT);
+
+	return 0;
+}
+
+/*
+ * A full collection at the outermost return, where no protected call is open and
+ * so no error handler: the collector throws a finaliser's error when a breach is
+ * flagged or latched (it checks errorJmp, but L's own stack room here is only what
+ * the last call left). The trampoline gives it a handler and a fresh C frame; the
+ * outcome is not needed, because a latched breach is read from the latch and a
+ * flagged one from the flag afterwards. A stack that cannot take the frame skips
+ * the collection.
+ */
+static void luaext_exec_collect_protected(lua_State *L)
+{
+	if (!lua_checkstack(L, 3)) {
+		return;
+	}
+
+	lua_pushcfunction(L, luaext_exec_collect_trampoline);
+
+	if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+		lua_pop(L, 1);
+	}
+}
+
+/* The body of luaext_exec_recover_budget(): the waiting finalisers, then what they freed. */
+static int luaext_exec_recover_trampoline(lua_State *L)
+{
+	/*
+	 * The first cycle calls the finalisers that were left waiting (the collector asks
+	 * and, with the call armed and no host frame open, is told yes); what they and the
+	 * script's own garbage held is freed by the next cycle, since an object is collected
+	 * after its finaliser has run and not in the same cycle.
+	 */
+	(void)lua_gc(L, LUA_GCCOLLECT);
+	(void)lua_gc(L, LUA_GCCOLLECT);
+
+	return 0;
+}
+
+/*
+ * At an outermost entry, when the ledger stands near its limit and finalisers are
+ * waiting, run them first, with the limits live and the budget raised by a fixed
+ * reserve for this run only.
+ *
+ * This answers the state a loop in one long host callback leaves: the script's
+ * finalisers could not run while it was open, their objects hold the budget, and every
+ * allocation of the next call is refused. No collection could start, because starting
+ * one needs memory.
+ *
+ *   - Nothing runs where the limits are not live: this is inside the entry's armed
+ *     window and fatal scope, so a finaliser that loops is stopped by the limit. Nothing
+ *     runs with a host frame open, an interrupt flagged, a fatal latched or the
+ *     collector stopped by the script.
+ *   - The reserve is a field the ceiling adds, not a change to the limit, so
+ *     Sandbox::setLimits() from a finaliser's host call is not overwritten; it is
+ *     dropped on every path out of the protected call and does not stack between runs.
+ *   - Once per public entry, at its very start, before it reads the interpreter or
+ *     pushes anything: the drain below runs host code in the middle of nothing. A
+ *     nested entry never runs it.
+ *
+ * What the finalisers queued is released here, after the window is closed and the latch
+ * cleared, as at the end of any outermost call (the items stay billed until then, and a
+ * call refused straight after would leave the budget as full as it found it). A
+ * destructor is host code: what it throws is the exception the host receives (validate()
+ * included) and the call is not run; it may close the sandbox (the call ends with the
+ * closed-sandbox error), enter it again, on this fibre or another (this entry holds
+ * nothing on the stack, so a suspended fibre leaves nothing half done), or call exit()
+ * (the drain stops, the rest stays queued, the call is not run).
+ *
+ * Returns false with an exception pending when the run, or what it released, ended in
+ * one, or when the sandbox is no longer usable by this fibre afterwards
+ * (luaext_sandbox_check_usable()).
+ */
+bool luaext_exec_recover_budget(luaext_sandbox *sandbox)
+{
+	lua_State *L;
+	luaext_watch_frame frame;
+	luaext_fatal_scope latch_scope;
+	int status = LUA_OK;
+	bool interrupted;
+	bool latched = false;
+	bool ran = false;
+
+	if (sandbox->in_lua != 0 || sandbox->closed || sandbox->L == NULL || EG(exception) != NULL ||
+		!luaext_alloc_above_reserve_line(sandbox)) {
+		return true;
+	}
+
+	L = luaext_exec_state(sandbox);
+
+	if (!luaext_gc_finalizers_pending(L) || !lua_checkstack(L, 3)) {
+		return true;
+	}
+
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
+	luaext_timers_enter_lua(sandbox, &frame);
+
+	if (!luaext_finalizers_would_defer(sandbox) && !sandbox->fatal.set &&
+		!luaext_timers_interrupt_flagged(sandbox) && lua_gc(L, LUA_GCISRUNNING) == 1 &&
+		luaext_alloc_recovery_begin(sandbox)) {
+		int outer_no_raise_depth = sandbox->no_raise_depth;
+
+		ran = true;
+		sandbox->no_raise_depth = 0;
+		lua_pushcfunction(L, luaext_exec_recover_trampoline);
+		status = lua_pcall(L, 0, 0, 0);
+		sandbox->no_raise_depth = outer_no_raise_depth;
+		luaext_alloc_recovery_end(sandbox);
+	}
+
+	interrupted = status == LUA_OK && luaext_timers_throw_if_interrupted(sandbox);
+	latched = status == LUA_OK && !interrupted && luaext_fatal_throw_latched(sandbox, L, LUA_OK);
+	luaext_timers_leave_lua(sandbox, &frame);
+
+	if (status != LUA_OK) {
+		luaext_error_throw_from_lua(sandbox, L, status);
+	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
+	luaext_fatal_clear(sandbox);
+
+	if (ran) {
+		/* Outermost, no Lua running: the exception this run ended with, if any, stays
+		 * on top of what a destructor throws. */
+		luaext_defer_drain(sandbox);
+
+		/*
+		 * A destructor is host code: it can have closed the sandbox, and it can have
+		 * suspended its fibre and let another one in, which is now inside a call
+		 * (a host callback that suspended). With an exception pending the entry ends
+		 * and nothing here reads the interpreter. Without, the guards every entry
+		 * passes are asked again, so the state is reported as it is: closed, or busy
+		 * in another fibre. Nothing else needs asking: no Lua was running, so the
+		 * state this entry will resolve is the main one, which only a close changes.
+		 */
+		if (EG(exception) != NULL || !luaext_sandbox_check_usable(sandbox)) {
+			return false;
+		}
+	}
+
+	return status == LUA_OK && !interrupted && !latched && EG(exception) == NULL;
+}
 
 /*
  * Openness is a property of the sandbox's main state, so this asks about that
@@ -320,6 +471,9 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	bool converted;
 	bool interrupted;
 	bool latched;
+	bool host_collected = false;
+	zend_object *flush_failure = NULL;
+	const zend_op *flush_failure_opline = NULL;
 	luaext_fatal_scope latch_scope;
 
 	if (!luaext_exec_ready(sandbox)) {
@@ -454,7 +608,31 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		 * a file, and flushing first would drop exactly the bytes the handler was
 		 * there to produce.
 		 */
-		luaext_vfs_sweep(sandbox);
+		flush_failure = luaext_vfs_sweep(sandbox, &flush_failure_opline);
+	}
+
+	/*
+	 * PHP's own memory is checked here too, at the outermost return and while the
+	 * clocks still run, for a call that ended in an error as much as one that
+	 * returned: the objects behind proxies the script dropped but Lua has not
+	 * collected are freed only after a collection, and nothing else would give
+	 * the host that room back before its next call. The drain below frees what
+	 * the collection queues. A breach that is latched (PHP's own memory limit
+	 * refusing a callback is one) does not stop it, since the call has ended and
+	 * the first breach stays the report whatever a finaliser does; one that is
+	 * flagged against the clocks does, as does an exception pending (an exit among
+	 * them) or one the call-end flush kept. The script's finalisers run only where the limits can still stop
+	 * them, and nothing here may add to or replace what the call ends with. A
+	 * collection runs no host code itself.
+	 */
+	if (sandbox->in_lua == 1 && EG(exception) == NULL && flush_failure == NULL &&
+		!luaext_finalizers_would_defer(sandbox) && !luaext_timers_interrupt_flagged(sandbox) &&
+		luaext_alloc_host_under_pressure(sandbox, LUAEXT_HOST_PRESSURE_RETURN) &&
+		!luaext_timers_final_check(sandbox) && lua_gc(L, LUA_GCISRUNNING) == 1) {
+		/* Set first, so no path below can leave the next call to collect again at once. */
+		luaext_alloc_host_pressure_collected(sandbox, LUAEXT_HOST_PRESSURE_RETURN);
+		luaext_exec_collect_protected(L);
+		host_collected = true;
 	}
 
 	/*
@@ -487,7 +665,7 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	 * over the latched breach -- letting the script choose the class the host
 	 * sees, and making the host walk its result for nothing.
 	 */
-	if (!latched && !interrupted && status == LUA_OK) {
+	if (!latched && !interrupted && status == LUA_OK && flush_failure == NULL) {
 		/*
 		 * Conversion happens INSIDE the window, while the clocks keep running and
 		 * the watchdog stays armed, so the host's time walking a large result is
@@ -546,6 +724,39 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 		lua_settop(L, base);
 	}
 
+	/*
+	 * What the call-end flush failed with (luaext_vfs_sweep), set aside so that the
+	 * breach, the interrupt and the script's own error above were settled as they
+	 * would be without it, and a result is not converted for a call that failed.
+	 *   - Nothing else ended the call: the host receives that very exception.
+	 *   - Anything else did (a script's error, a latched breach, an interrupt, an
+	 *     exception a callback left): that stays on top, as at every outermost
+	 *     return, and the flush's exception is chained beneath it, reachable with
+	 *     getPrevious() and released with it. When the two share a previous exception
+	 *     it cannot be chained and is queued, released once at the drain below; when it
+	 *     holds the call's own on its chain it is the one thrown.
+	 *   - An exit: it replaces everything, and the flush's exception is queued.
+	 * Both are decided by luaext_exception_meet(); no destructor runs on the way.
+	 */
+	if (flush_failure != NULL) {
+		converted = false;
+
+		if (EG(exception) == NULL) {
+			EG(exception) = flush_failure;
+			EG(opline_before_exception) = flush_failure_opline;
+		} else {
+			/* Nothing is pending while the two meet; what the call ended with stays on top. */
+			zend_object *top = EG(exception);
+			const zend_op *top_opline = EG(opline_before_exception);
+
+			EG(exception) = NULL;
+			luaext_exception_meet(sandbox, &top, flush_failure,
+								  LUAEXT_MEET_TOP_STAYS_UNLESS_CHAINED);
+			EG(exception) = top;
+			EG(opline_before_exception) = top == flush_failure ? flush_failure_opline : top_opline;
+		}
+	}
+
 	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	/*
@@ -569,17 +780,45 @@ bool luaext_exec_pcall(luaext_sandbox *sandbox, int func_index, zval *args, uint
 	 * from growing across a long-lived sandbox's many calls.
 	 *
 	 * Not while an exit is pending (unwind or graceful): a throwing __destruct
-	 * run now would set the exit aside, chain it as the new exception's
-	 * previous and so release it, replacing the exit with the destructor's
-	 * exception and letting host code run after exit(). The queue is left
-	 * intact; the next outermost call drains it, or luaext_defer_shutdown()
-	 * does at close or request end, where every item is still released exactly
-	 * once and its charge discharged.
+	 * run now would set the exit aside, chain it as the new exception's previous
+	 * and so release it, replacing the exit with the destructor's exception and
+	 * letting host code run after exit(). The queue is left intact; the next
+	 * outermost call drains it, or luaext_defer_final_drain() does at close or
+	 * request end, where every item is still released exactly once and its
+	 * charge discharged. Any other exception the call ended with is held aside by
+	 * the drain itself (see luaext_defer_drain), so a destructor never changes
+	 * which exception the host receives.
 	 */
 	if (sandbox->in_lua == 0 &&
 		!(EG(exception) != NULL &&
 		  (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception))))) {
 		luaext_defer_drain(sandbox);
+	} else if (sandbox->in_lua > 0 && sandbox->deferred.count != 0 && !latched && !interrupted &&
+			   luaext_nested_drain_allowed(sandbox, L)) {
+		/*
+		 * A nested call returning into the host callback that made it, with the
+		 * callback still running. The objects the script dropped meanwhile are released
+		 * here, because a callback that calls back into Lua many times (array_map, a
+		 * sort with a Lua comparator, an event loop) never reaches the window at its
+		 * own return, and what waits would hold the whole budget. What the callback and
+		 * the frames above it hold is their own reference (luaext_phpcall_invoke_target),
+		 * not the queue's. A destructor's exception is thrown by this call, whose result
+		 * is then not one; an exception the call itself ended with stays on top, unless a
+		 * destructor's is fatal and it is not (the script catches only what is on top).
+		 */
+		bool call_failed = EG(exception) != NULL;
+
+		luaext_defer_drain_nested(sandbox);
+
+		if (!call_failed && EG(exception) != NULL && converted) {
+			luaext_host_zval_release(sandbox, return_value);
+			ZVAL_UNDEF(return_value);
+			converted = false;
+		}
+	}
+
+	if (host_collected) {
+		luaext_alloc_host_pressure_collected(sandbox, LUAEXT_HOST_PRESSURE_RETURN);
 	}
 
 	return converted;

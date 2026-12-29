@@ -195,6 +195,9 @@ bool luaext_proxy_try_push(luaext_sandbox *sandbox, lua_State *L, zend_object *o
  */
 luaext_proxy_ud *luaext_proxy_test(luaext_sandbox *sandbox, lua_State *L, int index);
 
+/* The __gc of a proxy, exposed for luaext_finalizer_is_host_only() to compare by address. */
+int luaext_proxy_release(lua_State *L);
+
 /*
  * Release the payload of the live proxy at `index`, if it is one: cut from
  * the live list, PHP reference deferred, record accounting settled. The Lua

@@ -446,25 +446,11 @@ void luaext_timers_gc_unpark(luaext_sandbox *sandbox)
 	sandbox->gc_parked = false;
 }
 
-/*
- * The question the patched collector asks before it calls a finaliser (vendored
- * patch 0015). Parking does not stop the collector: it keeps reclaiming host
- * garbage, which is what keeps a host loop bounded when there is no memory
- * ceiling to force an emergency collection. It only defers the finalisers,
- * which are script code, to the next window.
- */
-int luaext_finalizers_deferred(lua_State *L)
+bool luaext_finalizers_would_defer(const luaext_sandbox *sandbox)
 {
-	luaext_sandbox *sandbox = LUAEXT_SB(L);
-
-	if (sandbox == NULL) {
-		return 0;
-	}
-
+	/* Read only by the one frame that parks around a callback's result push. */
 	if (sandbox->gc_parked) {
-		/* Read only by the one frame that parks around a callback's result push. */
-		sandbox->finalizers_refused = true;
-		return 1;
+		return true;
 	}
 
 	/*
@@ -481,7 +467,7 @@ int luaext_finalizers_deferred(lua_State *L)
 	 * itself outermost and still defers for its whole window.
 	 */
 	if (sandbox->in_php > 0 || sandbox->in_host_service > 0) {
-		return 1;
+		return true;
 	}
 
 	/*
@@ -491,10 +477,11 @@ int luaext_finalizers_deferred(lua_State *L)
 	 * enter the sandbox with none of the frames above counted. The scope itself
 	 * is the one thing every nested entry that swaps the latch passes through.
 	 */
-	if (sandbox->nested_scope_depth > 0 || sandbox->host_entry_depth > 0) {
-		return 1;
-	}
+	return sandbox->nested_scope_depth > 0 || sandbox->host_entry_depth > 0;
+}
 
+void luaext_finalizers_note_start(luaext_sandbox *sandbox)
+{
 	sandbox->finalizer_starts++;
 
 	/*
@@ -505,8 +492,53 @@ int luaext_finalizers_deferred(lua_State *L)
 	 */
 	luaext_watchdog_host_returned(sandbox->slot);
 	luaext_timers_settle_enforcer(sandbox);
+}
+
+/*
+ * The question the patched collector asks before it calls a finaliser (vendored
+ * patch 0015). Parking does not stop the collector: it keeps reclaiming host
+ * garbage, which is what keeps a host loop bounded when there is no memory
+ * ceiling to force an emergency collection. It only defers the finalisers,
+ * which are script code, to the next window, and every refusal says so, so the
+ * next callback return that may run them does.
+ */
+int luaext_finalizers_deferred(lua_State *L)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+	if (sandbox == NULL) {
+		return 0;
+	}
+
+	if (luaext_finalizers_would_defer(sandbox)) {
+		if (sandbox->gc_parked) {
+			sandbox->finalizers_refused = true;
+		}
+
+		sandbox->finalizers_awaiting_window = true;
+		sandbox->host_finalizers_awaiting = true;
+		return 1;
+	}
+
+	luaext_finalizers_note_start(sandbox);
 
 	return 0;
+}
+
+/*
+ * The question the patched collector asks after a refusal, to decide whether the
+ * finalisers of the extension's own that run no script code and no host PHP may
+ * run anyway (vendored patch 0022). The only thing that stops them is the park:
+ * an argument or result walk in progress, or no call at all. A host frame does
+ * not, because what they do (hand a reference to the queue, give a charge back)
+ * is what the frame itself may already cause the collector to do. No effect of
+ * its own: nothing is counted, since no script code runs.
+ */
+int luaext_host_finalizers_allowed(lua_State *L)
+{
+	const luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+	return sandbox != NULL && !sandbox->gc_parked && !sandbox->closed;
 }
 
 void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
@@ -555,11 +587,21 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 			luaext_timers_settle_enforcer(sandbox);
 
 			/*
-			 * The collector stays parked: this entry sits inside a host frame, and
-			 * a finaliser that ran in this window would latch its fatal on this
+			 * The park the callback's pause made is lifted for this entry, and
+			 * put back by leave_lua. The clocks run again here, so the park no
+			 * longer says "nothing bounds the code"; what it would still guard
+			 * (an argument or result walk) is parked by its own frame, and a
+			 * walk cannot be open here, because it runs no script code.
+			 * Finalisers of the script still wait, whatever the park says: this
+			 * entry sits inside a host frame, so luaext_finalizers_would_defer()
+			 * answers yes and one that ran here would latch its fatal on this
 			 * nested call's scope instead of the outer call's. They run once the
-			 * frame has returned into the outermost window.
+			 * frame has returned into the outermost window. What the park keeps
+			 * from the collector is only the finalisers of the extension's own
+			 * that touch no script value (vendored patch 0022), which is
+			 * what keeps one long callback from filling the budget.
 			 */
+			luaext_timers_gc_unpark(sandbox);
 		} else {
 			/*
 			 * Nothing was paused (billHostTime), so resume() did not run. If the
@@ -861,6 +903,11 @@ int luaext_hook_is_ours(lua_State *L)
 bool luaext_timers_final_check(luaext_sandbox *sandbox)
 {
 	return luaext_watchdog_final_check(sandbox->slot);
+}
+
+bool luaext_timers_interrupt_flagged(const luaext_sandbox *sandbox)
+{
+	return atomic_load_explicit(&sandbox->irq.interrupted, memory_order_relaxed);
 }
 
 bool luaext_timers_throw_if_interrupted(luaext_sandbox *sandbox)

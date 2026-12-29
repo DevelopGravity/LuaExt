@@ -468,6 +468,17 @@ typedef struct {
 	 * line is not collected again for every error. */
 	size_t pressure_floor;
 
+	/* PHP's used bytes at the last collection host memory pressure asked for
+	 * (luaext_alloc_host_under_pressure), one floor for the callback window and one
+	 * for the outermost return, since what a call has dropped by its end was not
+	 * growth the window could see. Each follows used bytes down, so a host near its
+	 * limit is not made to collect again until it has grown by a step. */
+	size_t host_pressure_floor[2];
+
+	/* Bytes the ceiling is raised by while waiting finalisers run at the start of
+	 * a call (luaext_alloc_recovery_begin), and zero at every other time. */
+	size_t recovery_reserve;
+
 	/* Growth requests the allocator has refused, ever. Lets a caller tell a
 	 * budget refusal from a failure that never reached the allocator by
 	 * comparing the count around the call. */
@@ -551,7 +562,8 @@ typedef struct {
 	} as;
 
 	/* Bytes charged against the sandbox budget for keeping this item alive.
-	 * Discharged by the drain, once the object is really released. */
+	 * Discharged by the drain (a callback window's or the outermost one), once the
+	 * object is really released. */
 	size_t charge;
 } luaext_defer_item;
 
@@ -615,11 +627,16 @@ struct luaext_sandbox {
 	 * call, reads it just after (nothing that runs script code lies between,
 	 * so no other frame can touch it) and clears it again. */
 	bool finalizers_refused;
-	/* A callback's result push was refused finalisers and the collector was
-	 * mid-cycle when the window came, so the next callback return that is
-	 * allowed to run them tries again. Set only from that push's own note,
+	/* The collector was refused a queued finaliser (luaext_finalizers_deferred
+	 * answered yes) or was mid-cycle when the window came, so the next callback
+	 * return that is allowed to run them tries again. Set by every refusal,
 	 * cleared when the queue has been run (or left on purpose). */
 	bool finalizers_awaiting_window;
+	/* The same refusal, noted for the finalisers of the extension's own that may run
+	 * inside a host frame (luaext_finalizers_run_host_only): set with the flag above,
+	 * cleared when they have been run, so the question is asked once per refusal and
+	 * not at every callback return. */
+	bool host_finalizers_awaiting;
 	int in_php; /* nesting depth of callbacks out to PHP */
 
 	/* Depth of FileSystem and module-resolver calls: host frames that are not

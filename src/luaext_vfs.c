@@ -261,11 +261,26 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 			zval_ptr_dtor(&scratch);
 		}
 
-		luaext_host_exception_clear(sandbox);
+		(void)luaext_error_drain_pending(sandbox);
 
 		if (Z_TYPE_P(result) != IS_UNDEF) {
 			luaext_host_zval_release(sandbox, result);
 			ZVAL_UNDEF(result);
+			(void)luaext_error_drain_pending(sandbox);
+		}
+
+		/*
+		 * A destructor that ran here asked for an exit or threw something the
+		 * script may not handle: the operation failed, and the script gets no
+		 * refusal to go on with.
+		 */
+		if (EG(exception) != NULL) {
+			if (refusal != NULL && *refusal != NULL) {
+				zend_string_release(*refusal);
+				*refusal = NULL;
+			}
+
+			return LUAEXT_VFS_FAILED;
 		}
 
 		return LUAEXT_VFS_REFUSED;
@@ -1967,9 +1982,68 @@ bool luaext_vfs_handle_close(lua_State *L, luaext_sandbox *sandbox, luaext_vfs_h
 	return luaext_vfs_handle_close_maybe_charged(L, sandbox, handle, refusal, true);
 }
 
-void luaext_vfs_sweep(luaext_sandbox *sandbox)
+/*
+ * What the sweep does with the exception a handle's flush left pending. `held` is the
+ * flush's own first fatal exception, set aside so the next handle's flush runs with
+ * nothing pending; `*held` is a reference this frame owns until the sweep returns it.
+ *
+ *   - What a script could catch (a VfsError or another RuntimeError of this extension)
+ *     is dropped with its destructors: no script is left to hear it. A fatal exception
+ *     or an exit a destructor leaves behind is looked for after each clear and kept.
+ *   - An exit stays pending, and the rest of the walk is release-only.
+ *   - Any other exception is a flush failing in a way the host must hear: the first is
+ *     kept, a later one meets it (luaext_exception_meet, which runs no destructor:
+ *     nothing is released between two backend calls).
+ */
+static void luaext_vfs_sweep_settle(luaext_sandbox *sandbox, zend_object **held,
+									const zend_op **held_opline, bool *release_only)
+{
+	zend_object *thrown;
+
+	(void)luaext_error_drain_pending(sandbox);
+
+	thrown = EG(exception);
+
+	if (thrown == NULL) {
+		return;
+	}
+
+	if (zend_is_unwind_exit(thrown) || zend_is_graceful_exit(thrown)) {
+		*release_only = true;
+		return;
+	}
+
+	if (*held == NULL) {
+		*held = luaext_exception_hold_aside(sandbox, held_opline);
+
+		if (*held == NULL) {
+			/* Not set aside (no call is open): left pending, and no backend runs after it. */
+			*release_only = true;
+		}
+
+		return;
+	}
+
+	{
+		zend_object *first = *held;
+		const zend_op *thrown_opline = EG(opline_before_exception);
+
+		EG(exception) = NULL;
+		luaext_exception_meet(sandbox, held, thrown, LUAEXT_MEET_TOP_STAYS_UNLESS_CHAINED);
+
+		/* A later exception that holds the first on its own chain becomes the top. */
+		if (*held != first) {
+			*held_opline = thrown_opline;
+		}
+	}
+}
+
+zend_object *luaext_vfs_sweep(luaext_sandbox *sandbox, const zend_op **held_opline)
 {
 	lua_State *L = sandbox->L;
+	zend_object *held = NULL;
+
+	*held_opline = NULL;
 
 	/*
 	 * An exception already in flight when the sweep starts belongs to the
@@ -1985,7 +2059,7 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 	bool pending_on_entry = EG(exception) != NULL;
 
 	if (L == NULL) {
-		return;
+		return NULL;
 	}
 
 	/*
@@ -1995,7 +2069,7 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 	 * the flush rather than pushing into memory it has not got.
 	 */
 	if (!lua_checkstack(L, 4)) {
-		return;
+		return NULL;
 	}
 
 	if (sandbox->vfs_open_handles == 0) {
@@ -2006,7 +2080,7 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 		 * where nothing would catch it. */
 		lua_pushnil(L);
 		lua_rawsetp(L, LUA_REGISTRYINDEX, &luaext_key_handles);
-		return;
+		return NULL;
 	}
 
 	/* Read raw, never lazily created: this frame runs after lua_pcall
@@ -2016,7 +2090,7 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 	if (lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_handles) != LUA_TTABLE) {
 		lua_pop(L, 1);
 		sandbox->vfs_open_handles = 0;
-		return;
+		return NULL;
 	}
 
 	/*
@@ -2056,15 +2130,10 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 				zend_string *refusal = NULL;
 
 				/*
-				 * A failure here cannot be reported: the call is returning and
-				 * no script is left to hear it. What must NOT happen is a PHP
-				 * exception THE FLUSH ITSELF raised escaping into the caller's
-				 * teardown, so it is cleared -- the flush was best-effort by
-				 * the time we reached the sweep. The one exception is an
-				 * exit (unwind or graceful), which stays pending; see the
-				 * branch below. Nothing was pending on entry (that took the
-				 * release-only path above), so whatever is pending now is
-				 * the flush's own.
+				 * Every handle is tried, each with nothing pending: one handle's
+				 * failure must never cost the next one its write. Nothing was
+				 * pending on entry (that took the release-only path above), so
+				 * whatever is pending after the close is this flush's own.
 				 *
 				 * Uncharged, because this frame runs after lua_pcall returned
 				 * and a raise here has no handler: charging the flush would
@@ -2078,32 +2147,16 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 					zend_string_release(refusal);
 				}
 
-				if (EG(exception)) {
+				if (EG(exception) != NULL) {
 					/*
-					 * The flush's write() called exit() (the unwind sentinel) or
-					 * its fiber was destroyed (the graceful-exit sentinel).
-					 * Clearing it would cancel the exit (the error
-					 * subsystem guards the same way). It stays
-					 * pending, and the rest of the walk is release-only: no
-					 * backend call runs after exit(), but every remaining
-					 * handle still gives back its buffer and its slot.
+					 * What a script could catch is dropped, an exit stays pending
+					 * (its write() called exit(), or its fiber was destroyed:
+					 * clearing it would cancel the exit, and no backend call
+					 * runs after it, though every remaining handle still gives
+					 * back its buffer and its slot), and the first fatal exception
+					 * is kept for the call to end with. See the helper.
 					 */
-					if (zend_is_unwind_exit(EG(exception)) ||
-						zend_is_graceful_exit(EG(exception))) {
-						pending_on_entry = true;
-					} else {
-						luaext_host_exception_clear(sandbox);
-
-						/*
-						 * Clearing ran that exception's destructor, which may
-						 * have called exit(): re-check, so the remaining handles
-						 * are release-only and no backend runs after the exit.
-						 */
-						if (EG(exception) != NULL && (zend_is_unwind_exit(EG(exception)) ||
-													  zend_is_graceful_exit(EG(exception)))) {
-							pending_on_entry = true;
-						}
-					}
+					luaext_vfs_sweep_settle(sandbox, &held, held_opline, &pending_on_entry);
 				}
 			}
 		}
@@ -2113,4 +2166,18 @@ void luaext_vfs_sweep(luaext_sandbox *sandbox)
 
 	sandbox->vfs_sweeping = false;
 	sandbox->vfs_open_handles = 0;
+
+	/*
+	 * An exit that ended the walk wins over what was kept: the engine drops what an
+	 * exit is chained to, and the caller finds the exit pending. Otherwise the
+	 * caller owns the first fatal exception and ends the call with it.
+	 */
+	if (held != NULL && EG(exception) != NULL) {
+		luaext_exception_put_back(sandbox, held, *held_opline, false);
+		*held_opline = NULL;
+
+		return NULL;
+	}
+
+	return held;
 }

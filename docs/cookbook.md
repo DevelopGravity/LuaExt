@@ -147,7 +147,7 @@ $sandbox->registerClass(Duration::class);
 LUA);
 ```
 
-A proxy passed back to PHP unwraps to the **original instance** (`===` holds), destructors run at the call boundary rather than inside Lua's collector, and `stats()->liveObjectProxies` counts what the interpreter still holds. For self-contained wrappers — a `#[LuaClass]` attribute carrying the maps plus `SandboxConfig::$classes` granting them at construction — and the three authoring caveats (nearest-ancestor matching, operator parameter types, host-side memory), see the [README's "Wrapping host objects"](../README.md#wrapping-host-objects).
+A proxy passed back to PHP unwraps to the **original instance** (`===` holds), destructors run when a host callback returns, when a Lua function a long callback called returns to it, or when the call ends, never inside Lua's collector, and `stats()->liveObjectProxies` counts what the interpreter still holds. For self-contained wrappers — a `#[LuaClass]` attribute carrying the maps plus `SandboxConfig::$classes` granting them at construction — and the three authoring caveats (nearest-ancestor matching, operator parameter types, host-side memory), see the [README's "Wrapping host objects"](../README.md#wrapping-host-objects).
 
 Every registration — `registerLibrary()`, `registerObject()`, `registerClass()` — claims its Lua name exactly once for the sandbox's lifetime; a later registration wanting a claimed name is a `ConfigurationError`, and `unregister()` is the way back (a retired class stops wrapping new instances, while proxies a script already holds keep working).
 
@@ -228,7 +228,7 @@ final class InMemoryFileSystem implements FileSystem
 }
 ```
 
-Throwing `VfsError` (a `RuntimeError` subclass) for a missing file keeps the failure script-catchable — the VFS layer maps it to the conventional Lua `nil, message, code` shape rather than aborting the call. Throwing anything else from a backend method is treated as fatal, on the theory that a storage-layer exception (a dropped connection, say) is a host problem, not something a script should be expected to `pcall` around.
+Throwing `VfsError` (a `RuntimeError` subclass) for a missing file keeps the failure script-catchable — the VFS layer maps it to the conventional Lua `nil, message, code` shape rather than aborting the call. Throwing anything else from a backend method is treated as fatal, on the theory that a storage-layer exception (a dropped connection, say) is a host problem, not something a script should be expected to `pcall` around. That holds for the files a script leaves open too: they are written when the call ends, each one in turn, and the first exception your `write()` throws (other than a `VfsError`) is thrown by `eval()` or `call()` after every file was tried, with the later ones on `getPrevious()`.
 
 A Redis-backed variant follows the same shape; the interesting difference is that isolating tenants is entirely the backend's responsibility — the VFS layer only canonicalizes paths within whatever namespace a backend chooses to expose, it has no concept of "which customer" on its own:
 
