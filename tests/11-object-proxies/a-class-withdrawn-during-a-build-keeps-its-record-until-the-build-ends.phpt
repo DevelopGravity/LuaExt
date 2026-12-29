@@ -1,5 +1,5 @@
 --TEST--
-The record of a class withdrawn during a build is not read after it is freed (guard allocator)
+A class withdrawn during a build keeps its record valid until the build ends (guard allocator)
 --EXTENSIONS--
 luaext
 --SKIPIF--

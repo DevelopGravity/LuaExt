@@ -30,6 +30,10 @@ readonly KEPT_RUNS=8
 # than a couple at once starves the timing tests of CPU for reasons GitHub's
 # runners never have.
 readonly CONCURRENT_JOBS="${CI_LOCAL_CONCURRENCY:-2}"
+# Test workers per job: GitHub's Linux runners have four cores, and run-tests.php
+# starts one worker per core. Docker shows every job all of this machine's cores, so
+# without a cap each job would start a worker for every one of them.
+readonly TEST_WORKERS="${CI_LOCAL_TEST_WORKERS:-4}"
 readonly ALL_JOBS=(lint build pie sanitizers valgrind source-archive)
 readonly ALL_ARCHES=(arm64 x64)
 
@@ -527,7 +531,9 @@ build_act_arguments() {
 		--container-architecture "$(platform_for_arch "${plan_arches[$index]}")"
 		-P "ubuntu-latest=$(image_for_arch x64)"
 		-P "ubuntu-24.04-arm=$(image_for_arch arm64)"
-		--container-options "--label ${LABEL_KEY}=${run_identifier}"
+		# run-tests.php asks nproc for its worker count, and nproc honours
+		# OMP_NUM_THREADS. A CPU set would pin both concurrent jobs to the same cores.
+		--container-options "--label ${LABEL_KEY}=${run_identifier} --env OMP_NUM_THREADS=${TEST_WORKERS}"
 		# act otherwise mounts the Docker socket into every job, which hands code
 		# in it control of this machine's Docker. No job here needs it.
 		--container-daemon-socket -
@@ -697,7 +703,8 @@ collect_failed_test_output() {
 	while read -r identifier name; do
 		[ -n "$identifier" ] || continue
 		output_file="${logs_directory}/failed-test-diffs-${name}.txt"
-		docker exec "$identifier" sh -c 'cd "$1" 2>/dev/null && find tests \( -name "*.diff" -o -name "*.mem" \) -type f | while read -r file; do echo "=== $file"; head -c 20000 "$file"; done' sh "$PWD" >"$output_file" 2>/dev/null || true
+		# The sanitizer jobs check this repository out into luaext/, beside php-src.
+		docker exec "$identifier" sh -c 'cd "$1" 2>/dev/null && find tests luaext/tests \( -name "*.diff" -o -name "*.mem" \) -type f | while read -r file; do echo "=== $file"; head -c 20000 "$file"; done' sh "$PWD" >"$output_file" 2>/dev/null || true
 		if [ -s "$output_file" ]; then
 			failed_log_notes+=("diffs of the tests that failed in container ${name}: ${output_file}")
 		else

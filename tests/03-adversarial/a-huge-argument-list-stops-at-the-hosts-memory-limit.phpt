@@ -30,7 +30,9 @@ $received = 0;
 
 $sandbox = new Sandbox(new SandboxConfig(limits: new Limits(
 	memoryBytes: 256 * 1024 * 1024,
-	wallClockSeconds: 20.0,
+	// Far above what the script needs, so a slow build is stopped by memory only.
+	cpuSeconds: 50.0,
+	wallClockSeconds: 50.0,
 )));
 
 $sandbox->registerLibrary('host', [

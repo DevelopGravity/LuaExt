@@ -52,17 +52,18 @@ use DevelopGravity\LuaExt\SandboxConfig;
  */
 
 const CPU_SECONDS = 0.05;
-const WALL_BACKSTOP_SECONDS = 0.5;
+const WALL_BACKSTOP_SECONDS = 10.0;
 
 function bounded(): Sandbox
 {
 	return new Sandbox(new SandboxConfig(
 		limits: (new Limits())->with(
 			cpuSeconds: CPU_SECONDS,
-			// A backstop an order of magnitude above the CPU limit. If the
-			// finaliser ever becomes unstoppable again, this fails in half a
-			// second with the wrong exception class. Without the backstop,
-			// that hangs CI forever.
+			// A backstop far above the CPU limit, because a process starved of
+			// CPU takes many times 0.05 s of wall time to spend it. If the CPU
+			// limit ever stops working, each case ends here with the wrong
+			// exception class, or at the test runner's own timeout if that is
+			// shorter. Without either, a failure would hang.
 			wallClockSeconds: WALL_BACKSTOP_SECONDS,
 		),
 	));

@@ -21,6 +21,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // they carry: without the bill each costs the budget about a hundred bytes of
 // heap and the host five hundred it never hears of, so a 4 MiB sandbox would
 // pin tens of megabytes.
+//
+// The size of the process is measured on purpose, next to what the sandbox bills:
+// this is the test that notices memory per error that is never billed at all.
 function residentKiB(): int
 {
 	return (int) trim((string) shell_exec('ps -o rss= -p ' . getmypid()));

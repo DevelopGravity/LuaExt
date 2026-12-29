@@ -16,7 +16,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 // left waiting, and a withheld feature or the output limit then raises a fatal
 // inside pcall. Making room for that fatal's error value must not run the
 // finaliser: it would run after the breach and before the fatal is latched, and
-// whatever fatal it raised would be the one the host saw.
+// whatever fatal it raised would be the one the host saw. The time limits are far
+// above what the fill takes, so a slow build ends in the fatal being tested and not
+// in a limit of its own.
 
 $finalisers = [
 	'calls the host' => 'ran("finaliser") ',
@@ -32,7 +34,7 @@ $fatals = [
 foreach ($fatals as $fatalName => $fatal) {
 	foreach ($finalisers as $finaliserName => $finaliser) {
 		$ran = [];
-		$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(cpuSeconds: 0.5, wallClockSeconds: 10.0, memoryBytes: 2 << 20, outputBytes: 100)));
+		$sandbox = new Sandbox(new SandboxConfig(limits: new Limits(cpuSeconds: 5.0, wallClockSeconds: 30.0, memoryBytes: 2 << 20, outputBytes: 100)));
 		$sandbox->registerLibrary('host', [
 			'boom' => static fn() => throw new LogicException('from the finaliser'),
 		]);

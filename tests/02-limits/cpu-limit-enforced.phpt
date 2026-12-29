@@ -38,13 +38,17 @@ use DevelopGravity\LuaExt\SandboxConfig;
  * Nothing here asserts an elapsed time. A 15.6 ms Windows tick and a 1 ns Linux
  * clock disagree about every duration and agree about whether the script was
  * stopped, so "was it stopped, and with which class" is the whole assertion.
- * The wall-clock limit is set an order of magnitude above the CPU limit purely
- * as a backstop: if the CPU limit ever stops working, this test fails in a
- * second with the wrong exception class instead of wedging CI.
+ * The wall-clock limit is set sixty times above the CPU limit purely as a
+ * backstop: if the CPU limit ever stops working, each case ends at the wall
+ * limit with the wrong exception class, so the test fails by itself in about
+ * twenty seconds instead of wedging CI. It is that far above because a process
+ * that is starved of CPU (ten parallel workers on a small or emulated machine)
+ * takes many times 0.05 s of wall time to spend 0.05 s of CPU, and a backstop
+ * that fires first reports the wrong class for a healthy limit.
  */
 
 const CPU_SECONDS = 0.05;
-const WALL_BACKSTOP_SECONDS = 0.5;
+const WALL_BACKSTOP_SECONDS = 3.0;
 
 function bounded(): Sandbox
 {

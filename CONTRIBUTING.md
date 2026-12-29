@@ -239,7 +239,8 @@ debug pass's diffs survive; the release failure is named in the job log but has 
 
 `CI_LOCAL_CONCURRENCY` (default 2) sets how many jobs `act` runs at once. Each runs
 `make -j<cores>` in a Docker VM with limited memory, and more at once starves the timing
-tests of CPU for reasons GitHub's runners never have.
+tests of CPU for reasons GitHub's runners never have. `CI_LOCAL_TEST_WORKERS` (default 4,
+the cores of GitHub's Linux runners) sets how many test workers each job starts.
 
 ## Tests
 

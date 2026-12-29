@@ -1,5 +1,5 @@
 --TEST--
-A script that rewrites the registry cannot free or swap anything the dispatch closures rely on
+A script that rewrites the registry leaves the dispatch closures working or refused cleanly
 --EXTENSIONS--
 luaext
 --FILE--

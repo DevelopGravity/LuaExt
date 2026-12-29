@@ -1,5 +1,5 @@
 --TEST--
-A registry entry the extension relies on, deleted or replaced under debugMutate, cannot make it follow a foreign pointer
+A registry entry the extension relies on, deleted or replaced under debugMutate, leaves host calls refused or working as before
 --EXTENSIONS--
 luaext
 --FILE--

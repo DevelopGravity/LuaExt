@@ -46,15 +46,17 @@ use DevelopGravity\LuaExt\SandboxConfig;
  */
 
 const CPU_SECONDS = 0.05;
-const WALL_BACKSTOP_SECONDS = 0.5;
+const WALL_BACKSTOP_SECONDS = 10.0;
 
 function bounded(): Sandbox
 {
 	return new Sandbox(new SandboxConfig(
 		limits: (new Limits())->with(
 			cpuSeconds: CPU_SECONDS,
-			// A backstop an order of magnitude above the CPU limit, so a
-			// regression here fails in half a second rather than hanging CI.
+			// A backstop far above the CPU limit, because a process starved of
+			// CPU takes many times 0.05 s of wall time to spend it. A regression
+			// here ends at the backstop with the wrong class, or at the test
+			// runner's own timeout if that is shorter, instead of hanging CI.
 			wallClockSeconds: WALL_BACKSTOP_SECONDS,
 		),
 	));
