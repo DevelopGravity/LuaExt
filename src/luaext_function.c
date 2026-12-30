@@ -403,6 +403,20 @@ ZEND_METHOD(DevelopGravity_LuaExt_LuaFunction, dump)
 		RETURN_THROWS();
 	}
 
+	/*
+	 * Before the interpreter is read: the run can call destructors, which can close the
+	 * sandbox or release this handle's function, so the handle is checked again after it.
+	 */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	sandbox = luaext_function_sandbox(function);
+
+	if (sandbox == NULL) {
+		RETURN_THROWS();
+	}
+
 	/* The running state, for the same reason every other host entry resolves
 	 * it: dumping from inside a coroutine's host callback must use the state
 	 * that is actually executing. */

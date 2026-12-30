@@ -77,7 +77,8 @@ $build = static function (string $behaviour, ?string $before = null) use (&$mark
 	]);
 
 	if ($before !== null) {
-		(void) $sandbox->eval($before);
+		// The function is taken now: asking for it later would already run the waiting finalisers.
+		$GLOBALS['kept'] = $sandbox->eval($before)[0];
 	}
 
 	try {
@@ -148,8 +149,8 @@ try {
 }
 
 echo "-- the same for a call of an existing function\n";
-$sandbox = $build('quiet', 'kept = function() host.mark("function ran") end');
-$function = $sandbox->getGlobal('kept');
+$sandbox = $build('quiet', 'return function() host.mark("function ran") end');
+$function = $kept;
 $marks = [];
 Doorstop::$behaviour = 'close';
 

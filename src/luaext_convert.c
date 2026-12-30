@@ -1601,6 +1601,10 @@ typedef struct {
 	uintptr_t sandbox_inverse; /* ~sandbox: a second word that must agree with the first */
 } luaext_ref_owner;
 
+_Static_assert(
+	offsetof(luaext_ref_owner, magic) == 0,
+	"the magic is the first field, so the box types that share a size are told apart by it");
+
 static int luaext_convert_refs_release_owner(lua_State *L)
 {
 	luaext_ref_owner *owner = (luaext_ref_owner *)lua_touserdata(L, 1);

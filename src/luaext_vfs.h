@@ -198,6 +198,10 @@ typedef struct {
 	bool slot_charged;
 } luaext_vfs_handle;
 
+_Static_assert(
+	offsetof(luaext_vfs_handle, magic) == 0,
+	"the magic is the first field, so the box types that share a size are told apart by it");
+
 /*
  * The identity gates, mirroring luaext_proxy_test(): NULL unless the value at
  * `index` is a userdata of exactly this size carrying the magic word. Every

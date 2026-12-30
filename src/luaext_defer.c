@@ -310,9 +310,8 @@ static void luaext_exception_give_up(luaext_sandbox *sandbox, zend_object *loser
 		return;
 	}
 
-	if (sandbox == NULL) {
-		return;
-	}
+	/* Every caller has a sandbox: a loser with none to queue it on would be leaked. */
+	LUAEXT_ASSERT(sandbox != NULL);
 
 	ZVAL_OBJ(&holder, loser);
 	luaext_defer_zval(sandbox, &holder);
@@ -520,7 +519,7 @@ static void luaext_defer_take_thrown(luaext_sandbox *sandbox, zend_object *volat
  *
  * The rest of an unfinished pass goes back to the FRONT of the queue. A bailout
  * inside a destructor frees the detached array and keeps unwinding: no host code
- * runs, and the held exception goes back to the engine, never released here.
+ * runs, and the held exception is dropped, neither released nor given back.
  */
 static void luaext_defer_release_queued(luaext_sandbox *sandbox, luaext_defer_stop stop,
 										const luaext_user_frame_guard *guard, bool later_above)

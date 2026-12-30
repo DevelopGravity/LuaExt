@@ -79,7 +79,7 @@ A host callback, a `FileSystem` backend, a module resolver, an object method or 
 | a `RuntimeError` of this extension, a `VfsError` included | its message, at most 8 KiB. A previous exception it carries is never shown |
 | anything else | `a host callback failed`, whatever the message, the class, the file, the line or the previous exceptions are, and also when the message is empty |
 
-The text of an unexpected failure may hold a credential or a path, so it stays with the host. The host loses nothing: it still gets the exception object itself, and a message it reads itself (an error value a script kept, raised again, reaches you as a `HostAbortError`) is the original text.
+The text of an unexpected failure stays with the host. The host loses nothing: it still gets the exception object itself, and a message it reads itself (an error value a script kept, raised again, reaches you as a `HostAbortError`) is the original text.
 
 ## Files left open at the end of a call
 

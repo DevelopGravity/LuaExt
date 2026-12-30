@@ -25,6 +25,9 @@
  *   - the end of a host callback that leaves no other host frame open and no
  *     finaliser running (luaext_phpcall.c, the callback window), so a loop over host
  *     objects releases them as it goes
+ *   - the return of a nested call into the host callback that made it, while that callback
+ *     is still running and no frame below holds what the queue could release
+ *     (luaext_exec.c, luaext_nested_drain_allowed)
  *   - the outermost return from Lua, where in_lua falls to zero (luaext_exec.c), not
  *     while an exit is pending: the queue is then left for the next outermost call
  *     or the final drain

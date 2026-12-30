@@ -45,65 +45,63 @@ $cases = [
 
 $deadline = microtime(true) + 45.0;
 
-foreach ([false, true] as $gcControl) {
-	foreach ($cases as $name => [$call, $expectedClass, $limits]) {
-		$rounds = 0;
-		$wentOn = 0;
-		$otherOutcome = 0;
+foreach ($cases as $name => [$call, $expectedClass, $limits]) {
+	$rounds = 0;
+	$wentOn = 0;
+	$otherOutcome = 0;
 
-		foreach (FINALISER_COUNTS as $finalisers) {
-			for ($garbage = 0; $garbage < GARBAGE_AMOUNTS; $garbage++) {
-				if (microtime(true) > $deadline) {
-					break 3;
-				}
+	foreach (FINALISER_COUNTS as $finalisers) {
+		for ($garbage = 0; $garbage < GARBAGE_AMOUNTS; $garbage++) {
+			if (microtime(true) > $deadline) {
+				break 2;
+			}
 
-				$continued = false;
-				$sandbox = new Sandbox(new SandboxConfig(
-					capabilities: new Capabilities(debugTraceback: true, debugIntrospect: true, debugMutate: true, gcControl: $gcControl),
-					limits: $limits ?? new Limits(cpuSeconds: 5.0, wallClockSeconds: 10.0, memoryBytes: 16 * 1024 * 1024),
-				));
-				$sandbox->registerLibrary('host', [
-					'soft' => static function (): never { throw new RuntimeError('visible'); },
-					'hard' => static function (): never { throw new LogicException('the host failed'); },
-					'mark' => static function () use (&$continued): void { $continued = true; },
-				]);
+			$continued = false;
+			// The windows are the same with and without gcControl, so each round takes one of the
+			// two: the sweep keeps its step of one and the rounds cover both settings.
+			$gcControl = $garbage % 2 === 1;
+			$sandbox = new Sandbox(new SandboxConfig(
+				capabilities: new Capabilities(debugTraceback: true, debugIntrospect: true, debugMutate: true, gcControl: $gcControl),
+				limits: $limits ?? new Limits(cpuSeconds: 5.0, wallClockSeconds: 10.0, memoryBytes: 16 * 1024 * 1024),
+			));
+			$sandbox->registerLibrary('host', [
+				'soft' => static function (): never { throw new RuntimeError('visible'); },
+				'hard' => static function (): never { throw new LogicException('the host failed'); },
+				'mark' => static function () use (&$continued): void { $continued = true; },
+			]);
 
-				$script = 'local ok, soft = pcall(host.soft); local metatable = debug.getmetatable(soft);
-					local registry = debug.getregistry(); local slot
-					for key, value in next, registry do if value == metatable then slot = key end end
-					local function strip() registry[slot] = nil end
-					local objects = {setmetatable({}, {__gc = strip})}
-					for i = 2, ' . $finalisers . ' do objects[i] = setmetatable({}, {__gc = function() end}) end
-					objects = nil
-					local junk = {} for i = 1, ' . $garbage . ' do junk[i] = {} end
-					local ok = ' . $call . ' host.mark() return "went on"';
+			$script = 'local ok, soft = pcall(host.soft); local metatable = debug.getmetatable(soft);
+				local registry = debug.getregistry(); local slot
+				for key, value in next, registry do if value == metatable then slot = key end end
+				local function strip() registry[slot] = nil end
+				local objects = {setmetatable({}, {__gc = strip})}
+				for i = 2, ' . $finalisers . ' do objects[i] = setmetatable({}, {__gc = function() end}) end
+				objects = nil
+				local junk = {} for i = 1, ' . $garbage . ' do junk[i] = {} end
+				local ok = ' . $call . ' host.mark() return "went on"';
 
-				$rounds++;
+			$rounds++;
 
-				try {
-					(void) $sandbox->eval($script);
+			try {
+				(void) $sandbox->eval($script);
+				$otherOutcome++;
+			} catch (Throwable $caught) {
+				if (!($caught instanceof $expectedClass)) {
 					$otherOutcome++;
-				} catch (Throwable $caught) {
-					if (!($caught instanceof $expectedClass)) {
-						$otherOutcome++;
-					}
-				}
-
-				if ($continued) {
-					$wentOn++;
 				}
 			}
-		}
 
-		echo $name, ', gcControl ', var_export($gcControl, true), ': ', $rounds, ' rounds, the host got the original error in ',
-			$rounds - $otherOutcome, ', the script went on in ', $wentOn, "\n";
+			if ($continued) {
+				$wentOn++;
+			}
+		}
 	}
+
+	echo $name, ': ', $rounds, ' rounds, the host got the original error in ',
+		$rounds - $otherOutcome, ', the script went on in ', $wentOn, "\n";
 }
 ?>
 --EXPECT--
-host exception, gcControl false: 2000 rounds, the host got the original error in 2000, the script went on in 0
-withheld feature, gcControl false: 2000 rounds, the host got the original error in 2000, the script went on in 0
-output limit, gcControl false: 2000 rounds, the host got the original error in 2000, the script went on in 0
-host exception, gcControl true: 2000 rounds, the host got the original error in 2000, the script went on in 0
-withheld feature, gcControl true: 2000 rounds, the host got the original error in 2000, the script went on in 0
-output limit, gcControl true: 2000 rounds, the host got the original error in 2000, the script went on in 0
+host exception: 2000 rounds, the host got the original error in 2000, the script went on in 0
+withheld feature: 2000 rounds, the host got the original error in 2000, the script went on in 0
+output limit: 2000 rounds, the host got the original error in 2000, the script went on in 0

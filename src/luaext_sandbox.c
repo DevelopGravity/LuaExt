@@ -1972,6 +1972,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, getGlobal)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	if (!luaext_exec_push_path(sandbox, ZSTR_VAL(path), ZSTR_LEN(path))) {
 		RETURN_THROWS();
 	}
@@ -1998,6 +2003,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, setGlobal)
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
 	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -2053,6 +2063,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, wrapCallable)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	if (!luaext_phpcall_push(sandbox, luaext_exec_state(sandbox), &callback_info.function_name,
 							 name != NULL ? ZSTR_VAL(name) : NULL)) {
 		RETURN_THROWS();
@@ -2076,8 +2091,17 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, registerLibrary)
 
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
-	if (!luaext_sandbox_check_usable(sandbox) ||
-		!luaext_sandbox_global_available(sandbox, ZSTR_VAL(name), ZSTR_LEN(name))) {
+	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* After the recovery: a destructor it runs can register the same name. */
+	if (!luaext_sandbox_global_available(sandbox, ZSTR_VAL(name), ZSTR_LEN(name))) {
 		RETURN_THROWS();
 	}
 
@@ -2106,8 +2130,17 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, registerObject)
 
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
-	if (!luaext_sandbox_check_usable(sandbox) ||
-		!luaext_sandbox_global_available(sandbox, ZSTR_VAL(name), ZSTR_LEN(name))) {
+	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* After the recovery: a destructor it runs can register the same name. */
+	if (!luaext_sandbox_global_available(sandbox, ZSTR_VAL(name), ZSTR_LEN(name))) {
 		RETURN_THROWS();
 	}
 
@@ -2151,6 +2184,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, registerClass)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	if (!luaext_proxy_register(sandbox, class_name, methods, lua_name, operators)) {
 		RETURN_THROWS();
 	}
@@ -2189,6 +2227,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, unregister)
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
 	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -2287,6 +2330,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, preloadModule)
 							 "Preloading a module needs the require capability, which this sandbox "
 							 "was not granted",
 							 0);
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 

@@ -52,7 +52,7 @@ $served = 0;
 
 // The first call is made with the amount that is in the band on a fresh heap; what the
 // later ones leave behind moves it.
-foreach (array_merge([48], range(24, 64)) as $steps) {
+foreach (array_merge([48], range(24, 96)) as $steps) {
 	$sandbox = new Sandbox();
 	$sandbox->registerLibrary('host', [
 		'closure' => Closure::fromCallable([$object, 'anything']),

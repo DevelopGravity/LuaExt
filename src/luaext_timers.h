@@ -212,17 +212,25 @@ void luaext_timers_crossing_end(luaext_sandbox *sandbox, const luaext_host_cross
 static inline void luaext_host_zval_release(luaext_sandbox *sandbox, zval *value)
 {
 	luaext_host_crossing crossing;
-	const zend_op *held_opline;
+	const zend_op *held_opline = NULL;
+	zend_object *held = NULL;
+
 	/* With an exception pending the chain goes on into the script, so a fatal one a
-	 * destructor throws is ranked above a catchable one (luaext_exception_put_back). */
-	zend_object *held = luaext_exception_hold_aside(sandbox, &held_opline);
+	 * destructor throws is ranked above a catchable one (luaext_exception_put_back).
+	 * Asked inline: nothing is pending on almost every release. */
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		held = luaext_exception_hold_aside(sandbox, &held_opline);
+	}
 
 	luaext_timers_crossing_begin(sandbox, 0, &crossing);
 	sandbox->in_host_service++;
 	zval_ptr_dtor(value);
 	sandbox->in_host_service--;
 	luaext_timers_crossing_end(sandbox, &crossing);
-	luaext_exception_put_back(sandbox, held, held_opline, false);
+
+	if (UNEXPECTED(held != NULL)) {
+		luaext_exception_put_back(sandbox, held, held_opline, false);
+	}
 }
 
 /*

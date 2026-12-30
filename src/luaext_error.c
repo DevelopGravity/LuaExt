@@ -192,7 +192,8 @@ static void luaext_error_release_payload(luaext_sandbox *sandbox, luaext_error_u
  * The metatable is not consulted, and must not be: a script can remove or replace the registry
  * entry at any moment (debugMutate), also in the middle of the allocation that builds the value,
  * and what the extension raised must stay what it was. Nothing in a box or its payload is
- * writable by a script, and no other userdata has this size and these two magics.
+ * writable by a script. Other userdata can have this size (an open file handle does); they
+ * are told apart by the magic, which is the first field of every box type.
  */
 static luaext_error_ud *luaext_error_payload(lua_State *L, int index)
 {

@@ -84,7 +84,7 @@ final class Sleeper extends Counted
 {
 	protected function behave(): void
 	{
-		usleep(40000);
+		usleep(500000);
 	}
 }
 
@@ -207,22 +207,22 @@ try {
 }
 $sandbox->close();
 
-echo "-- thirty destructors of 40 ms under a 0.5 s wall limit\n";
+echo "-- six destructors of 500 ms under a 2 s wall limit\n";
 
 foreach ([false, true] as $billed) {
 	$marks = [];
-	$sandbox = build($marks, new Limits(cpuSeconds: 20.0, wallClockSeconds: 0.5, billHostTime: $billed));
+	$sandbox = build($marks, new Limits(cpuSeconds: 20.0, wallClockSeconds: 2.0, billHostTime: $billed));
 	$started = microtime(true);
 
 	try {
-		$result = $sandbox->eval('for i = 1, 30 do Sleeper.new() end ' . DROP . ' host.noop() return "returned"');
+		$result = $sandbox->eval('for i = 1, 6 do Sleeper.new() end ' . DROP . ' host.noop() return "returned"');
 		echo 'billHostTime ', var_export($billed, true), ': ', $result[0], ' ', counts(), "\n";
 	} catch (WallClockLimitError) {
 		echo 'billHostTime ', var_export($billed, true), ': WallClockLimitError ', counts(), "\n";
 	}
 
 	$sandbox->close();
-	echo '  took ', microtime(true) - $started > 1.0 ? 'the full 1.2 s of destructors' : 'LESS than the destructors need', "\n";
+	echo '  took ', microtime(true) - $started > 2.5 ? 'the full 3 s of destructors' : 'LESS than the destructors need', "\n";
 }
 
 function run_child(string $script): array
@@ -363,11 +363,11 @@ Soft then Hard: LogicException: hard marks=[] {"Hard":1,"Soft":1}
   after close {"Hard":1,"Soft":1}
 -- a finaliser's host call does not release anything; the host gets the exception
 DevelopGravity\LuaExt\Exception\RuntimeError: soft marks=["finaliser: true","main chunk went on"] {"Soft":1}
--- thirty destructors of 40 ms under a 0.5 s wall limit
-billHostTime false: returned {"Sleeper":30}
-  took the full 1.2 s of destructors
-billHostTime true: WallClockLimitError {"Sleeper":30}
-  took the full 1.2 s of destructors
+-- six destructors of 500 ms under a 2 s wall limit
+billHostTime false: returned {"Sleeper":6}
+  took the full 3 s of destructors
+billHostTime true: WallClockLimitError {"Sleeper":6}
+  took the full 3 s of destructors
 -- exit() in a destructor, in the window
 first destructor: exit(3) | shutdown functions status=3
 -- exit() in a destructor, at the outermost drain

@@ -711,6 +711,7 @@ static void luaext_phpcall_window_collect(lua_State *L, luaext_phpcall_window_re
 		(void)lua_gc(L, LUA_GCCOLLECT);
 		request->collected = true;
 		sandbox->finalizers_awaiting_window = false;
+		sandbox->host_finalizers_awaiting = false;
 	} else if (sandbox->finalizers_awaiting_window) {
 		/*
 		 * The collector declined finalisers it had queued, and the note outlives
@@ -720,6 +721,8 @@ static void luaext_phpcall_window_collect(lua_State *L, luaext_phpcall_window_re
 		 */
 		luaext_finalizers_note_start(sandbox);
 		sandbox->finalizers_awaiting_window = luaext_gc_call_pending_finalizers(L) == 0;
+		/* The whole queue was asked, the host-only ones included: one answer for both. */
+		sandbox->host_finalizers_awaiting = sandbox->finalizers_awaiting_window;
 	}
 }
 
@@ -1462,9 +1465,9 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
  * metatable's __gc with a Lua function of its own can finalise this closure's box
  * while the callback runs (a finaliser it keeps the closure in, called by hand),
  * and that releases the storage the pointer below names: the fcc is handed to the
- * deferred queue, which drains only at a callback window (after this dispatch has
- * finished with it) or the outermost return, but the name and the storage itself
- * are freed. So everything the closure needs (the fcc, the label) is taken
+ * deferred queue, which drains at a callback window, at the return of a nested call
+ * (which can run during this dispatch, so the call holds its own references) or at the
+ * outermost return, but the name and the storage itself are freed. So everything the closure needs (the fcc, the label) is taken
  * from the storage first, and nothing reads `slot`, `target.fcc` or the label
  * once the arguments are released.
  */

@@ -166,6 +166,10 @@ typedef struct luaext_proxy_box {
 	luaext_sandbox *sandbox; /* the sandbox whose list owns the payload */
 } luaext_proxy_box;
 
+_Static_assert(
+	offsetof(luaext_proxy_box, magic) == 0,
+	"the magic is the first field, so the box types that share a size are told apart by it");
+
 /*
  * Push a proxy for `object` if its class (or an ancestor) is registered.
  * Returns false — pushing nothing — when unregistered, so the caller falls

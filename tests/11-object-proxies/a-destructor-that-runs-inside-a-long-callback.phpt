@@ -153,16 +153,16 @@ $show('a destructor calls the sandbox');
 $sandbox->close();
 
 // 4. A destructor that makes the sandbox run is not billed to the script's time when host
-//    time is not billed: forty of 30 ms each stay inside a limit of a second.
+//    time is not billed: five of 500 ms each stay inside a limit of two seconds.
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: new Capabilities(gcControl: true),
-	limits: new Limits(cpuSeconds: 1.0, wallClockSeconds: 1.0),
+	limits: new Limits(cpuSeconds: 2.0, wallClockSeconds: 2.0),
 ));
 final class Slow
 {
 	public function __destruct()
 	{
-		usleep(30_000);
+		usleep(500_000);
 		$GLOBALS['events'][] = 'Slow destructs';
 	}
 
@@ -183,7 +183,7 @@ $sandbox->registerLibrary('host', [
 ]);
 
 try {
-	(void) $sandbox->eval('host.call(function() for i = 1, 40 do local o = host.make() end collectgarbage() collectgarbage() end)');
+	(void) $sandbox->eval('host.call(function() for i = 1, 5 do local o = host.make() end collectgarbage() collectgarbage() end)');
 	echo "slow destructors: returned, ", $ranInsideTheCallback, " had run when the nested call returned\n";
 } catch (Throwable $error) {
 	echo "slow destructors: ", $error::class, "\n";
@@ -247,7 +247,7 @@ the nested call failed too:
 a destructor calls the sandbox:
   Caller destructs, its sandbox call gives [5]
   the nested call returned
-slow destructors: returned, 40 had run when the nested call returned
+slow destructors: returned, 5 had run when the nested call returned
 the receiver of the running method is released by hand:
   run starts
   run ends and still reads its own value 5

@@ -86,8 +86,9 @@ typedef enum {
  * used bytes (zend_memory_usage(false)) have grown by a sixteenth of it above a floor.
  * The floor follows used bytes down and is set by luaext_alloc_host_pressure_collected(),
  * after the drain that follows a collection, so the objects the collection released
- * are not counted as growth. Asked after the queue that already exists has been
- * drained. Makes no ZendMM collection of its own and changes nothing but the floor.
+ * are not counted as growth. Asked once, at the top of the callback window, before
+ * the queue that already exists is drained, so the window can make one collection the
+ * drain alone would have made unnecessary. Makes no ZendMM collection of its own and changes nothing but the floor.
  */
 bool luaext_alloc_host_under_pressure(luaext_sandbox *sandbox, luaext_host_pressure_site site);
 

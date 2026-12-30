@@ -195,6 +195,10 @@ typedef struct {
 	luaext_sandbox *sandbox;
 } luaext_owned_box;
 
+_Static_assert(
+	offsetof(luaext_owned_box, magic) == 0,
+	"the magic is the first field, so the box types that share a size are told apart by it");
+
 #define LUAEXT_ERROR_MAGIC 0x4C584572u /* "LXEr" */
 
 /*
