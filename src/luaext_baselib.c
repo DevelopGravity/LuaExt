@@ -145,10 +145,12 @@ static int luaext_baselib_finish(lua_State *L, int status, lua_KContext base)
 	}
 
 	/*
-	 * LUA_ERRERR lands here, and belongs here. It can only arise from the
-	 * script's own message handler failing while handling a CATCHABLE error --
-	 * our trampoline never runs the handler for a fatal -- and upstream's
-	 * `false, "error in error handling"` is the right answer to that.
+	 * LUA_ERRERR lands here, and belongs here. It arises when the script's own
+	 * message handler fails, or is refused for want of C stack, while handling a
+	 * CATCHABLE error -- our trampoline never runs the handler for a fatal -- and
+	 * upstream's `false, "error in error handling"` is the right answer to both. (The
+	 * handler the host's own calls install is ours; when it is refused for want
+	 * of C stack, the host boundary reports a catchable RuntimeError.)
 	 */
 	lua_pushboolean(L, 0);
 	lua_pushvalue(L, -2);

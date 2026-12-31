@@ -241,7 +241,7 @@ static int luaext_phpcall_push_result(lua_State *L)
 
 	LUAEXT_INTERNAL_ONLY(L, 2);
 	lua_settop(L, 0);
-	luaext_convert_push_zval(sandbox, L, result);
+	luaext_convert_push_zval_for_script(sandbox, L, result);
 
 	return 1;
 }
@@ -1177,6 +1177,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 */
 		sandbox->php_calls_out++;
 		sandbox->in_php++;
+		LUAEXT_G(host_callbacks_open)++;
 
 		/*
 		 * Limits::$billHostTime off means every crossing pauses both clocks,
@@ -1242,6 +1243,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 							   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);
 
 		sandbox->in_php--;
+		LUAEXT_G(host_callbacks_open)--;
 
 		/*
 		 * A callback that paused its own billing and forgot to resume does not
@@ -1579,14 +1581,27 @@ static int luaext_phpcall_build_closure(lua_State *L)
 /*
  * Turn the Lua error a protected build failed with into a thrown PHP exception.
  *
- * Only a memory error can get here, so the class is the honest one rather than
- * a generic failure. lua_tostring() rather than luaL_tolstring(): this runs
+ * A refused allocation is a MemoryLimitError; any other failure keeps its own class
+ * (see luaext_error_throw_unless_memory). lua_tostring() rather than luaL_tolstring(): this runs
  * outside any protected call, and a __tostring metamethod must not be given the
  * chance to raise where nothing would catch it.
  */
-static void luaext_phpcall_throw_lua_failure(lua_State *L, const char *what, const char *name)
+static void luaext_phpcall_throw_lua_failure(lua_State *L, int status, const char *what,
+											 const char *name)
 {
-	const char *message = lua_tostring(L, -1);
+	const char *message;
+	char described[256];
+
+	/* Anything but a refused allocation (too little C stack, say) is classed as what it
+	 * is: a RuntimeError, or the breach the sandbox has latched. */
+	snprintf(described, sizeof(described), "Cannot %s \"%s\"", what,
+			 name != NULL ? name : LUAEXT_PHPCALL_ANONYMOUS);
+
+	if (luaext_error_throw_unless_memory(LUAEXT_SB(L), L, status, described)) {
+		return;
+	}
+
+	message = lua_tostring(L, -1);
 
 	zend_throw_exception_ex(luaext_ce_memory_limit_error, 0, "Cannot %s \"%s\": %s", what,
 							name != NULL ? name : LUAEXT_PHPCALL_ANONYMOUS,
@@ -1676,14 +1691,21 @@ bool luaext_phpcall_push(luaext_sandbox *sandbox, lua_State *L, zval *callable, 
 	lua_pushcfunction(L, luaext_phpcall_build_closure);
 	lua_pushlightuserdata(L, &build);
 
+	/* From a host callback an outer call may carry a breach: it is not this build's. */
+	luaext_fatal_scope latch_scope;
+
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	const void *armed = luaext_internal_arm(sandbox, &build);
 	int status = luaext_pcall_internal(sandbox, L, 1, 1);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
-		luaext_phpcall_throw_lua_failure(L, "expose a PHP callable to Lua as", name);
+		luaext_phpcall_throw_lua_failure(L, status, "expose a PHP callable to Lua as", name);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		return false;
 	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	return true;
 }

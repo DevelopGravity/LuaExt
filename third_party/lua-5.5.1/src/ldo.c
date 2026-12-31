@@ -241,7 +241,7 @@ int luaD_checkminstack (lua_State *L) {
   if (getCcalls(L) >= LUAI_MAXCCALLS - 2)
     return 0;  /* not enough C-stack slots */
 #if LUAEXT_LUA_HOOKS
-  if (luaext_c_stack_low(L))
+  if (luaext_c_stack_low_for_finalizer(L))
     return 0;  /* luaext: not enough C stack left; the finalizer stays queued */
 #endif
   if (L->ci->next == NULL && luaE_extendCI(L, 0) == NULL)
@@ -788,11 +788,12 @@ CallInfo *luaD_precall (lua_State *L, StkId func, int nresults) {
 l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc) {
   CallInfo *ci;
   L->nCcalls += inc;
-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS
 #if LUAEXT_LUA_HOOKS
-                 || luaext_c_stack_low(L)  /* luaext: little C stack left */
+  /* luaext: little C stack left is as much as too many calls */
+  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS || luaext_c_stack_low(L))) {
+#else
+  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
 #endif
-                 )) {
     checkstackp(L, 0, func);  /* free any use of EXTRA_STACK */
     luaE_checkcstack(L);
   }

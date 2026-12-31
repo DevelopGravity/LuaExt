@@ -18,6 +18,7 @@
 #include "luaext_alloc.h"
 #include "luaext_config.h"
 #include "luaext_convert.h"
+#include "luaext_cstack.h"
 #include "luaext_defer.h"
 #include "luaext_error.h"
 #include "luaext_exec.h"
@@ -914,6 +915,27 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 		zend_throw_exception(luaext_ce_configuration_error,
 							 "The sandbox has already been constructed", 0);
 		RETURN_THROWS();
+	}
+
+	/*
+	 * The interpreter runs on the C stack of the thread or Fiber it is created on. Asked
+	 * before anything is built, so that a stack too small is named as that and not found
+	 * halfway as a failure that looks like a limit of the script's.
+	 */
+	{
+		size_t stack_available;
+		size_t stack_needed;
+
+		if (!luaext_c_stack_has_room_to_start(&stack_available, &stack_needed)) {
+			zend_throw_exception_ex(
+				luaext_ce_configuration_error, 0,
+				"Cannot create a sandbox: the C stack of this thread or Fiber is too small "
+				"(%zu bytes are left above PHP's limit, %zu are needed). Create it on a larger "
+				"stack, for instance with a bigger fiber.stack_size (docs/platform-support.md, "
+				"\"C stack\", says what a build needs)",
+				stack_available, stack_needed);
+			RETURN_THROWS();
+		}
 	}
 
 	/* Set before any host code can run (the config's resolution, the autoloader), so that
@@ -1819,18 +1841,30 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 		lua_pushlightuserdata(L, (void *)(uintptr_t)resolved_name);
 		lua_pushlightuserdata(L, (void *)code);
 
+		luaext_fatal_scope key_scope;
+
+		luaext_fatal_scope_enter(sandbox, &key_scope);
 		const void *armed = luaext_internal_arm(sandbox, code);
 		int key_status = luaext_pcall_internal(sandbox, L, 2, 2);
 		luaext_internal_disarm(sandbox, armed);
 
 		if (key_status != LUA_OK) {
-			lua_pop(L, 1);
-			zend_throw_exception(luaext_ce_memory_limit_error,
-								 "Cannot evaluate a chunk: its cache key does not fit in the "
-								 "sandbox's memory budget",
-								 0);
+			/* A refused allocation is the memory limit; anything else (too little C stack)
+			 * is what it is, and a latched breach keeps its class. */
+			if (!luaext_error_throw_unless_memory(sandbox, L, key_status,
+												  "Cannot evaluate a chunk")) {
+				lua_pop(L, 1);
+				zend_throw_exception(luaext_ce_memory_limit_error,
+									 "Cannot evaluate a chunk: its cache key does not fit in the "
+									 "sandbox's memory budget",
+									 0);
+			}
+
+			luaext_fatal_scope_leave(sandbox, &key_scope);
 			RETURN_THROWS();
 		}
+
+		luaext_fatal_scope_leave(sandbox, &key_scope);
 
 		lua_pushvalue(L, -1); /* keep the key; a miss needs it to store under */
 

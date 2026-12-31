@@ -545,8 +545,13 @@ jobs:
           # fails, and a permanently red job teaches people to ignore red. Real
           # sanitizer coverage lives in sanitize-linux, which runs on x64 and
           # arm64 and builds php-src with matching instrumentation.
+          #
+          # arm64, because on x86-64 valgrind 3.26 itself crashes on tests that run
+          # a sandbox in a Fiber: its unwinder reads past the end of a stack that a
+          # PHP built without --with-valgrind never registered with it. arm64 runs
+          # them all, and x64 keeps its memory check in sanitize-linux.
           - name: valgrind
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -592,11 +597,7 @@ jobs:
           # valgrind runs one thread at a time, and by default a spinning script can
           # keep the watchdog thread from its turn, so limits fire seconds late.
           # --fair-sched makes the threads alternate.
-          #
-          # The skip pattern exempts a child process whose script a test names
-          # luaext-no-valgrind-*, for the one case that crashes valgrind itself; see
-          # tests/06-vfs/an-exit-in-the-call-end-flush-ends-the-request.phpt.
-          VALGRIND_OPTS: '--suppressions=tools/valgrind.supp --trace-children-skip-by-arg=*luaext-no-valgrind-* --fair-sched=try'
+          VALGRIND_OPTS: '--suppressions=tools/valgrind.supp --fair-sched=try'
           # Read by tests/02-limits/pause-resume-matrix.phpt's --SKIPIF--, which
           # explains itself there. Short version: memcheck's instrumented
           # execution decouples wall time from the thread CPU clock, so every row

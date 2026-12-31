@@ -93,35 +93,56 @@ function scenarios(): array
 }
 
 /**
+ * The smallest Fiber stack, in KiB, on which PHP runs and a sandbox starts and answers.
+ *
+ * How much that is differs from build to build (an unoptimised or a sanitizing build has
+ * bigger frames, and the margin the sandbox keeps grows with them), so the sizes of this
+ * test are taken from it, not written down.
+ */
+function smallest_working_stack(): int
+{
+	for ($kibibytes = 64; $kibibytes <= 4096; $kibibytes += 16) {
+		ini_set('fiber.stack_size', $kibibytes . 'k');
+		$probe = new Fiber(static fn(): array => (new Sandbox())->eval('return 1'));
+
+		try {
+			$probe->start();
+
+			if ($probe->getReturn() === [1]) {
+				return $kibibytes;
+			}
+		} catch (Throwable) {
+			continue; // PHP itself does not run here, or the sandbox is refused
+		}
+	}
+
+	throw new LogicException('no Fiber stack up to 4 MiB runs a sandbox');
+}
+
+/**
  * Runs every scenario on a Fiber with the given stack size, and says what became of them.
  *
- * A stack too small for the sandbox to start is refused with an ordinary exception: that
- * is an answer too, and only the sizes that must run say so.
  */
 function run_on_stack(string $stackSize, ModuleResolver $resolver): string
 {
 	ini_set('fiber.stack_size', $stackSize);
 
 	$fiber = new Fiber(static function () use ($resolver): string {
-		try {
-			$sandbox = new Sandbox(new SandboxConfig(
-				capabilities: (new Capabilities())->with(compileAtRuntime: true, require: true, osEnv: true, osEnvAllowList: ['PATH'], gcControl: true),
-				limits: new Limits(
-					memoryBytes: null,
-					cpuSeconds: 30.0,
-					wallClockSeconds: 60.0,
-					maxLiveCoroutines: 1000,
-					maxCoroutineDepth: 1000,
-					maxCallDepth: 1000,
-					maxModules: 1000,
-					maxRequireDepth: 1000,
-					maxConversionDepth: 512,
-				),
-				moduleResolver: $resolver,
-			));
-		} catch (Throwable) {
-			return 'refused at construction';
-		}
+		$sandbox = new Sandbox(new SandboxConfig(
+			capabilities: (new Capabilities())->with(compileAtRuntime: true, require: true, osEnv: true, osEnvAllowList: ['PATH'], gcControl: true),
+			limits: new Limits(
+				memoryBytes: null,
+				cpuSeconds: 30.0,
+				wallClockSeconds: 60.0,
+				maxLiveCoroutines: 1000,
+				maxCoroutineDepth: 1000,
+				maxCallDepth: 1000,
+				maxModules: 1000,
+				maxRequireDepth: 1000,
+				maxConversionDepth: 512,
+			),
+			moduleResolver: $resolver,
+		));
 
 		$sandbox->registerLibrary('h', [
 			'echo' => static fn(mixed $value): mixed => $value,
@@ -161,16 +182,19 @@ function run_on_stack(string $stackSize, ModuleResolver $resolver): string
 	return $fiber->getReturn();
 }
 
-// What the sandbox needs besides its margin depends on the build (an unoptimised or a
-// sanitizing build has bigger frames and asks for more room), so the smallest sizes may
-// be refused at construction; from 384k on, every build runs every scenario.
+// The smallest stack on which a sandbox starts, and multiples of it up to the default.
+$floor = smallest_working_stack();
 $finished = count(scenarios()) . ' scenarios ended, unusable after: []';
 
-foreach (['128k', '192k', '256k', '384k', '512k', '1M', '2M'] as $stackSize) {
-	$outcome = run_on_stack($stackSize, $resolver);
-	$mayBeRefused = in_array($stackSize, ['128k', '192k', '256k'], true);
-
-	echo $stackSize, ': ', $mayBeRefused && $outcome === 'refused at construction' ? $finished : $outcome, "\n";
+foreach ([
+	'the smallest working stack' => $floor,
+	'half as much again' => $floor * 3 / 2,
+	'twice as much' => $floor * 2,
+	'four times as much' => $floor * 4,
+	'eight times as much' => $floor * 8,
+	'the default stack' => 2048,
+] as $label => $kibibytes) {
+	echo $label, ': ', run_on_stack((int) (ceil($kibibytes / 16) * 16) . 'k', $resolver), "\n";
 }
 
 // On the default stack the counts are as they were: Lua's own limit ends the
@@ -186,12 +210,11 @@ foreach ([
 }
 ?>
 --EXPECT--
-128k: 22 scenarios ended, unusable after: []
-192k: 22 scenarios ended, unusable after: []
-256k: 22 scenarios ended, unusable after: []
-384k: 22 scenarios ended, unusable after: []
-512k: 22 scenarios ended, unusable after: []
-1M: 22 scenarios ended, unusable after: []
-2M: 22 scenarios ended, unusable after: []
+the smallest working stack: 22 scenarios ended, unusable after: []
+half as much again: 22 scenarios ended, unusable after: []
+twice as much: 22 scenarios ended, unusable after: []
+four times as much: 22 scenarios ended, unusable after: []
+eight times as much: 22 scenarios ended, unusable after: []
+the default stack: 22 scenarios ended, unusable after: []
 198 C stack overflow
 199 C stack overflow

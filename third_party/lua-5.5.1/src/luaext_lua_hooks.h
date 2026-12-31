@@ -80,7 +80,7 @@ extern int luaext_host_finalizers_allowed(struct lua_State *L);
 extern int luaext_gc_finalizers_pending(struct lua_State *L);
 /* Runs, now, only the finalizers luaext_gc_is_host_only() names, from the queue
    the collector left. Defined by lgc.c. Returns zero only when the collector is
-   mid-cycle and the caller should try again later. */
+   mid-cycle or the stack is too low, and the caller should try again later. */
 extern int luaext_gc_call_pending_host_finalizers(struct lua_State *L);
 /* Non-zero when the C stack of the thread or Fiber the caller runs on is nearly
    used up: what is left above PHP's own limit (EG(stack_limit), kept per Fiber)
@@ -90,6 +90,17 @@ extern int luaext_gc_call_pending_host_finalizers(struct lua_State *L);
    count with LUAI_MAXCCALLS. Reads the limit of the running thread, touches
    nothing of the state, allocates nothing and never raises. */
 extern int luaext_c_stack_low(struct lua_State *L);
+/* As above for a finaliser about to be called: a little more must be left, because
+   'luaD_checkminstack' asks before the finalizer is taken off the queue and the
+   'ccall' that runs it asks again a few frames further down, and the second must
+   not refuse what the first allowed. Defined by the extension (src/luaext_cstack.c). */
+extern int luaext_c_stack_low_for_finalizer(struct lua_State *L);
+/* Non-zero when less than the extension's reserve is left: one full chain of C frames
+   between two questions. 'luaE_checkcstack' asks while an overflow is being handled
+   (the count is above its maximum) and ends in "error in error handling" when it is
+   non-zero, because a handler runs on top of the frames of the function that raised,
+   which may already have used up a chain. Defined by the extension. */
+extern int luaext_c_stack_exhausted(struct lua_State *L);
 /* Two independent 64-bit secrets, drawn from the platform's CSPRNG once, in the
    extension's MINIT and before any state exists, and never written again, so any
    thread reads them without a lock. 'ltable.c' xors 'before' into the address of

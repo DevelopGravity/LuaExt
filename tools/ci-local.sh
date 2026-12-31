@@ -157,8 +157,11 @@ parse_arguments() {
 	fi
 	# A job that exists on one architecture only, asked for on the other, is a
 	# mistake to report, not an empty run to call a pass.
-	if [ "$selected_arch" = "arm64" ] && { [ "$selected_job" = "lint" ] || [ "$selected_job" = "valgrind" ] || [ "$selected_job" = "source-archive" ]; }; then
+	if [ "$selected_arch" = "arm64" ] && { [ "$selected_job" = "lint" ] || [ "$selected_job" = "source-archive" ]; }; then
 		die "JOB=${selected_job} runs on x64 only (CI's ubuntu-latest runner); ARCH=arm64 selects nothing"
+	fi
+	if [ "$selected_arch" = "x64" ] && [ "$selected_job" = "valgrind" ]; then
+		die "JOB=valgrind runs on arm64 only (CI's ubuntu-24.04-arm runner); ARCH=x64 selects nothing"
 	fi
 	if [ -n "$pie_reference" ] && [ -n "$selected_job" ] && [ "$selected_job" != "pie" ]; then
 		die "--pie-ref only applies to JOB=pie"
@@ -345,8 +348,8 @@ build_plan() {
 			fi
 			runner="$(runner_label_for_arch "$arch")"
 			case "${job}:${arch}" in
-			lint:arm64 | valgrind:arm64 | source-archive:arm64)
-				skipped_notes+=("${job} on arm64: CI has no arm64 ${job} job")
+			lint:arm64 | source-archive:arm64 | valgrind:x64)
+				skipped_notes+=("${job} on ${arch}: CI has no ${arch} ${job} job")
 				;;
 			lint:x64) add_plan_item lint lint x64 lint.yml push "" no "" ;;
 			build:*) add_plan_item "build ${arch}" build "$arch" ci.yml push build yes "os:${runner}${php_filters}" ;;
@@ -361,7 +364,7 @@ build_plan() {
 				fi
 				add_plan_item "sanitizers ${arch}" sanitizers "$arch" ci.yml push sanitize-linux yes "arch:${arch} ${sanitizer_filters}${php_filters}"
 				;;
-			valgrind:x64) add_plan_item "valgrind x64" valgrind x64 ci.yml push best-effort yes "${php_filters# }" ;;
+			valgrind:arm64) add_plan_item "valgrind arm64" valgrind arm64 ci.yml push best-effort yes "${php_filters# }" ;;
 			# Builds the source archive and loads it; the archive has no tests, so
 			# the job is judged on its result and not on a test count.
 			source-archive:x64) add_plan_item "source-archive x64" source-archive x64 ci.yml push source-archive no "${php_filters# }" ;;
@@ -889,8 +892,8 @@ print_summary() {
 	echo "     - Windows"
 	echo "     - the x64 TSan sanitizer leg (it cannot start under Docker Desktop's x86 emulation)"
 	echo "     - the ci-required gate, merge-queue and fork-PR conditions"
-	echo "     - GitHub's own runner: this is act's Ubuntu 24.04 image (GitHub's ubuntu-latest is 26.04: GCC 15,"
-	echo "       valgrind 3.26; here GCC 13, valgrind 3.22); x64 jobs run emulated, arm64 natively"
+	echo "     - GitHub's own runner: this is act's Ubuntu 24.04 image (GitHub's ubuntu-latest is 26.04 with"
+	echo "       GCC 15; here GCC 13); x64 jobs run emulated, arm64 natively"
 	print_list "Left out by your selection:" ${skipped_notes[@]+"${skipped_notes[@]}"}
 	echo
 	if [ "$failure_count" -eq 0 ]; then

@@ -119,6 +119,12 @@ ZEND_BEGIN_MODULE_GLOBALS(luaext)
 luaext_sandbox *live_sandboxes;
 zend_long live_count;
 
+/* Host callbacks open on this thread, over every sandbox: how many scripts have a
+ * call out to PHP in progress. A conversion refused for want of C stack asks it: with
+ * one open, a script is running somewhere above and the refusal is its catchable Lua
+ * error; with none, the host called in and ConversionError is the answer. */
+zend_long host_callbacks_open;
+
 /* Instruction interval for the fallback count hook, armed only when the
  * watchdog thread could not be started; 0 disables it. */
 zend_long hook_count;

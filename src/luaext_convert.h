@@ -28,6 +28,14 @@
 void luaext_convert_push_zval(luaext_sandbox *sandbox, lua_State *L, zval *value);
 
 /*
+ * The same, for a value a script's own host callback returned: the script is running
+ * above this call whatever else is open, so a refusal for want of C stack is the
+ * catchable "C stack overflow" Lua error and not a ConversionError. (A refusal for
+ * too much depth is the fatal ConversionError either way.)
+ */
+void luaext_convert_push_zval_for_script(luaext_sandbox *sandbox, lua_State *L, zval *value);
+
+/*
  * Convert the Lua value at `index` into `out`.
  *
  * Returns false and throws a PHP exception on failure. Does not pop.
@@ -70,6 +78,9 @@ bool luaext_convert_to_zval(luaext_sandbox *sandbox, lua_State *L, int index, zv
  */
 bool luaext_convert_to_zval_billed(luaext_sandbox *sandbox, lua_State *L, int index, zval *out,
 								   size_t *billed);
+
+/* Whether a script is running above a conversion (a host callback is open on this thread). */
+bool luaext_convert_script_open(void);
 
 /*
  * Convert `count` values starting at `first` into a zero-indexed PHP array,

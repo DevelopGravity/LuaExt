@@ -13,6 +13,7 @@
 #define LUAEXT_CSTACK_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 /*
  * Whether the C stack of the thread or Fiber this runs on is nearly used up:
@@ -24,5 +25,14 @@
  * Lua state, allocates nothing and never raises.
  */
 bool luaext_c_stack_is_low(void);
+
+/*
+ * Whether this thread or Fiber has the room a new sandbox needs to be created:
+ * the margin above, and a little more for the work of building the state. When
+ * it has not, *available is how many bytes are left above PHP's limit and
+ * *needed how many the build asks for, so the refusal can say so. True where PHP
+ * keeps no limit.
+ */
+bool luaext_c_stack_has_room_to_start(size_t *available, size_t *needed);
 
 #endif /* LUAEXT_CSTACK_H */

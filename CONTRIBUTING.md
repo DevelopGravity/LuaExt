@@ -69,7 +69,7 @@ make dev
 | `docs-api` | Documentation naming API that does not exist, including wrong named arguments, which a syntax check cannot see. |
 | `playground-sync` | A config field or stats field the example playground cannot drive or display. |
 | `watchdog-purity` | The watchdog reaching anything PHP or Lua owns. |
-| `banned-idioms` | C that compiles cleanly and fails somewhere expensive. |
+| `banned-idioms` | C that compiles cleanly and fails somewhere expensive, also in the vendored Lua where only MSVC refuses it. |
 | `linkage` | An undefined `luaext_*` symbol in the built module. It reads `modules/`, so it fails until the extension is built. |
 
 **A skipped gate is not a passing gate.** Four gates (`clang-format`, `editorconfig`,
@@ -356,7 +356,7 @@ architecture it does not run on.
 | `build` | the Linux `build` legs, release and debug passes | |
 | `pie` | `pie-install` on Linux | installs a commit **from GitHub**, see below |
 | `sanitizers` | `sanitize-linux`: ASan+UBSan and TSan on arm64; ASan+UBSan and ASan without ZendMM on x64 | the slow one: it builds php-src from source |
-| `valgrind` | the `best-effort` valgrind leg | x64 only; best-effort in CI too |
+| `valgrind` | the `best-effort` valgrind leg | arm64 only, because valgrind itself crashes on Fiber stacks on x86-64; best-effort in CI too |
 | `source-archive` | the `source-archive` job: builds the `git archive` output in Alpine, without bash | x64 only. It runs no tests (the archive has none), so it passes on the job's result. It builds the archive of the last commit, not of the working tree: it prints the commit and warns about uncommitted changes |
 
 **What is not covered, and every run says so:** macOS, Windows, the x64 TSan leg (it aborts
@@ -400,8 +400,8 @@ not). Delete the directories to start over.
 **How the runner differs from GitHub's.** The image is `catthehacker/ubuntu:act-24.04` plus
 four things GitHub's image has and act's lacks (`tools/ci-local.Dockerfile`): clang's
 sanitizer runtime, `shellcheck`, the GitHub CLI, and `PIP_BREAK_SYSTEM_PACKAGES=1` so the
-pinned `clang-format` can be installed. GitHub's `ubuntu-latest` is Ubuntu 26.04 (GCC 15,
-valgrind 3.26); this is 24.04 (GCC 13, valgrind 3.22), because setup-php's PHP build cannot
+pinned `clang-format` can be installed. GitHub's `ubuntu-latest` is Ubuntu 26.04
+(GCC 15); this is 24.04 (GCC 13), because setup-php's PHP build cannot
 be unpacked in a 26.04 x64 container under Docker Desktop's x86 emulation. arm64 jobs run
 natively on Apple Silicon; x64 jobs run emulated, so they are slower and a timing-sensitive
 test can behave differently. The images stay after a run

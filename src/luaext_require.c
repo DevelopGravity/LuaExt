@@ -986,19 +986,34 @@ bool luaext_require_preload(lua_State *L, luaext_sandbox *sandbox, const char *n
 	lua_pushlightuserdata(L, (void *)name_len);
 	lua_pushlightuserdata(L, sandbox);
 
+	luaext_fatal_scope store_scope;
+
+	luaext_fatal_scope_enter(sandbox, &store_scope);
 	const void *armed = luaext_internal_arm(sandbox, sandbox);
 	int store_status = luaext_pcall_internal(sandbox, L, 4, 0);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (store_status != LUA_OK) {
-		const char *message = lua_tostring(L, -1);
+		const char *message;
+		char described[256];
 
+		snprintf(described, sizeof(described), "Cannot preload \"%s\"", name);
+
+		if (luaext_error_throw_unless_memory(sandbox, L, store_status, described)) {
+			luaext_fatal_scope_leave(sandbox, &store_scope);
+			return false;
+		}
+
+		message = lua_tostring(L, -1);
 		zend_throw_exception_ex(luaext_ce_memory_limit_error, 0, "Cannot preload \"%s\": %s", name,
 								message != NULL ? message : "the interpreter ran out of memory");
 		lua_pop(L, 1);
+		luaext_fatal_scope_leave(sandbox, &store_scope);
 
 		return false;
 	}
+
+	luaext_fatal_scope_leave(sandbox, &store_scope);
 
 	return true;
 }

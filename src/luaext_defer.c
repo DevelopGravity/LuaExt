@@ -768,7 +768,7 @@ void luaext_finalizers_run_host_only(lua_State *L, luaext_sandbox *sandbox)
 		luaext_alloc_pressure_collected(sandbox);
 		(void)lua_gc(L, LUA_GCCOLLECT);
 	} else if (sandbox->host_finalizers_awaiting) {
-		/* Zero only when the collector is mid-cycle: the note stays for the next return. */
+		/* Zero when the collector is mid-cycle or too little stack is left: the note stays for the next return. */
 		sandbox->host_finalizers_awaiting = luaext_gc_call_pending_host_finalizers(L) == 0;
 	}
 }

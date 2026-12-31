@@ -2055,9 +2055,16 @@ static zend_class_entry *luaext_error_class_for(const luaext_error_ud *error, in
 			return luaext_ce_syntax_error;
 		case LUA_ERRMEM:
 			return luaext_ce_memory_limit_error;
-		case LUA_ERRERR:
-			return luaext_ce_error_handler_error;
 		default:
+			/*
+			 * LUA_ERRERR is among them, on purpose. The handler over a call is ours, and
+			 * whatever of its work can raise (building the trace, the error value's
+			 * __tostring) runs in a protected call of its own, so the one way it fails is
+			 * that too little C stack was left to run it (see luaext_cstack.c): an
+			 * ordinary error of the script's, whose description could not be made. It
+			 * is a catchable RuntimeError, latches nothing, and ErrorHandlerError
+			 * stays reserved.
+			 */
 			return luaext_ce_runtime_error;
 		}
 	}
@@ -2129,6 +2136,18 @@ static zend_string *luaext_error_message_for(lua_State *L, int index, const luae
 	}
 
 	/*
+	 * LUA_ERRERR with no error value of ours: Lua's own "error in error handling"
+	 * string says nothing the host can use. What it means here is that the error was
+	 * raised with too little C stack left to run the handler that describes it.
+	 */
+	if (error == NULL && status == LUA_ERRERR) {
+		return zend_string_init(
+			ZEND_STRL("An error was raised with too little C stack left to describe it (the C "
+					  "stack of this thread or Fiber is nearly used up)"),
+			0);
+	}
+
+	/*
 	 * Only a genuine string is read back. Converting a number would make Lua
 	 * allocate, and LUA_ERRMEM is precisely the case where it cannot — which is
 	 * why this path exists at all rather than calling luaL_tolstring.
@@ -2143,8 +2162,6 @@ static zend_string *luaext_error_message_for(lua_State *L, int index, const luae
 	switch (status) {
 	case LUA_ERRMEM:
 		return zend_string_init(ZEND_STRL("The script exhausted its memory budget"), 0);
-	case LUA_ERRERR:
-		return zend_string_init(ZEND_STRL("A Lua error handler failed while handling an error"), 0);
 	default:
 		break;
 	}
@@ -2256,7 +2273,19 @@ int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_co
 {
 	bool latched_before = sandbox->fatal.set;
 	uint64_t finalizers_before = sandbox->finalizer_starts;
-	int status = lua_pcall(L, argument_count, result_count, 0);
+	int outer_no_raise_depth = sandbox->no_raise_depth;
+	int status;
+
+	/*
+	 * Lifted for exactly the length of the protected call, as luaext_pcall_host() does: a
+	 * raise inside it ends at this lua_pcall and strands nothing the frames above own. A
+	 * host callback that makes one of these calls (a nested eval(), a registration) is
+	 * itself inside a frame that owns values, and the interpreter raises in here for the
+	 * string limit as much as for the memory one.
+	 */
+	sandbox->no_raise_depth = 0;
+	status = lua_pcall(L, argument_count, result_count, 0);
+	sandbox->no_raise_depth = outer_no_raise_depth;
 
 	/*
 	 * Only a memory latch this call's own allocation set is this call's to clear. One
@@ -2394,6 +2423,41 @@ bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int statu
 	}
 
 	luaext_fatal_clear(sandbox);
+
+	return true;
+}
+
+bool luaext_error_throw_unless_memory(luaext_sandbox *sandbox, lua_State *L, int status,
+									  const char *what)
+{
+	const char *message;
+
+	if (status == LUA_ERRMEM) {
+		return false;
+	}
+
+	/*
+	 * A breach the sandbox has latched, or an error value of the extension's own (a
+	 * string above maxStringLength, a refused feature, a host exception) keeps the class
+	 * and the fatal flag it carries: it goes the ordinary way. Only Lua's plain strings
+	 * are a generic RuntimeError. The callers hold a latch scope, so a latch seen here is
+	 * this operation's and not an outer call's.
+	 */
+	if ((sandbox != NULL && sandbox->fatal.set) ||
+		(lua_gettop(L) > 0 && luaext_error_is_ours(L, -1))) {
+		luaext_error_throw_from_lua(sandbox, L, status);
+
+		return true;
+	}
+
+	/* lua_tostring(), not luaL_tolstring(): there is no protected call around this. */
+	message = lua_gettop(L) > 0 ? lua_tostring(L, -1) : NULL;
+	zend_throw_exception_ex(luaext_ce_runtime_error, 0, "%s: %s", what,
+							message != NULL ? message : "the interpreter failed");
+
+	if (lua_gettop(L) > 0) {
+		lua_pop(L, 1);
+	}
 
 	return true;
 }

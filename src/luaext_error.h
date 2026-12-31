@@ -145,6 +145,20 @@ void luaext_error_strip(luaext_sandbox *sandbox, lua_State *L, int index);
 void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int status);
 
 /*
+ * The failure of one of the extension's own protected calls, classed by its status
+ * (those calls are made on the host's behalf, mostly to allocate, and the allocator is
+ * not the only thing that can refuse them: too little C stack does too). Returns false
+ * and throws nothing for LUA_ERRMEM, which the caller words in its own way; anything
+ * else is thrown and true is returned: a breach latched on the sandbox keeps its class,
+ * and the rest is a catchable RuntimeError that carries Lua's message after `what`
+ * ("Cannot preload "x""). The error value on top of the stack is popped when it was
+ * handled. Call it inside a luaext_fatal_scope of the failed call: a latch it finds is
+ * delivered and cleared, and must be this operation's, not an outer call's.
+ */
+bool luaext_error_throw_unless_memory(luaext_sandbox *sandbox, lua_State *L, int status,
+									  const char *what);
+
+/*
  * The fatal latch: the first fatal breach of a call, recorded when it is raised
  * so that Lua's own unwind replacing or dropping the error value cannot make a
  * breach look like anything else. See luaext_fatal_latch.

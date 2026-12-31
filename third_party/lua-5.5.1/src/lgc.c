@@ -1213,13 +1213,14 @@ int luaext_gc_call_pending_finalizers (lua_State *L) {
 ** These functions raise nothing; if a future one did, the object has already
 ** left 'tobefnz' and GCTM's rules for an error apply, as for any finalizer.
 */
-static void callhostonlyfinalizers (lua_State *L) {
+static int callhostonlyfinalizers (lua_State *L) {
   global_State *g = G(L);
   GCObject **link = &g->tobefnz;
   int blocked = 0;  /* an object of the current batch stays queued */
-  if (g->tobefnz == NULL || g->gcemergency || !luaext_host_finalizers_allowed(L) ||
-      !luaD_checkminstack(L))
-    return;
+  if (g->tobefnz == NULL || g->gcemergency || !luaext_host_finalizers_allowed(L))
+    return 1;  /* nothing to run, or not now whatever the stack */
+  if (!luaD_checkminstack(L))
+    return 0;  /* too little stack to call even these: nothing ran, try again later */
   g->gcstopem = 0;  /* ok collections during finalizers, as in 'GCScallfin' */
   while (*link != NULL) {
     GCObject *o = *link;
@@ -1247,6 +1248,7 @@ static void callhostonlyfinalizers (lua_State *L) {
       link = &o->next;  /* (no finalizer any more: neither runs nor blocks) */
     }
   }
+  return 1;
 }
 
 
@@ -1264,8 +1266,9 @@ int luaext_gc_finalizers_pending (lua_State *L) {
 ** that was refused while the host could not allow even those (an argument or
 ** result walk) and has since ended. Same contract and same states as
 ** 'luaext_gc_call_pending_finalizers' (see there for why each is refused), and
-** the same return: zero only when the collector is mid-cycle and the caller
-** should try again later. The script's own finalizers are left queued.
+** the same return: zero only when the collector is mid-cycle, or too little
+** stack is left to call even these, and the caller should try again later. The
+** script's own finalizers are left queued.
 */
 int luaext_gc_call_pending_host_finalizers (lua_State *L) {
   global_State *g = G(L);
@@ -1279,8 +1282,7 @@ int luaext_gc_call_pending_host_finalizers (lua_State *L) {
   }
   else if (g->gckind != KGC_GENMINOR || g->gcstate != GCSpropagate)
     return 0;
-  callhostonlyfinalizers(L);
-  return 1;
+  return callhostonlyfinalizers(L);
 }
 #endif
 

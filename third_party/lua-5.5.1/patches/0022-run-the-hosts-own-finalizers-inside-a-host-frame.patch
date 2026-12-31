@@ -83,7 +83,9 @@ finalizer. Nothing runs in an emergency collection, as before.
 
 'luaext_gc_call_pending_host_finalizers' is the same run for a host that wants it
 from a window when the collector was refused during a walk and the walk has
-ended; it declines in the same states as 'luaext_gc_call_pending_finalizers'.
+ended; it declines in the same states as 'luaext_gc_call_pending_finalizers', and
+also answers zero when too little stack is left to call even these, so that the
+caller tries again later.
 'luaext_gc_finalizers_pending' says whether anything waits.
 
 Guarded by LUAEXT_LUA_HOOKS, so a build without it is byte-identical to stock
@@ -91,7 +93,7 @@ upstream Lua.
 
 --- a/src/lgc.c	2026-12-29 12:00:00
 +++ b/src/lgc.c	2026-12-29 12:00:00
-@@ -46,7 +46,21 @@
+@@ -46,6 +46,20 @@
  /* mask with all GC bits */
  #define maskgcbits      (maskcolors | AGEBITS)
  
@@ -108,11 +110,10 @@ upstream Lua.
 +*/
 +#define BATCHBIT	TESTBIT
 +#endif
- 
 +
+ 
  /* macro to erase all color bits then set only the current white bit */
  #define makewhite(g,x)	\
-   (x->marked = cast_byte((x->marked & ~maskcolors) | luaC_white(g)))
 @@ -951,6 +965,9 @@
    o->next = g->allgc;  /* return it to 'allgc' list */
    g->allgc = o;
@@ -123,12 +124,17 @@ upstream Lua.
    if (issweepphase(g))
      makewhite(g, o);  /* "sweep" object */
    else if (getage(o) == G_OLD1)
-@@ -1125,7 +1142,150 @@
- #endif
- 
- 
+@@ -1120,8 +1137,153 @@
+   if (!luaD_checkminstack(L))
+     return 0;
+   callallpendingfinalizers(L);
++  return 1;
++}
++#endif
++
++
 +#if LUAEXT_LUA_HOOKS
- /*
++/*
 +** luaext: call, from the queue the collector had to leave ('deferfinalizers'
 +** answered yes), only the finalizers the extension itself owns that run
 +** neither script code nor host PHP (see 'luaext_gc_is_host_only'). They hand
@@ -198,13 +204,14 @@ upstream Lua.
 +** These functions raise nothing; if a future one did, the object has already
 +** left 'tobefnz' and GCTM's rules for an error apply, as for any finalizer.
 +*/
-+static void callhostonlyfinalizers (lua_State *L) {
++static int callhostonlyfinalizers (lua_State *L) {
 +  global_State *g = G(L);
 +  GCObject **link = &g->tobefnz;
 +  int blocked = 0;  /* an object of the current batch stays queued */
-+  if (g->tobefnz == NULL || g->gcemergency || !luaext_host_finalizers_allowed(L) ||
-+      !luaD_checkminstack(L))
-+    return;
++  if (g->tobefnz == NULL || g->gcemergency || !luaext_host_finalizers_allowed(L))
++    return 1;  /* nothing to run, or not now whatever the stack */
++  if (!luaD_checkminstack(L))
++    return 0;  /* too little stack to call even these: nothing ran, try again later */
 +  g->gcstopem = 0;  /* ok collections during finalizers, as in 'GCScallfin' */
 +  while (*link != NULL) {
 +    GCObject *o = *link;
@@ -232,7 +239,8 @@ upstream Lua.
 +      link = &o->next;  /* (no finalizer any more: neither runs nor blocks) */
 +    }
 +  }
-+}
+   return 1;
+ }
 +
 +
 +/*
@@ -249,8 +257,9 @@ upstream Lua.
 +** that was refused while the host could not allow even those (an argument or
 +** result walk) and has since ended. Same contract and same states as
 +** 'luaext_gc_call_pending_finalizers' (see there for why each is refused), and
-+** the same return: zero only when the collector is mid-cycle and the caller
-+** should try again later. The script's own finalizers are left queued.
++** the same return: zero only when the collector is mid-cycle, or too little
++** stack is left to call even these, and the caller should try again later. The
++** script's own finalizers are left queued.
 +*/
 +int luaext_gc_call_pending_host_finalizers (lua_State *L) {
 +  global_State *g = G(L);
@@ -264,17 +273,12 @@ upstream Lua.
 +  }
 +  else if (g->gckind != KGC_GENMINOR || g->gcstate != GCSpropagate)
 +    return 0;
-+  callhostonlyfinalizers(L);
-+  return 1;
++  return callhostonlyfinalizers(L);
 +}
-+#endif
-+
-+
-+/*
- ** find last 'next' field in list 'p' list (to add elements in its end)
- */
- static GCObject **findlast (GCObject **p) {
-@@ -1146,6 +1306,9 @@
+ #endif
+ 
+ 
+@@ -1146,6 +1308,9 @@
    GCObject *curr;
    GCObject **p = &g->finobj;
    GCObject **lastnext = findlast(&g->tobefnz);
@@ -284,7 +288,7 @@ upstream Lua.
    while ((curr = *p) != g->finobjold1) {  /* traverse all finalizable objects */
      lua_assert(tofinalize(curr));
      if (!(iswhite(curr) || all))  /* not being collected? */
-@@ -1159,6 +1322,10 @@
+@@ -1159,6 +1324,10 @@
        lastnext = &curr->next;
      }
    }
@@ -295,7 +299,7 @@ upstream Lua.
  }
  
  
-@@ -1418,6 +1585,10 @@
+@@ -1418,6 +1587,10 @@
    if (g->tobefnz != NULL && !g->gcemergency && !deferfinalizers(L) &&
        luaD_checkminstack(L))
      callallpendingfinalizers(L);
@@ -306,7 +310,7 @@ upstream Lua.
  }
  
  
-@@ -1675,6 +1846,14 @@
+@@ -1675,6 +1848,14 @@
    /* registry and global metatables may be changed by API */
    markvalue(g, &g->l_registry);
    markmt(g);  /* mark global metatables */
@@ -321,7 +325,7 @@ upstream Lua.
    propagateall(g);  /* empties 'gray' list */
    /* remark occasional upvalues of (maybe) dead threads */
    remarkupvals(g);
-@@ -1798,6 +1977,9 @@
+@@ -1798,6 +1979,9 @@
        }
        else {  /* no more finalizers or emergency mode or not enough stack
                   to run finalizers */
@@ -353,7 +357,7 @@ upstream Lua.
 +extern int luaext_gc_finalizers_pending(struct lua_State *L);
 +/* Runs, now, only the finalizers luaext_gc_is_host_only() names, from the queue
 +   the collector left. Defined by lgc.c. Returns zero only when the collector is
-+   mid-cycle and the caller should try again later. */
++   mid-cycle or the stack is too low, and the caller should try again later. */
 +extern int luaext_gc_call_pending_host_finalizers(struct lua_State *L);
  #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
  /* The hot-path load is relaxed: it only answers "is anything pending?", and

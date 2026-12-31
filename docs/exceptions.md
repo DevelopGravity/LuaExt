@@ -79,7 +79,9 @@ decline: `maxOperations`, `maxOpenHandles`, `maxTotalBytes` and `maxFiles`. A re
 `maxFileBytes`, `maxPathLength` or `maxPathDepth` is a `VfsError`, which the script can catch.
 
 **`ErrorHandlerError` and `PanicError`** exist so the hierarchy has a name for those two
-faults. Catching either catches nothing.
+faults. Catching either catches nothing. (An error raised with so little C stack left that the extension's
+own message handler could not run is a catchable `RuntimeError`, not `ErrorHandlerError`: its message says
+that too little C stack was left to describe the error. See [C stack](platform-support.md#c-stack).)
 
 **`SourceLimitError`** is a sibling of `SyntaxError`, not a subclass, and the distinction is
 deliberate: a chunk refused for exceeding `Limits::$maxSourceBytes` never reached the parser,
@@ -104,6 +106,16 @@ code rather than conditions of the run — the same reason PHP separates the two
 suspends its Fiber leaves the call open, and until that call ends only the Fiber that made it
 may enter the sandbox again; `interrupt()`, `isClosed()`, `stats()` and `limits()` still
 answer from any Fiber. See the [cookbook](cookbook.md) for the pattern that avoids it.
+
+It is also what `new Sandbox()` raises when the C stack of the thread or Fiber it runs on is too
+small to hold an interpreter: the host's environment is at fault, not the script. On a small stack
+a script that recurses deeply can bring it about all the same: a host callback it calls, that creates a
+sandbox, may find the stack used up. See [C stack](platform-support.md#c-stack).
+
+**`ConversionError`** is also what the host gets when too little C stack is left to convert a value it receives from
+`eval()`, `call()` or `getGlobal()`; for a value it hands over (`call()` arguments, `setGlobal()`) it is a `RuntimeError`,
+`C stack overflow`. While a script runs, the same shortage is its own catchable `C stack overflow` error. A value nested
+deeper than `maxConversionDepth` is a fatal `ConversionError`, unless the stack runs out first.
 
 ## Reading a failure
 

@@ -402,6 +402,8 @@ static PHP_RINIT_FUNCTION(luaext)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
 
+	LUAEXT_G(host_callbacks_open) = 0;
+
 	return SUCCESS;
 }
 
