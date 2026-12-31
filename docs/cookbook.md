@@ -245,7 +245,7 @@ final class InMemoryFileSystem implements FileSystem
 }
 ```
 
-`list()` returns the **names** of a directory's direct children (`b.txt`, not `/a/b.txt`), and `stat()` reports a directory with `isDirectory: true`. The extension walks the tree with these two to count files against `VfsQuota::$maxFiles`, so return names. The backends here keep a flat path-to-contents map, so a directory exists while a file lives beneath it.
+`list()` returns the **names** of a directory's direct children (`b.txt`, not `/a/b.txt`), and `stat()` reports a directory with `isDirectory: true`. The extension walks the tree with these two to count files against `VfsQuota::$maxFiles`, so return names. Paths below the listed directory (`/a/b.txt` or `sub/b.txt`) are counted too, each with a `stat()` and never walked; a single trailing `/` (`sub/`) names the directory `sub`; an absolute path elsewhere, or one with an empty, `.` or `..` component, counts as one file without a `stat()`. A listing that names a directory and also the paths below it counts those files twice, so a quota holds earlier than the files alone would make it. The backends here keep a flat path-to-contents map, so a directory exists while a file lives beneath it.
 
 Throwing `VfsError` (a `RuntimeError` subclass) for a missing file keeps the failure script-catchable: the script gets the conventional `nil, message`. Any other `RuntimeError` of this extension is treated the same way. Any other exception is fatal, on the theory that a storage-layer exception (a dropped connection, say) is a host problem, not something a script should be expected to `pcall` around.
 

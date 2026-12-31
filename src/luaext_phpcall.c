@@ -1273,7 +1273,11 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * call is safe without one: it opens its own protected call above the
 		 * abandoned frames and never returns into them (the PHP stack that held
 		 * them is gone), and close() leaves the state unclosed while in_lua is
-		 * above zero, so nothing ever walks the abandoned frames.
+		 * above zero, so nothing ever walks the abandoned frames. The state's
+		 * L->errorJmp still points into the dead stack until the next protected
+		 * call replaces it: that call chains its own handler in front, so an error
+		 * raised inside one is caught as usual, but a raise outside any would jump
+		 * into the dead frames instead of reaching the panic handler.
 		 *
 		 * Checked under a debug PHP with assertions on, across six bailout
 		 * shapes -- E_USER_ERROR and max_execution_time, each with an

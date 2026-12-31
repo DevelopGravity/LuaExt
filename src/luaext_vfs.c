@@ -1318,6 +1318,97 @@ static bool luaext_vfs_parse_mode(const char *mode, bool *readable, bool *writab
  * ---------------------------------------------------------------------- */
 
 /*
+ * What one entry of list() is, relative to the directory that was listed.
+ *
+ * The interface asks for names, but a backend may answer with paths -- a flat
+ * map filtered by prefix lists every file beneath the directory, as full
+ * paths -- and a file the count skipped would be a file with no quota.
+ *
+ *   SKIP       '', '.' and '..': not entries at all.
+ *   ELSEWHERE  Counts as one file and is never joined, looked up or walked: an
+ *              absolute path that is not below the listed directory, or one
+ *              whose part below it is empty or has an empty, '.' or '..'
+ *              component. Joining it would reach somewhere else, and an answer
+ *              that does so could walk the count in circles.
+ *   CHILD      The part below the directory is one plain name: looked up, and
+ *              walked when it is a directory.
+ *   DESCENDANT The part below has a separator (a deeper entry, as in a
+ *              recursive listing): looked up, and counted unless it is a
+ *              directory, but never walked, so no answer leads the walk
+ *              anywhere but forward.
+ *
+ * `*below` points into `entry` (borrowed, not NUL terminated) at the part below
+ * the directory; it is set for CHILD and DESCENDANT only.
+ */
+typedef enum {
+	LUAEXT_VFS_ENTRY_SKIP,
+	LUAEXT_VFS_ENTRY_ELSEWHERE,
+	LUAEXT_VFS_ENTRY_CHILD,
+	LUAEXT_VFS_ENTRY_DESCENDANT,
+} luaext_vfs_entry_kind;
+
+static luaext_vfs_entry_kind luaext_vfs_classify_entry(const char *dir, const char *entry,
+													   size_t entry_length, const char **below,
+													   size_t *below_length)
+{
+	const char *part = entry;
+	size_t part_length = entry_length;
+	size_t component_start = 0;
+	bool has_separator = false;
+	size_t i;
+
+	if (entry_length == 0 || (entry_length == 1 && entry[0] == '.') ||
+		(entry_length == 2 && entry[0] == '.' && entry[1] == '.')) {
+		return LUAEXT_VFS_ENTRY_SKIP;
+	}
+
+	if (entry[0] == '/') {
+		/* The prefix is the directory's path plus '/'; for the root that is "/". */
+		size_t prefix_length = strcmp(dir, "/") == 0 ? 1 : strlen(dir) + 1;
+
+		if (entry_length < prefix_length || memcmp(entry, dir, prefix_length - 1) != 0 ||
+			entry[prefix_length - 1] != '/') {
+			return LUAEXT_VFS_ENTRY_ELSEWHERE;
+		}
+
+		part = entry + prefix_length;
+		part_length = entry_length - prefix_length;
+	}
+
+	/* An object store names a directory with a separator behind it ("sub/"). */
+	while (part_length > 0 && part[part_length - 1] == '/') {
+		part_length--;
+	}
+
+	if (part_length == 0) {
+		return LUAEXT_VFS_ENTRY_ELSEWHERE;
+	}
+
+	for (i = 0; i <= part_length; i++) {
+		if (i == part_length || part[i] == '/') {
+			size_t component_length = i - component_start;
+
+			if (component_length == 0 || (component_length == 1 && part[component_start] == '.') ||
+				(component_length == 2 && part[component_start] == '.' &&
+				 part[component_start + 1] == '.')) {
+				return LUAEXT_VFS_ENTRY_ELSEWHERE;
+			}
+
+			if (i < part_length) {
+				has_separator = true;
+			}
+
+			component_start = i + 1;
+		}
+	}
+
+	*below = part;
+	*below_length = part_length;
+
+	return has_separator ? LUAEXT_VFS_ENTRY_DESCENDANT : LUAEXT_VFS_ENTRY_CHILD;
+}
+
+/*
  * Count the files under `dir`, recursively, stopping once `ceiling` is passed.
  *
  * FileSystem::list() reports direct children only, and nothing in the interface
@@ -1387,6 +1478,9 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 		zval stat_args[1];
 		zval stat_result;
 		bool is_dir = false;
+		const char *child_name;
+		size_t child_name_length;
+		luaext_vfs_entry_kind kind;
 
 		if (*count > ceiling) {
 			break;
@@ -1409,15 +1503,15 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 			continue;
 		}
 
-		/*
-		 * list() names direct children. An entry that is empty, carries a
-		 * separator, or is '.' or '..' is not a child name, and joining it
-		 * would walk somewhere else entirely -- a backend answering '..'
-		 * would walk this count in circles.
-		 */
-		if (Z_STRLEN_P(entry) == 0 || memchr(Z_STRVAL_P(entry), '/', Z_STRLEN_P(entry)) != NULL ||
-			zend_string_equals_literal(Z_STR_P(entry), ".") ||
-			zend_string_equals_literal(Z_STR_P(entry), "..")) {
+		kind = luaext_vfs_classify_entry(dir, Z_STRVAL_P(entry), Z_STRLEN_P(entry), &child_name,
+										 &child_name_length);
+
+		if (kind == LUAEXT_VFS_ENTRY_SKIP) {
+			continue;
+		}
+
+		if (kind == LUAEXT_VFS_ENTRY_ELSEWHERE) {
+			(*count)++;
 			continue;
 		}
 
@@ -1427,7 +1521,7 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 			smart_str_appendc(&child, '/');
 		}
 
-		smart_str_appendl(&child, Z_STRVAL_P(entry), Z_STRLEN_P(entry));
+		smart_str_appendl(&child, child_name, child_name_length);
 		smart_str_0(&child);
 
 		ZVAL_STR(&stat_args[0], zend_string_copy(child.s));
@@ -1454,14 +1548,14 @@ static bool luaext_vfs_count_files(lua_State *L, luaext_sandbox *sandbox, const 
 
 		zval_ptr_dtor(&stat_args[0]);
 
-		if (is_dir) {
+		if (is_dir && kind == LUAEXT_VFS_ENTRY_CHILD) {
 			if (!luaext_vfs_count_files(L, sandbox, ZSTR_VAL(child.s), ceiling, depth + 1, count)) {
 				smart_str_free(&child);
 				luaext_host_zval_release(sandbox, &result);
 				LUAEXT_NO_RAISE_END(L);
 				return false;
 			}
-		} else {
+		} else if (!is_dir) {
 			(*count)++;
 		}
 

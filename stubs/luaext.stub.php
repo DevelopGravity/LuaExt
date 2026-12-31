@@ -1196,7 +1196,13 @@ interface FileSystem
 
     public function rename(string $from, string $to): void;
 
-    /** @return list<string> */
+    /**
+     * The names of the direct children of the directory (`b.txt`, not `/a/b.txt`).
+     * `VfsQuota::$maxFiles` is counted through `list()` and `stat()`; an entry that is
+     * a path below the directory is counted as a file unless `stat()` says it is a directory.
+     *
+     * @return list<string>
+     */
     public function list(string $path): array;
 }
 
