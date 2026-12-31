@@ -680,13 +680,55 @@ bool luaext_timers_may_pause(const luaext_sandbox *sandbox)
 	return sandbox->allow_pause;
 }
 
+void luaext_timers_read_clocks(const luaext_sandbox *sandbox, luaext_watch_reading *reading)
+{
+	luaext_watchdog_read(sandbox->slot, reading);
+}
+
+const luaext_watch_reading *luaext_timers_way_out(const luaext_sandbox *sandbox,
+												  const uint32_t *depth, uint8_t mask,
+												  luaext_watch_reading *storage)
+{
+	/* Used by the span when it is the outermost one, and by the pause when the
+	 * crossing really pauses (the same test luaext_timers_pause_at() makes). */
+	if (*depth != 0 && (mask == 0 || !sandbox->allow_pause)) {
+		return NULL;
+	}
+
+	luaext_timers_read_clocks(sandbox, storage);
+
+	return storage;
+}
+
+const luaext_watch_reading *luaext_timers_way_back(const luaext_sandbox *sandbox,
+												   const struct luaext_host_span *span,
+												   luaext_watch_reading *storage)
+{
+	/* Used by the span when it is the outermost one, and by the reopen when
+	 * anything is paused. The mask is read now, after the host code, which may
+	 * have changed it. */
+	if (!span->outermost && luaext_watchdog_pause_mask(sandbox->slot) == 0) {
+		return NULL;
+	}
+
+	luaext_timers_read_clocks(sandbox, storage);
+
+	return storage;
+}
+
 bool luaext_timers_pause(luaext_sandbox *sandbox, uint8_t mask)
+{
+	return luaext_timers_pause_at(sandbox, mask, NULL);
+}
+
+bool luaext_timers_pause_at(luaext_sandbox *sandbox, uint8_t mask,
+							const luaext_watch_reading *reading)
 {
 	if (!sandbox->allow_pause || mask == 0) {
 		return false;
 	}
 
-	luaext_watchdog_pause(sandbox->slot, mask);
+	luaext_watchdog_pause_at(sandbox->slot, mask, reading);
 
 	/*
 	 * With the clocks stopped nothing can bound a finaliser, and the host
@@ -701,6 +743,12 @@ bool luaext_timers_pause(luaext_sandbox *sandbox, uint8_t mask)
 
 void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask)
 {
+	luaext_timers_resume_at(sandbox, mask, NULL);
+}
+
+void luaext_timers_resume_at(luaext_sandbox *sandbox, uint8_t mask,
+							 const luaext_watch_reading *reading)
+{
 	if (mask == 0) {
 		return;
 	}
@@ -714,7 +762,7 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask)
 	 * only safe answer -- this is reachable from a PHP method body, where a
 	 * longjmp has nothing to unwind to.
 	 */
-	(void)luaext_watchdog_resume(sandbox->slot, mask);
+	(void)luaext_watchdog_resume_at(sandbox->slot, mask, reading);
 	luaext_timers_settle_enforcer(sandbox);
 
 	/*
@@ -727,7 +775,7 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask)
 	}
 }
 
-void luaext_timers_php_returned(luaext_sandbox *sandbox)
+void luaext_timers_php_returned(luaext_sandbox *sandbox, const luaext_watch_reading *reading)
 {
 	/*
 	 * A callback that paused and forgot to resume does not get to keep the
@@ -742,7 +790,7 @@ void luaext_timers_php_returned(luaext_sandbox *sandbox)
 	uint8_t paused = luaext_watchdog_pause_mask(sandbox->slot);
 
 	if (paused != 0) {
-		luaext_timers_resume(sandbox, paused);
+		luaext_timers_resume_at(sandbox, paused, reading);
 	}
 
 	luaext_watchdog_host_returned(sandbox->slot);
@@ -752,14 +800,27 @@ void luaext_timers_php_returned(luaext_sandbox *sandbox)
 void luaext_timers_crossing_begin(luaext_sandbox *sandbox, uint8_t timers_to_pause,
 								  luaext_host_crossing *crossing)
 {
+	luaext_timers_crossing_begin_at(sandbox, timers_to_pause, crossing, NULL);
+}
+
+void luaext_timers_crossing_begin_at(luaext_sandbox *sandbox, uint8_t timers_to_pause,
+									 luaext_host_crossing *crossing,
+									 const luaext_watch_reading *reading)
+{
 	crossing->paused_on_entry = luaext_watchdog_pause_mask(sandbox->slot);
 
 	if (timers_to_pause != 0) {
-		(void)luaext_timers_pause(sandbox, timers_to_pause);
+		(void)luaext_timers_pause_at(sandbox, timers_to_pause, reading);
 	}
 }
 
 void luaext_timers_crossing_end(luaext_sandbox *sandbox, const luaext_host_crossing *crossing)
+{
+	luaext_timers_crossing_end_at(sandbox, crossing, NULL);
+}
+
+void luaext_timers_crossing_end_at(luaext_sandbox *sandbox, const luaext_host_crossing *crossing,
+								   const luaext_watch_reading *reading)
 {
 	uint8_t live = luaext_watchdog_pause_mask(sandbox->slot);
 	uint8_t release = (uint8_t)(live & ~crossing->paused_on_entry);
@@ -771,7 +832,7 @@ void luaext_timers_crossing_end(luaext_sandbox *sandbox, const luaext_host_cross
 	 * them.
 	 */
 	if (release != 0) {
-		luaext_timers_resume(sandbox, release);
+		luaext_timers_resume_at(sandbox, release, reading);
 	}
 
 	/*
@@ -796,22 +857,32 @@ void luaext_timers_host_returned(luaext_sandbox *sandbox)
  * Timing a host crossing, for stats
  * ---------------------------------------------------------------------- */
 
-void luaext_timers_span_begin(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span)
+void luaext_timers_span_begin(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span,
+							  const luaext_watch_reading *reading)
 {
+	luaext_watch_reading fresh;
+
 	span->outermost = ((*depth)++ == 0);
 
 	if (!span->outermost) {
 		return;
 	}
 
-	span->wall_start = luaext_clock_monotonic_ns();
-	span->cpu_ok = luaext_watchdog_read_own_cpu(sandbox->slot, &span->cpu_start);
+	if (reading == NULL) {
+		luaext_timers_read_clocks(sandbox, &fresh);
+		reading = &fresh;
+	}
+
+	span->wall_start = reading->wall_ns;
+	span->cpu_start = reading->cpu_ns;
+	span->cpu_ok = reading->cpu_ok;
 }
 
 void luaext_timers_span_end(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span,
-							uint64_t *wall_ns, uint64_t *cpu_ns)
+							const luaext_watch_reading *reading, uint64_t *wall_ns,
+							uint64_t *cpu_ns)
 {
-	uint64_t now;
+	luaext_watch_reading fresh;
 
 	if (*depth != 0) {
 		(*depth)--;
@@ -821,18 +892,20 @@ void luaext_timers_span_end(luaext_sandbox *sandbox, uint32_t *depth, luaext_hos
 		return;
 	}
 
+	if (reading == NULL) {
+		luaext_timers_read_clocks(sandbox, &fresh);
+		reading = &fresh;
+	}
+
 	/* Guarded like the CPU half below: a failed or regressed clock read would
 	 * wrap the subtraction and poison the accumulated stat permanently. A span
 	 * the clock cannot measure contributes nothing rather than everything. */
-	now = luaext_clock_monotonic_ns();
-
-	if (now >= span->wall_start) {
-		*wall_ns += now - span->wall_start;
+	if (reading->wall_ns >= span->wall_start) {
+		*wall_ns += reading->wall_ns - span->wall_start;
 	}
 
-	if (span->cpu_ok && luaext_watchdog_read_own_cpu(sandbox->slot, &now) &&
-		now >= span->cpu_start) {
-		*cpu_ns += now - span->cpu_start;
+	if (span->cpu_ok && reading->cpu_ok && reading->cpu_ns >= span->cpu_start) {
+		*cpu_ns += reading->cpu_ns - span->cpu_start;
 	}
 }
 

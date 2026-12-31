@@ -36,6 +36,7 @@
 
 #include "luaext_defer.h"
 #include "luaext_types.h"
+#include "luaext_watchdog.h"
 
 #include <zend_exceptions.h>
 
@@ -175,6 +176,46 @@ bool luaext_timers_pause(luaext_sandbox *sandbox, uint8_t mask);
 void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask);
 
 /*
+ * One reading of the CPU and wall clocks, for the two moments of a crossing:
+ * the script leaving Lua, and the host handing control back. The pause, the start
+ * of the span and the way out share the first; the end of the span, the reopen
+ * and the budget check share the second. A reading may be passed only to the
+ * operations of the boundary it was taken at, and only when nothing runs between
+ * the reading and its use that could run host PHP, convert a value, collect, or
+ * run Lua. Anywhere else a fresh one is taken, which is what the variants without
+ * a reading do. See luaext_watchdog.h.
+ */
+void luaext_timers_read_clocks(const luaext_sandbox *sandbox, luaext_watch_reading *reading);
+
+/*
+ * The readings of a crossing, taken only where somebody uses them, since a CPU
+ * read is a system call and a crossing inside another crossing that is billed
+ * has nothing to time and nothing to pause.
+ *
+ * way_out() is for before the pause and the start of the span: it reads when
+ * the span is the outermost one (`*depth` is still zero) or when `mask` will
+ * really pause. way_back() is for after the host code, when the end of the span
+ * and the reopen share one reading: it reads when the span is the outermost one
+ * or something is paused, which it looks at now, since the host code can change
+ * it. Both fill `storage` and return it, or return NULL when no reading is
+ * wanted; every consumer takes NULL as "take your own if you need one".
+ */
+struct luaext_host_span;
+
+const luaext_watch_reading *luaext_timers_way_out(const luaext_sandbox *sandbox,
+												  const uint32_t *depth, uint8_t mask,
+												  luaext_watch_reading *storage);
+const luaext_watch_reading *luaext_timers_way_back(const luaext_sandbox *sandbox,
+												   const struct luaext_host_span *span,
+												   luaext_watch_reading *storage);
+
+/* pause() and resume() at a reading, or a NULL one for them to take their own. */
+bool luaext_timers_pause_at(luaext_sandbox *sandbox, uint8_t mask,
+							const luaext_watch_reading *reading);
+void luaext_timers_resume_at(luaext_sandbox *sandbox, uint8_t mask,
+							 const luaext_watch_reading *reading);
+
+/*
  * One crossing from Lua into host PHP that the extension brackets itself: a
  * file system method, a module resolver, an output callback, and the releases
  * and instantiations below that can run a destructor or an autoloader.
@@ -200,6 +241,14 @@ typedef struct {
 void luaext_timers_crossing_begin(luaext_sandbox *sandbox, uint8_t timers_to_pause,
 								  luaext_host_crossing *crossing);
 void luaext_timers_crossing_end(luaext_sandbox *sandbox, const luaext_host_crossing *crossing);
+
+/* The same with the reading of the way out (begin) or the way back (end), which
+ * the caller's span shares. A NULL reading is the variants above. */
+void luaext_timers_crossing_begin_at(luaext_sandbox *sandbox, uint8_t timers_to_pause,
+									 luaext_host_crossing *crossing,
+									 const luaext_watch_reading *reading);
+void luaext_timers_crossing_end_at(luaext_sandbox *sandbox, const luaext_host_crossing *crossing,
+								   const luaext_watch_reading *reading);
 
 /*
  * Releases a zval the host handed back (a callback's, FileSystem's or resolver's
@@ -290,7 +339,7 @@ static inline void luaext_host_frame_leave(luaext_sandbox *sandbox,
 
 /* A callback that paused and forgot to resume does not get to keep the pause.
  * Called as a PHP callback returns. */
-void luaext_timers_php_returned(luaext_sandbox *sandbox);
+void luaext_timers_php_returned(luaext_sandbox *sandbox, const luaext_watch_reading *reading);
 
 /* The light half of the above, for crossings that pair their own pause and
  * resume: re-arms the watchdog after a fork inside billed host time. */
@@ -320,9 +369,17 @@ typedef struct luaext_host_span {
 	bool outermost;
 } luaext_host_span;
 
-void luaext_timers_span_begin(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span);
+/*
+ * Both take the reading of their moment: begin the one the crossing's pause was
+ * made at (or a fresh one when nothing was paused), end the one the crossing's
+ * resume will be made at. The span then covers exactly what the pause and the
+ * reopen cover, which is what the billing and the stats are meant to agree on.
+ */
+void luaext_timers_span_begin(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span,
+							  const luaext_watch_reading *reading);
 void luaext_timers_span_end(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span,
-							uint64_t *wall_ns, uint64_t *cpu_ns);
+							const luaext_watch_reading *reading, uint64_t *wall_ns,
+							uint64_t *cpu_ns);
 
 /* -------------------------------------------------------------------------
  * Usage. Owner thread; safe at any time, including mid-call.

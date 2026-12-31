@@ -997,6 +997,11 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	char gate_message[384];
 	uint64_t call_started_ns = 0;
 	luaext_host_span host_span;
+	luaext_watch_reading way_out_storage;
+	luaext_watch_reading way_back_storage;
+	const luaext_watch_reading *way_out = NULL;
+	const luaext_watch_reading *way_back;
+	bool way_out_decided = false;
 	zend_object *held_object = NULL;
 	zend_object *held_closure = NULL;
 
@@ -1129,7 +1134,20 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		sandbox->in_php++;
 
 		if (!sandbox->policy.limits.bill_host_time) {
-			gate_paused = luaext_timers_pause(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL);
+			/*
+			 * The reading of the way out, taken here and not earlier: the arguments
+			 * were converted above, and that is the script's time up to this point.
+			 * It serves this pause and, below, the start of the span. What lies
+			 * between is the gate itself, the memory check and the reference
+			 * counting -- no Lua, no host PHP, no conversion. The pause closes the
+			 * segments at this reading, and the span starts at it too, so the
+			 * host-time stat includes the gate and nobody is billed for it.
+			 */
+			way_out = luaext_timers_way_out(sandbox, &sandbox->php_span_depth,
+											LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL, &way_out_storage);
+			way_out_decided = true;
+			gate_paused =
+				luaext_timers_pause_at(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL, way_out);
 		}
 
 		verdict = luaext_phpcall_check_args(target, params, (uint32_t)argc, label, gate_message,
@@ -1187,12 +1205,18 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * callback that paused and forgot.
 		 */
 		if (!sandbox->policy.limits.bill_host_time) {
-			(void)luaext_timers_pause(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL);
+			(void)luaext_timers_pause_at(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL, way_out);
 		}
 
-		/* One monotonic read, so the boundary below knows whether this call ran
-		 * long enough to have plausibly crossed a deadline inside it. */
-		call_started_ns = luaext_clock_monotonic_ns();
+		/* With billHostTime on nothing was paused and no reading decided yet: this one
+		 * only starts the span, and only the outermost span has any use for it. */
+		if (!way_out_decided) {
+			way_out = luaext_timers_way_out(sandbox, &sandbox->php_span_depth, 0, &way_out_storage);
+		}
+
+		/* A wall time in every case, so the boundary below knows whether this call
+		 * ran long enough to have plausibly crossed a deadline inside it. */
+		call_started_ns = way_out != NULL ? way_out->wall_ns : luaext_clock_monotonic_ns();
 
 		/*
 		 * This call's own references to what it runs on: the receiver, or the
@@ -1215,7 +1239,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 			GC_ADDREF(held_closure);
 		}
 
-		luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span);
+		luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span, way_out);
 
 		/*
 		 * zend_call_known_fcc() rather than zend_call_function(): it copies a
@@ -1239,7 +1263,10 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 			}
 		}
 
-		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
+		/* The reading of the way back serves the end of the span and the reopen; the
+		 * two counters below are all that runs between them. */
+		way_back = luaext_timers_way_back(sandbox, &host_span, &way_back_storage);
+		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span, way_back,
 							   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);
 
 		sandbox->in_php--;
@@ -1291,7 +1318,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * delayed error that unwinds like exit() (zend_handle_delayed_oom()),
 		 * and only the hard limit past it is one.
 		 */
-		luaext_timers_php_returned(sandbox);
+		luaext_timers_php_returned(sandbox, way_back);
 	}
 
 	/*

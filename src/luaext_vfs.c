@@ -147,6 +147,11 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 	zend_function *fn;
 	luaext_host_crossing crossing;
 	luaext_host_span host_span;
+	luaext_watch_reading way_out_storage;
+	luaext_watch_reading way_back_storage;
+	const luaext_watch_reading *way_out;
+	const luaext_watch_reading *way_back;
+	uint8_t pause_mask;
 	bool billed_wall;
 
 	ZVAL_UNDEF(result);
@@ -180,7 +185,12 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 	 */
 	billed_wall = sandbox->policy.vfs_quota.bill_wall_time;
 
-	luaext_timers_crossing_begin(sandbox, billed_wall ? 0 : LUAEXT_TIMER_WALL, &crossing);
+	/* One reading of the way out serves the wall pause and the start of the span;
+	 * the method lookup below is all that runs between them. */
+	pause_mask = billed_wall ? (uint8_t)0 : (uint8_t)LUAEXT_TIMER_WALL;
+	way_out =
+		luaext_timers_way_out(sandbox, &sandbox->vfs_span_depth, pause_mask, &way_out_storage);
+	luaext_timers_crossing_begin_at(sandbox, pause_mask, &crossing, way_out);
 
 	/*
 	 * Looked up and called directly rather than through zend_call_method(),
@@ -212,18 +222,20 @@ static luaext_vfs_result luaext_vfs_call_maybe_charged(lua_State *L, luaext_sand
 		return LUAEXT_VFS_FAILED;
 	}
 
-	luaext_timers_span_begin(sandbox, &sandbox->vfs_span_depth, &host_span);
+	luaext_timers_span_begin(sandbox, &sandbox->vfs_span_depth, &host_span, way_out);
 
 	/* A host frame: finalisers wait until it has returned (luaext_finalizers_deferred). */
 	sandbox->in_host_service++;
 	zend_call_known_instance_method(fn, Z_OBJ(sandbox->filesystem_zv), result, argc, args);
 	sandbox->in_host_service--;
 
-	luaext_timers_span_end(sandbox, &sandbox->vfs_span_depth, &host_span,
+	/* The way back: the end of the span and the reopen share one reading. */
+	way_back = luaext_timers_way_back(sandbox, &host_span, &way_back_storage);
+	luaext_timers_span_end(sandbox, &sandbox->vfs_span_depth, &host_span, way_back,
 						   &sandbox->vfs_time_wall_ns, &sandbox->vfs_time_cpu_ns);
 
 	/* Whatever the method left paused reopens, whether it returned or threw. */
-	luaext_timers_crossing_end(sandbox, &crossing);
+	luaext_timers_crossing_end_at(sandbox, &crossing, way_back);
 
 	if (!EG(exception)) {
 		return LUAEXT_VFS_OK;

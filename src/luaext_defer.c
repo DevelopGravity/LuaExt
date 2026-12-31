@@ -701,21 +701,30 @@ static void luaext_defer_release_as_crossing(luaext_sandbox *sandbox, luaext_def
 {
 	luaext_host_crossing crossing;
 	luaext_host_span host_span;
+	luaext_watch_reading way_out_storage;
+	luaext_watch_reading way_back_storage;
+	const luaext_watch_reading *way_out;
+	const luaext_watch_reading *way_back;
+	uint8_t pause_mask;
 
-	luaext_timers_crossing_begin(sandbox,
-								 sandbox->policy.limits.bill_host_time
-									 ? (uint8_t)0
-									 : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL),
-								 &crossing);
+	/* One reading of the way out serves the pause and the start of the span; one
+	 * of the way back serves the end of the span and the reopen. */
+	pause_mask = sandbox->policy.limits.bill_host_time
+					 ? (uint8_t)0
+					 : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL);
+	way_out =
+		luaext_timers_way_out(sandbox, &sandbox->php_span_depth, pause_mask, &way_out_storage);
+	luaext_timers_crossing_begin_at(sandbox, pause_mask, &crossing, way_out);
 	sandbox->in_host_service++;
-	luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span);
+	luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span, way_out);
 
 	luaext_defer_release_queued(sandbox, stop, NULL, false);
 
-	luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
-						   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);
 	sandbox->in_host_service--;
-	luaext_timers_crossing_end(sandbox, &crossing);
+	way_back = luaext_timers_way_back(sandbox, &host_span, &way_back_storage);
+	luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span, way_back,
+						   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);
+	luaext_timers_crossing_end_at(sandbox, &crossing, way_back);
 }
 
 void luaext_defer_drain_in_call(luaext_sandbox *sandbox)

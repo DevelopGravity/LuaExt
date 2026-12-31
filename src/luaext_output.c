@@ -277,6 +277,11 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
 	zval args[2];
 	luaext_host_crossing crossing;
 	luaext_host_span host_span;
+	luaext_watch_reading way_out_storage;
+	luaext_watch_reading way_back_storage;
+	const luaext_watch_reading *way_out;
+	const luaext_watch_reading *way_back;
+	uint8_t pause_mask;
 
 	ZVAL_UNDEF(&callback_result);
 	ZVAL_STR_COPY(&args[0], chunk);
@@ -291,24 +296,30 @@ static bool luaext_output_emit(luaext_sandbox *sandbox, zend_string *chunk)
 	 * Limits::$billHostTime covers it. Resumed here rather than left to a
 	 * boundary sweep, because this path also runs from flush() at teardown,
 	 * where no callback boundary follows. */
-	luaext_timers_crossing_begin(sandbox,
-								 sandbox->policy.limits.bill_host_time
-									 ? (uint8_t)0
-									 : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL),
-								 &crossing);
+	/* One reading of the way out serves the pause and the start of the span; the
+	 * counters above are all that ran since the arguments were built. */
+	pause_mask = sandbox->policy.limits.bill_host_time
+					 ? (uint8_t)0
+					 : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL);
+	way_out =
+		luaext_timers_way_out(sandbox, &sandbox->php_span_depth, pause_mask, &way_out_storage);
+	luaext_timers_crossing_begin_at(sandbox, pause_mask, &crossing, way_out);
 
-	luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span);
+	luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span, way_out);
 
 	/* Through the cache resolved at construction: a known fcc cannot be
 	 * refused, so the only failure left is the callback throwing. */
 	zend_call_known_fcc(&sandbox->out.fcc, &callback_result, 2, args, NULL);
 
-	luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
+	/* The way back: the end of the span and the reopen share one reading, taken
+	 * before anything of ours runs again. */
+	way_back = luaext_timers_way_back(sandbox, &host_span, &way_back_storage);
+	luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span, way_back,
 						   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);
 
 	/* Whatever the callback left paused reopens, whether it returned or threw; with
 	 * billHostTime nothing paused, and a fork in the callback is noticed here. */
-	luaext_timers_crossing_end(sandbox, &crossing);
+	luaext_timers_crossing_end_at(sandbox, &crossing, way_back);
 
 	sandbox->in_php--;
 
