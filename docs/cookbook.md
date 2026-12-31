@@ -1,10 +1,8 @@
 # Cookbook
 
-Practical recipes for building a host around `Sandbox`. Each recipe assumes you've read the [configuration reference](configuration.md) and, for anything touching the filesystem or module loading, [docs/lua-api.md](lua-api.md).
+Recipes for building a host around `Sandbox`. They assume you have read the [configuration reference](configuration.md) and, for anything that touches the filesystem or module loading, [docs/lua-api.md](lua-api.md).
 
-> These recipes are written against the pinned public API in `stubs/luaext.stub.php` and `stubs/luaext_exceptions.stub.php` — class, method, and parameter names, including on `SandboxStats` and `FileStat`, are accurate and will not drift.
->
-> Every recipe here runs against a working binary: sandbox construction, `eval`/`call`/`compile`, `registerLibrary`/`registerObject`, the limits, output capture, the exception hierarchy, a `FileSystem` backend, `require()` with vendored Lua libraries, coroutine patterns, and the profiler.
+The code is checked against the stubs in `stubs/luaext.stub.php` and `stubs/luaext_exceptions.stub.php` (`tools/check-docs-api.php`), and the recipes run on a working build. Where a recipe builds a `Sandbox` without `Limits`, the default limits apply (1 s CPU, 5 s wall clock, 32 MiB). Set your own for untrusted code. `eval()`, `call()` and `takeOutput()` are `#[\NoDiscard]`: use the return value or cast the call to `(void)`.
 
 ## Exposing host services via `registerObject()`
 
@@ -41,12 +39,11 @@ final class ReadOnlyQueryService
      * Run a single read-only SELECT statement and return every matching row.
      *
      * Defense in depth, in order: the connection itself should be opened against
-     * a read-only DSN (e.g. SQLite's `sqlite:/path/to.db?mode=ro` URI form, or a
+     * a read-only DSN (e.g. SQLite's `sqlite:file:/path/to.db?mode=ro` URI form, or a
      * MySQL/Postgres user grant with SELECT only); the statement-prefix check
      * below is a fast, cheap rejection, not the actual security boundary; and
-     * PDO::prepare() never executes more than one statement per call, so
-     * stacked-query injection isn't reachable even if the prefix check were
-     * bypassed.
+     * whether a driver accepts several statements in one prepare() depends on
+     * the driver and its settings, so do not rely on that either.
      *
      * @param array<int, int|float|string|null> $boundParameters Positional bind values.
      * @return array<int, array<string, int|float|string|null>>
@@ -61,7 +58,8 @@ final class ReadOnlyQueryService
 
         try {
             $preparedStatement = $this->readOnlyDatabaseConnection->prepare($sqlQuery);
-            $preparedStatement->execute($boundParameters);
+            // A Lua table {1} arrives keyed from 1; PDO wants positions from 0.
+            $preparedStatement->execute(array_values($boundParameters));
 
             return $preparedStatement->fetchAll(PDO::FETCH_ASSOC);
         } catch (PDOException $databaseException) {
@@ -82,7 +80,7 @@ declare(strict_types=1);
 use App\Lua\ReadOnlyQueryService;
 use DevelopGravity\LuaExt\Sandbox;
 
-$readOnlyConnection = new PDO('sqlite:/var/data/widgets.db?mode=ro');
+$readOnlyConnection = new PDO('sqlite:file:/var/data/widgets.db?mode=ro');
 
 $sandbox = new Sandbox();
 $sandbox->registerObject('database', new ReadOnlyQueryService($readOnlyConnection));
@@ -96,7 +94,7 @@ A callback returns exactly one Lua value. Returning an array gives the script a 
 
 Note the indexing when it does. Array keys are carried across unchanged rather than renumbered, so a PHP list arrives 0-indexed and its first element sits outside what Lua counts as the sequence. A script iterating the rows above with `ipairs` would silently start at the second one; `pairs` walks all of them, and a callback that wants to hand back a Lua-idiomatic sequence should return a 1-based array (`array_combine(range(1, count($rows)), $rows)`) rather than rely on the script to know. Preserving keys is deliberate — renumbering could not survive mixed or sparse arrays, and would make the round trip lossy — but it is the sharpest edge in the conversion layer.
 
-`RuntimeError` is the one exception type a callback should throw for a condition the script is meant to handle — a malformed query, a permission problem, anything a Lua-side `pcall` should be able to catch. Throwing anything else (or letting an unexpected exception escape) is fatal to the call, and the original PHP exception is preserved end-to-end and rethrown to the host with a Lua traceback attached, per the extension's callback contract.
+`RuntimeError` is the one exception type a callback should throw for a condition the script is meant to handle — a malformed query, a permission problem, anything a Lua-side `pcall` should be able to catch. The script reads its message (at most 8 KiB). Any other exception is fatal to the call: a script's `pcall` cannot catch it, the script reads only `a host callback failed`, and the caller of `eval()` or `call()` receives the original exception. See [exceptions.md](exceptions.md#what-a-script-reads-of-a-host-failure).
 
 Through this bridge, object identity never crosses the boundary — Lua gets bound closures, never a reference to `$instance` it could otherwise introspect. Instances of a class you have NOT registered stay a `ConversionError` at every crossing. When instances genuinely should cross, that is a separate, equally explicit grant: `registerClass()` below.
 
@@ -147,7 +145,7 @@ $sandbox->registerClass(Duration::class);
 LUA);
 ```
 
-A proxy passed back to PHP unwraps to the **original instance** (`===` holds), destructors run when a host callback returns, when a Lua function a long callback called returns to it, or when the call ends, never inside Lua's collector, and `stats()->liveObjectProxies` counts what the interpreter still holds. For self-contained wrappers — a `#[LuaClass]` attribute carrying the maps plus `SandboxConfig::$classes` granting them at construction — and the three authoring caveats (nearest-ancestor matching, operator parameter types, host-side memory), see the [README's "Wrapping host objects"](../README.md#wrapping-host-objects).
+A proxy passed back to PHP unwraps to the **original instance** (`===` holds), destructors run when a host callback returns, when a Lua function that a long callback called returns to it, when the outermost call returns, or when the sandbox is destroyed, never inside Lua's collector, and `stats()->liveObjectProxies` counts what the interpreter still holds. For self-contained wrappers — a `#[LuaClass]` attribute carrying the maps plus `SandboxConfig::$classes` granting them at construction — and the three authoring caveats (nearest-ancestor matching, operator parameter types, host-side memory), see the [README's "Wrapping host objects"](../README.md#wrapping-host-objects).
 
 Every registration — `registerLibrary()`, `registerObject()`, `registerClass()` — claims its Lua name exactly once for the sandbox's lifetime; a later registration wanting a claimed name is a `ConfigurationError`, and `unregister()` is the way back (a retired class stops wrapping new instances, while proxies a script already holds keep working).
 
@@ -176,19 +174,24 @@ final class InMemoryFileSystem implements FileSystem
 
     public function exists(string $path): bool
     {
-        return array_key_exists($path, $this->fileContentsByPath);
+        return $this->stat($path) !== null;
     }
 
     public function stat(string $path): ?FileStat
     {
-        if (! $this->exists($path)) {
-            return null;
+        if (array_key_exists($path, $this->fileContentsByPath)) {
+            return new FileStat(
+                size: strlen($this->fileContentsByPath[$path]),
+                mtime: $this->fileModifiedAtByPath[$path],
+            );
         }
 
-        return new FileStat(
-            size: strlen($this->fileContentsByPath[$path]),
-            mtime: $this->fileModifiedAtByPath[$path],
-        );
+        // A directory exists exactly while a file lives beneath it.
+        if ($this->childNamesOf($path) !== []) {
+            return new FileStat(size: 0, mtime: 0, isDirectory: true);
+        }
+
+        return null;
     }
 
     public function read(string $path): string
@@ -215,20 +218,38 @@ final class InMemoryFileSystem implements FileSystem
         unset($this->fileContentsByPath[$fromPath], $this->fileModifiedAtByPath[$fromPath]);
     }
 
-    /** @return array<int, string> */
+    /**
+     * Names of the direct children of a directory, not paths: "b.txt", never "/a/b.txt".
+     *
+     * @return list<string>
+     */
     public function list(string $directoryPath): array
     {
-        $directoryPrefix = rtrim($directoryPath, '/') . '/';
+        return $this->childNamesOf($directoryPath);
+    }
 
-        return array_values(array_filter(
-            array_keys($this->fileContentsByPath),
-            static fn (string $path): bool => str_starts_with($path, $directoryPrefix),
-        ));
+    /** @return list<string> */
+    private function childNamesOf(string $directoryPath): array
+    {
+        $directoryPrefix = rtrim($directoryPath, '/') . '/';
+        $childNames = [];
+
+        foreach (array_keys($this->fileContentsByPath) as $path) {
+            if (str_starts_with($path, $directoryPrefix)) {
+                $childNames[explode('/', substr($path, strlen($directoryPrefix)), 2)[0]] = true;
+            }
+        }
+
+        return array_map('strval', array_keys($childNames));
     }
 }
 ```
 
-Throwing `VfsError` (a `RuntimeError` subclass) for a missing file keeps the failure script-catchable — the VFS layer maps it to the conventional Lua `nil, message, code` shape rather than aborting the call. Throwing anything else from a backend method is treated as fatal, on the theory that a storage-layer exception (a dropped connection, say) is a host problem, not something a script should be expected to `pcall` around. That holds for the files a script leaves open too: they are written when the call ends, each one in turn, and the first exception your `write()` throws (other than a `VfsError`) is thrown by `eval()` or `call()` after every file was tried, with the later ones on `getPrevious()`.
+`list()` returns the **names** of a directory's direct children (`b.txt`, not `/a/b.txt`), and `stat()` reports a directory with `isDirectory: true`. The extension walks the tree with these two to count files against `VfsQuota::$maxFiles`, so return names. The backends here keep a flat path-to-contents map, so a directory exists while a file lives beneath it.
+
+Throwing `VfsError` (a `RuntimeError` subclass) for a missing file keeps the failure script-catchable: the script gets the conventional `nil, message`. Any other `RuntimeError` of this extension is treated the same way. Any other exception is fatal, on the theory that a storage-layer exception (a dropped connection, say) is a host problem, not something a script should be expected to `pcall` around.
+
+For the files a script leaves open, which are written when the call ends, this decides whether you hear of a failure: a `VfsError` or another `RuntimeError` of this extension is dropped, and anything else is thrown by `eval()` or `call()` after every file was tried. See [exceptions.md](exceptions.md#files-left-open-at-the-end-of-a-call).
 
 A Redis-backed variant follows the same shape; the interesting difference is that isolating tenants is entirely the backend's responsibility — the VFS layer only canonicalizes paths within whatever namespace a backend chooses to expose, it has no concept of "which customer" on its own:
 
@@ -260,20 +281,25 @@ final class RedisFileSystem implements FileSystem
 
     public function exists(string $path): bool
     {
-        return (bool) $this->redisConnection->hExists($this->contentHashKey, $path);
+        return $this->stat($path) !== null;
     }
 
     public function stat(string $path): ?FileStat
     {
         $contents = $this->redisConnection->hGet($this->contentHashKey, $path);
 
-        if ($contents === false) {
-            return null;
+        if ($contents !== false) {
+            $modifiedAtUnixTimestamp = (int) $this->redisConnection->hGet($this->modifiedAtHashKey, $path);
+
+            return new FileStat(size: strlen($contents), mtime: $modifiedAtUnixTimestamp);
         }
 
-        $modifiedAtUnixTimestamp = (int) $this->redisConnection->hGet($this->modifiedAtHashKey, $path);
+        // A directory exists exactly while a file lives beneath it.
+        if ($this->list($path) !== []) {
+            return new FileStat(size: 0, mtime: 0, isDirectory: true);
+        }
 
-        return new FileStat(size: strlen($contents), mtime: $modifiedAtUnixTimestamp);
+        return null;
     }
 
     public function read(string $path): string
@@ -301,23 +327,30 @@ final class RedisFileSystem implements FileSystem
         $this->delete($fromPath);
     }
 
-    /** @return array<int, string> */
+    /**
+     * Names of the direct children of a directory, not paths: "b.txt", never "/a/b.txt".
+     *
+     * @return list<string>
+     */
     public function list(string $directoryPath): array
     {
         $directoryPrefix = rtrim($directoryPath, '/') . '/';
-        $allPaths = array_keys($this->redisConnection->hGetAll($this->contentHashKey) ?: []);
+        $childNames = [];
 
-        return array_values(array_filter(
-            $allPaths,
-            static fn (string $path): bool => str_starts_with($path, $directoryPrefix),
-        ));
+        foreach (array_keys($this->redisConnection->hGetAll($this->contentHashKey) ?: []) as $path) {
+            if (str_starts_with((string) $path, $directoryPrefix)) {
+                $childNames[explode('/', substr((string) $path, strlen($directoryPrefix)), 2)[0]] = true;
+            }
+        }
+
+        return array_map('strval', array_keys($childNames));
     }
 }
 ```
 
 `$tenantKeyPrefix` — a pair of Redis hashes per tenant, one for content and one for modification times — is what keeps one host's sandboxes from ever seeing another's files; construct a fresh `RedisFileSystem` per tenant rather than sharing one across sandboxes with different owners.
 
-For a backend that can stream ranges instead of buffering whole files, implement the optional `RangedFileSystem extends FileSystem` (`readRange`, `writeRange`, `truncate`) instead — worth doing once files can meaningfully exceed `VfsQuota::maxFileBytes` and buffering the whole blob per operation stops being cheap.
+A backend that can seek may implement `RangedFileSystem extends FileSystem` (`readRange`, `writeRange`, `truncate`) instead. The extension then reads and writes ranges rather than holding the whole file in the handle, which spares `VfsQuota::$maxTotalBytes` and the memory limit, and a write reaches the backend when the script makes it rather than at close. It does not raise `VfsQuota::$maxFileBytes`: every range must end within that limit, so a file larger than it cannot be read past that offset. It also costs one backend call per read or write instead of one per file. Use it for files too large to buffer comfortably, not by default; the [performance notes](performance.md#filesystem-backend-shape) have the figures.
 
 ## Vendoring pure-Lua libraries
 
@@ -376,6 +409,8 @@ $sandbox = new Sandbox(new SandboxConfig(
 [$encodedJson] = $sandbox->eval('return require("dkjson").encode({hello = "world"})');
 ```
 
+The extension accepts only module names of letters, digits, `_`, `.` and `-` (128 bytes at most) and refuses the rest before `resolve()` runs, so the name this resolver turns into a path cannot contain a separator or a `..` segment. A resolver that builds paths from other input has to do that check itself.
+
 To vendor a rock: extract its `.lua` sources (LuaRocks packages are ordinary source trees; no LuaRocks or C toolchain is needed to just copy the files out) into `vendor-lua/`, matching the module name a script would `require()`. Because resolution falls back through `preload` → VFS `modulePaths` → your `ModuleResolver` in that order (see [docs/lua-api.md](lua-api.md#require-semantics)), you can also serve vendored libraries from the VFS itself under `SandboxConfig::modulePaths` (default `['/?.lua', '/?/init.lua']`) if you'd rather keep library code alongside user-authored VFS content — that route does need `vfs` granted, since it's the same virtual filesystem user scripts see.
 
 Binary (C) LuaRocks are not an option under either approach — see [SECURITY.md](../SECURITY.md#what-this-does-not-defend-against) for why that's architectural rather than a missing resolver feature.
@@ -405,9 +440,11 @@ $capturedOutput = $sandbox->takeOutput();
 
 `getOutput()` reads without clearing; `takeOutput()` reads and clears in one step — useful when a sandbox handles several `call()`s and you want per-call output rather than an ever-growing buffer. `stats()->outputTruncated` tells you whether any emitted output was lost — for either budget (`Limits::$outputBytes` or `Limits::$memoryBytes`), in either overflow mode, or because the output callback threw while a write was waiting behind a channel switch.
 
-> **`Limits::$outputBytes` bounds what is buffered at once, not what a script may produce in total.** `takeOutput()` hands over the bytes *and* the budget they occupied, so a host draining in a loop gives the script room to print again — which is the point of draining. The truncation flag deliberately does **not** reset: a host that took a truncated buffer still needs to know it was incomplete.
+> **In `OutputMode::Buffer`, `Limits::$outputBytes` bounds what is buffered at once, not what a script may produce in total.** `takeOutput()` hands over the bytes *and* the budget they occupied, so a host draining in a loop gives the script room to print again. `stats()->outputTruncated` does not reset: a host that took a truncated buffer still needs to know it was incomplete.
 >
-> The consequence worth planning for: a host that calls `takeOutput()` from inside an output callback, or in a loop around `call()`, places no ceiling on a script's *cumulative* output. Memory stays bounded, because only one buffer exists at a time; wall-clock and CPU limits still apply. If you need a total cap, count the bytes you drain and stop calling in yourself — the extension deliberately does not guess a policy here.
+> A host that calls `takeOutput()` in a loop around `call()` therefore places no ceiling on a script's *cumulative* output. Memory stays bounded, and the CPU and wall-clock limits still apply. If you need a total cap, count the bytes you drain.
+>
+> **In `OutputMode::Callback` and `OutputMode::Discard` it is a total for the sandbox's life**, and `takeOutput()` gives nothing back. For a long-lived streaming sandbox, size `outputBytes` for its whole life, or set it to `0` and count the bytes in the callback.
 
 Streaming, for a script whose output should reach a client incrementally rather than all at once at the end:
 
@@ -431,15 +468,23 @@ $sandbox = new Sandbox(new SandboxConfig(
     outputChunkBytes: 4096,
 ));
 
+(void) $sandbox->eval('function run() print("first line") io.write("second line\n") end');
+
 // call() is #[\NoDiscard]; cast to (void) when its multi-return array isn't needed.
 (void) $sandbox->call('run');
 ```
 
-Callback chunks flush at whichever comes first: the `outputChunkBytes` threshold, a newline, a channel change, `getOutput()`/`takeOutput()`, or `close()` — a `call()`/`eval()` returning is deliberately not a flush point, so a trailing partial line stays buffered across calls until one of those events delivers it. A flush that a limit stopped mid-script leaves the rest owed, in order, and it is delivered by the next of those events in pieces of at most `outputChunkBytes`; the one exception is `close()` (and destruction, and request shutdown) when PHP is too short of memory to copy the next piece, which then hands the whole remainder over in one larger piece rather than lose it. A callback that throws while the rest is delivered at `close()` ends the delivery: the exception reaches the caller and what was still owed is dropped. A sandbox that is destroyed rather than closed while a host exception is unwinding delivers the output it still owes too: the exception is set aside while the callback runs and is what the caller catches afterwards. If the callback throws as well, the caller catches the callback's exception, with the exception that was unwinding as its `getPrevious()`. If the callback calls `exit()`, the request ends as `exit()` asks, and a sandbox destroyed by `exit()` itself delivers nothing. If `Limits::outputOverflow` is `OverflowBehavior::Fail` instead of `Truncate`, exceeding `outputBytes` raises an *uncatchable* `OutputLimitError` — a script can't wrap its own `print` calls in `pcall` to buy itself unlimited output.
+Callback chunks flush at whichever comes first: the `outputChunkBytes` threshold, a newline, a channel change (`print` to `io.stderr`), `getOutput()`/`takeOutput()`, or `close()`. A `call()`/`eval()` returning is deliberately not a flush point, so a trailing partial line stays buffered across calls until one of those events delivers it.
+
+- A flush that a limit stopped mid-script leaves the rest owed, in order. The next of those events delivers it in pieces of at most `outputChunkBytes`. The one exception is `close()` (and destruction, and request shutdown) when PHP is too short of memory to copy the next piece: it then hands the whole remainder over in one larger piece rather than lose it.
+- A callback that throws while the rest is delivered at `close()` ends the delivery: the exception reaches the caller and what was still owed is dropped.
+- A sandbox destroyed rather than closed while a host exception is unwinding still delivers the output it owes. The exception is set aside while the callback runs and is what the caller catches afterwards. If the callback throws as well, the caller catches the callback's exception, with the exception that was unwinding as its `getPrevious()`.
+- If the callback calls `exit()`, the request ends as `exit()` asks. A sandbox destroyed by `exit()` itself delivers nothing.
+- If `Limits::outputOverflow` is `OverflowBehavior::Fail` (the default) instead of `Truncate`, exceeding `outputBytes` raises an *uncatchable* `OutputLimitError`: a script cannot wrap its own `print` calls in `pcall` to buy itself unlimited output.
 
 ## Recording per-script resource usage
 
-`Sandbox::stats(): SandboxStats` returns a readonly, `JsonSerializable` snapshot intended specifically for logging and billing pipelines — it's meant to be handed straight to a metrics client rather than picked apart field by field. It's callable mid-run from inside a PHP callback, after a call completes, and any time up until `close()`.
+`Sandbox::stats(): SandboxStats` returns a readonly, `JsonSerializable` snapshot intended specifically for logging and billing pipelines — it's meant to be handed straight to a metrics client rather than picked apart field by field. It is callable from inside a PHP callback while a script runs, after a call completes, and at any time until `close()`; after `close()` it throws `ClosedSandboxError`.
 
 ```php
 <?php
@@ -450,11 +495,14 @@ use DevelopGravity\LuaExt\Sandbox;
 
 final class MeteredLuaRunner
 {
+    private const float PRICE_PER_CPU_SECOND_IN_USD = 0.00002;
+
     public function __construct(
         private readonly MetricsClient $metricsClient,
     ) {
     }
 
+    /** @return list<mixed> */
     public function runScript(Sandbox $sandbox, string $scriptEntryPoint): array
     {
         $returnValues = $sandbox->call($scriptEntryPoint);
@@ -462,24 +510,21 @@ final class MeteredLuaRunner
         $usageSnapshot = $sandbox->stats();
 
         // SandboxStats is JsonSerializable, so it can be logged or billed without
-        // hand-mapping fields: memoryBytes, peakMemoryBytes, memoryLimitBytes,
-        // cpuSeconds, wallClockSeconds, outputBytes, outputTruncated,
-        // liveCoroutines, peakCoroutineDepth, modulesLoaded, cachedChunks,
-        // vfsOperations, vfsBytes, vfsWallClockSeconds, vfsCpuSeconds,
-        // gcCollections, liveObjectProxies, luaCallsIn, phpCallsOut,
-        // phpWallClockSeconds, and phpCpuSeconds.
+        // hand-mapping fields.
         $this->metricsClient->record('lua.sandbox.usage', $usageSnapshot);
 
         return $returnValues;
     }
+
+    /** Billing on CPU time consumed is a multiplication once you have the snapshot. */
+    public function costInUsd(Sandbox $sandbox): float
+    {
+        return $sandbox->stats()->cpuSeconds * self::PRICE_PER_CPU_SECOND_IN_USD;
+    }
 }
 ```
 
-Billing on CPU time consumed is a straightforward multiplication once you have the snapshot:
-
-```php
-$estimatedCostInUsd = $usageSnapshot->cpuSeconds * self::PRICE_PER_CPU_SECOND_IN_USD;
-```
+`MetricsClient` and `PRICE_PER_CPU_SECOND_IN_USD` belong to your application. The fields of the snapshot are listed in [Usage statistics](configuration.md#usage-statistics).
 
 Because `stats()` stays readable until `close()`, a long-running or multi-call sandbox can be sampled progressively (e.g. from an output callback) for near-real-time metering rather than only a single end-of-run total.
 
@@ -588,8 +633,7 @@ no key to manage, no INI to open, and 25 µs on a 297 KB blob. Only blobs from *
 — `string.dump()` output, a build step — need `luaext.allow_raw_bytecode=1`.
 
 ```php
-$cache = new SealedBytecodeCache($capabilities);   // no key needed: sandbox()
-                                                   // defaults to SealMode::Checksum
+$cache = new SealedBytecodeCache();   // no key needed: SealMode::Checksum is the default
 ```
 
 Switch to `SealMode::Authenticated` when the store might be reachable by another process:
@@ -608,14 +652,13 @@ final class SealedBytecodeCache
     /** @var array<string, string> */
     private array $compiled = [];
 
-    public function __construct(private readonly Capabilities $capabilities)
-    {
-    }
-
+    /** A sandbox that runs scripts: it may load sealed bytecode and cannot dump any. */
     public function sandbox(): Sandbox
     {
         // Default SealMode::Checksum: no key, and dump() still seals.
-        return new Sandbox(new SandboxConfig(capabilities: $this->capabilities));
+        return new Sandbox(new SandboxConfig(
+            capabilities: (new Capabilities())->with(loadBytecode: true),
+        ));
     }
 
     public function bytecodeFor(string $source, string $chunkName): string
@@ -623,7 +666,10 @@ final class SealedBytecodeCache
         $cacheKey = hash('xxh128', $chunkName . "\0" . $source);
 
         if (!isset($this->compiled[$cacheKey])) {
-            $builder = $this->sandbox();
+            // Compiles and dumps only; it never runs a script.
+            $builder = new Sandbox(new SandboxConfig(
+                capabilities: (new Capabilities())->with(dumpBytecode: true),
+            ));
 
             try {
                 $this->compiled[$cacheKey] = $builder->compile($source, $chunkName)->dump(true);
@@ -639,28 +685,50 @@ final class SealedBytecodeCache
 
 Every request then builds a sandbox from `sandbox()`, calls
 `compileBinary($cache->bytecodeFor(...))`, and pays a verification instead of a parse.
+`compileBinary()` needs the `loadBytecode` capability and `dump()` needs `dumpBytecode`;
+the recipe grants each only to the sandbox that uses it.
 
 **What the seal is protecting you from.** Lua's loader validates a binary chunk's header
 and stops — not its opcodes, register indices or jump targets. Flipping one byte at each
-position of a 118-byte chunk and loading each:
+position of a chunk and loading each:
 
 | Outcome | Unsealed, 150 B | Unsealed, 297 KB | Sealed, either |
 |---|---:|---:|---:|
 | Refused cleanly | 57% | 17% | **100%** |
-| Ran, right answer anyway | 23% | 82% | 0% |
+| Ran, right answer anyway | 23% | 82% ran | 0% |
 | **Ran, WRONG answer** | 8% | — | 0% |
 | Killed the process | 13% | 2% | 0% |
 
 **It gets worse as scripts get bigger.** The loader validates the header and little else, so
 the checked fraction shrinks as the blob grows: on a 297 KB chunk only 17% of single-byte
-corruptions were refused and 82% loaded and ran. Silent wrong answers are the dominant
-outcome at scale, and they are worse than crashes because nothing tells you.
+corruptions were refused and 82% loaded and ran (whether those answers were right was not
+recorded). A silent wrong answer is worse than a crash, because nothing tells you.
 
 A crafted chunk is worse again than a corrupted one: it is arbitrary native code in your
 PHP workers.
 
 **Where the key must and must not go.** Keep it in process memory — `random_bytes(32)` at
-startup, as above. A blob sealed under one key will not load under another, so a shared
+startup — and give the same key to the sandbox that dumps and the one that loads
+(this replaces the two `new SandboxConfig(...)` calls in the class above):
+
+```php
+use DevelopGravity\LuaExt\SealMode;
+
+$bytecodeKey = random_bytes(32);   // at least 16 bytes
+
+$dumpConfig = new SandboxConfig(
+    capabilities: (new Capabilities())->with(dumpBytecode: true),
+    sealMode: SealMode::Authenticated,
+    bytecodeKey: $bytecodeKey,
+);
+$loadConfig = new SandboxConfig(
+    capabilities: (new Capabilities())->with(loadBytecode: true),
+    sealMode: SealMode::Authenticated,
+    bytecodeKey: $bytecodeKey,
+);
+```
+
+A blob sealed under one key will not load under another, so a shared
 store stops being a way in: whatever an attacker writes there will not verify. That
 property is the reason to seal rather than to be careful.
 
@@ -687,7 +755,7 @@ use DevelopGravity\LuaExt\Capabilities;
 use DevelopGravity\LuaExt\Limits;
 use DevelopGravity\LuaExt\Sandbox;
 use DevelopGravity\LuaExt\SandboxConfig;
-use DevelopGravity\LuaExt\Exception\LuaException;
+use DevelopGravity\LuaExt\Exception\LuaThrowable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 
@@ -709,7 +777,7 @@ final class RunUserScript implements ShouldQueue
             [$result] = $sandbox->eval($this->source, '@user-script.lua');
 
             // ... persist $result ...
-        } catch (LuaException $error) {
+        } catch (LuaThrowable $error) {
             // Survives the boundary: message, code, and the Lua traceback are all
             // intact if this exception is itself serialized by the failed-job
             // machinery. getSandbox() is null on the far side, deliberately.
@@ -742,6 +810,25 @@ survives a queue anyway.
 **In-process deferred work is unaffected.** `defer()`, `terminating()` and
 `register_shutdown_function` all run in the same process and serialize nothing, so a live
 sandbox is still there. Only a real queue worker crosses a process boundary.
+
+## Closing a sandbox
+
+`close()` releases the interpreter and everything a script left in it. Dropping the last reference to a `Sandbox` does the same, except in three cases a long-lived process (a queue worker, FrankenPHP's worker mode, RoadRunner, Swoole) should plan for:
+
+- **A callback that can reach the sandbox keeps it alive.** A closure with `use ($sandbox)`, an arrow function that reads `$sandbox`, and a method of an object that holds the sandbox each make a reference cycle through the interpreter, and PHP's cycle collector cannot see that part of it. Such a sandbox, with its Lua heap, lives until the end of the request unless you call `close()`. Do so in a `finally` block.
+- **A PHP fatal error inside a call leaves the Lua heap allocated.** After an `E_USER_ERROR` or a `max_execution_time` stop in a host callback, the interpreter's frames are gone and it cannot be closed safely, so its memory is kept until the *process* ends. Exceptions, `exit()` and PHP's `memory_limit` are not affected. Restart workers after a number of requests (`pm.max_requests` in FPM), or set [`luaext.use_zend_mm`](configuration.md#ini-settings), which makes the Lua heap request memory.
+- **A sandbox can stay full.** When a script leaves finalisers waiting that need more memory than the sandbox has left, every later call ends in `MemoryLimitError`. If a sandbox you reuse still refuses after one more call, close it and build a new one.
+
+```php
+$sandbox = new Sandbox();
+
+try {
+    $sandbox->registerLibrary('host', ['closed' => fn (): bool => $sandbox->isClosed()]);
+    [$closed] = $sandbox->eval('return host.closed()');
+} finally {
+    $sandbox->close();
+}
+```
 
 ## Coroutine patterns
 
