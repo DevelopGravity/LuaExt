@@ -126,6 +126,19 @@ void luaE_shrinkCI (lua_State *L) {
 }
 
 
+#if LUAEXT_LUA_HOOKS
+/*
+** luaext: while the C stack is nearly used up, the message handler of an
+** overflow gets this many nested calls (counting itself) instead of the tenth of
+** LUAI_MAXCCALLS upstream grants. The extension's margin has to hold every one of
+** them, whatever it calls, and a few cover what a handler does (it formats a
+** message, calls 'debug.traceback', which is a C function and no counted call).
+** With a plentiful stack nothing changes: the count alone decides, as upstream.
+*/
+#define LUAEXT_LOW_STACK_HANDLER_CALLS	4
+#endif
+
+
 /*
 ** Called when 'getCcalls(L)' larger or equal to LUAI_MAXCCALLS.
 ** If equal, raises an overflow error. If value is larger than
@@ -134,6 +147,25 @@ void luaE_shrinkCI (lua_State *L) {
 ** handling to work).
 */
 void luaE_checkcstack (lua_State *L) {
+#if LUAEXT_LUA_HOOKS
+  /*
+  ** luaext: the C stack of the thread or Fiber is nearly used up although the
+  ** count is still below its maximum. Make the count the maximum, which is the
+  ** state upstream raises in, and take the ordinary path: the error is the same
+  ** "C stack overflow", and the message handler runs in the range above the
+  ** maximum, in which this does not raise again (it would raise inside the
+  ** handler without end). 'luaD_rawrunprotected' restores the count when it
+  ** catches the error. The upper 16 bits (non-yieldable calls) are left alone.
+  ** While the stack stays low the handler is held to
+  ** LUAEXT_LOW_STACK_HANDLER_CALLS calls; beyond them it ends as upstream's
+  ** does, in "error in error handling".
+  */
+  if (getCcalls(L) < LUAI_MAXCCALLS && luaext_c_stack_low(L))
+    L->nCcalls = (L->nCcalls & 0xffff0000u) | LUAI_MAXCCALLS;
+  else if (getCcalls(L) > LUAI_MAXCCALLS + LUAEXT_LOW_STACK_HANDLER_CALLS &&
+           luaext_c_stack_low(L))
+    luaD_errerr(L);  /* low stack: the handler has its fewer calls only */
+#endif
   if (getCcalls(L) == LUAI_MAXCCALLS)
     luaG_runerror(L, "C stack overflow");
   else if (getCcalls(L) >= (LUAI_MAXCCALLS / 10 * 11))
@@ -143,7 +175,11 @@ void luaE_checkcstack (lua_State *L) {
 
 LUAI_FUNC void luaE_incCstack (lua_State *L) {
   L->nCcalls++;
-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS))
+  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS
+#if LUAEXT_LUA_HOOKS
+                 || luaext_c_stack_low(L)  /* luaext: little C stack left */
+#endif
+                 ))
     luaE_checkcstack(L);
 }
 

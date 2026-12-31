@@ -81,6 +81,14 @@ extern int luaext_gc_finalizers_pending(struct lua_State *L);
    the collector left. Defined by lgc.c. Returns zero only when the collector is
    mid-cycle and the caller should try again later. */
 extern int luaext_gc_call_pending_host_finalizers(struct lua_State *L);
+/* Non-zero when the C stack of the thread or Fiber the caller runs on is nearly
+   used up: what is left above PHP's own limit (EG(stack_limit), kept per Fiber)
+   is less than the extension's margin. Zero where PHP keeps no limit, so the
+   count of nested C calls alone decides there. Defined by the extension
+   (src/luaext_cstack.c). 'lstate.c' and 'ldo.c' ask wherever they compare that
+   count with LUAI_MAXCCALLS. Reads the limit of the running thread, touches
+   nothing of the state, allocates nothing and never raises. */
+extern int luaext_c_stack_low(struct lua_State *L);
 #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
 /* The hot-path load is relaxed: it only answers "is anything pending?", and
    costs nothing when nothing is. Ordering is established on the slow path

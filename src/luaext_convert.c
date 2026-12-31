@@ -36,6 +36,7 @@
 #include "luaext_convert.h"
 
 #include "luaext_alloc.h"
+#include "luaext_cstack.h"
 #include "luaext_error.h"
 #include "luaext_proxy.h"
 #include "luaext_timers.h"
@@ -364,6 +365,13 @@ static void luaext_convert_push_array(luaext_convert_push_ctx *ctx, zend_array *
 		snprintf(detail, sizeof(detail),
 				 "Cannot convert a PHP array nested deeper than %u levels to Lua", ctx->max_depth);
 		luaext_convert_push_fail(ctx, step, detail);
+	}
+
+	/* Each level is a C frame; the depth cap alone does not say how many fit. */
+	if (luaext_c_stack_is_low()) {
+		luaext_convert_push_fail(ctx, step,
+								 "Cannot convert a PHP array to Lua: too little C stack is left "
+								 "at this depth");
 	}
 
 	/*
@@ -1153,6 +1161,13 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		snprintf(detail, sizeof(detail),
 				 "Cannot convert a Lua table nested deeper than %u levels to PHP", ctx->max_depth);
 		return luaext_convert_to_fail(ctx, step, detail);
+	}
+
+	/* Each level is a C frame; the depth cap alone does not say how many fit. */
+	if (luaext_c_stack_is_low()) {
+		return luaext_convert_to_fail(
+			ctx, step,
+			"Cannot convert a Lua table to PHP: too little C stack is left at this depth");
 	}
 
 	/* Ancestors only, for the same reason as the other direction: a table

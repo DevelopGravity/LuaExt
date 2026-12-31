@@ -1,0 +1,150 @@
+Subject: ask the host how much C stack is left wherever Lua counts C calls
+
+Lua bounds its recursion through C (a call from C into Lua, a resume, a level of
+the parser) by a count, 'LUAI_MAXCCALLS', whatever one level costs. On a thread
+or Fiber whose stack is small, 200 levels need more than the stack holds. The
+host knows where its stack ends, so each place that compares the count with the
+maximum now also asks 'luaext_c_stack_low', which says whether less than the
+extension's margin is left above the end of the stack of the thread or Fiber the
+caller runs on (and is false where the host keeps no limit, so the count alone
+decides there, as upstream):
+ * 'luaE_incCstack', which the parser's 'enterlevel' goes through, and 'ccall',
+   which every call from C into Lua and every metamethod goes through, call
+   'luaE_checkcstack' when either holds;
+ * 'luaE_checkcstack' raises the same "C stack overflow" error. When the stack
+   is low and the count is still below the maximum, it makes the count the
+   maximum (the upper 16 bits, the non-yieldable calls, are left alone) and takes
+   the ordinary path, so the message handler runs in the range above the maximum
+   in which nothing is raised again; 'luaD_rawrunprotected' restores the count
+   when it catches the error. While the stack stays low the handler is held to
+   four counted calls instead of the tenth of the maximum upstream grants, and
+   beyond them ends in "error in error handling" as upstream's does, so the
+   margin has to hold only four of them;
+ * 'lua_resume' answers "C stack overflow" through 'resume_error';
+ * 'luaD_checkminstack' says "not enough", so 'GCTM' leaves a finalizer queued,
+   as it does when the count is high.
+With the stack plentiful nothing changes: the count decides, to the same value.
+The question is one call that reads the limit of the running thread, so it is
+right on whichever Fiber the caller is on.
+
+Guarded by LUAEXT_LUA_HOOKS, so a build without it is byte-identical to stock
+upstream Lua.
+
+--- a/src/ldo.c	2026-12-31 12:00:00
++++ b/src/ldo.c	2026-12-31 12:00:00
+@@ -240,6 +240,10 @@
+ int luaD_checkminstack (lua_State *L) {
+   if (getCcalls(L) >= LUAI_MAXCCALLS - 2)
+     return 0;  /* not enough C-stack slots */
++#if LUAEXT_LUA_HOOKS
++  if (luaext_c_stack_low(L))
++    return 0;  /* luaext: not enough C stack left; the finalizer stays queued */
++#endif
+   if (L->ci->next == NULL && luaE_extendCI(L, 0) == NULL)
+     return 0;  /* unable to allocate first ci */
+   if (L->ci->next->next == NULL && luaE_extendCI(L, 0) == NULL)
+@@ -784,7 +788,11 @@
+ l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc) {
+   CallInfo *ci;
+   L->nCcalls += inc;
+-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
++  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS
++#if LUAEXT_LUA_HOOKS
++                 || luaext_c_stack_low(L)  /* luaext: little C stack left */
++#endif
++                 )) {
+     checkstackp(L, 0, func);  /* free any use of EXTRA_STACK */
+     luaE_checkcstack(L);
+   }
+@@ -1003,7 +1011,11 @@
+   else if (L->status != LUA_YIELD)  /* ended with errors? */
+     return resume_error(L, "cannot resume dead coroutine", nargs);
+   L->nCcalls = (from) ? getCcalls(from) : 0;
+-  if (getCcalls(L) >= LUAI_MAXCCALLS)
++  if (getCcalls(L) >= LUAI_MAXCCALLS
++#if LUAEXT_LUA_HOOKS
++      || luaext_c_stack_low(L)  /* luaext: little C stack left */
++#endif
++      )
+     return resume_error(L, "C stack overflow", nargs);
+   L->nCcalls++;
+   luai_userstateresume(L, nargs);
+--- a/src/lstate.c	2026-12-31 12:00:00
++++ b/src/lstate.c	2026-12-31 12:00:00
+@@ -126,7 +126,20 @@
+ }
+ 
+ 
++#if LUAEXT_LUA_HOOKS
+ /*
++** luaext: while the C stack is nearly used up, the message handler of an
++** overflow gets this many nested calls (counting itself) instead of the tenth of
++** LUAI_MAXCCALLS upstream grants. The extension's margin has to hold every one of
++** them, whatever it calls, and a few cover what a handler does (it formats a
++** message, calls 'debug.traceback', which is a C function and no counted call).
++** With a plentiful stack nothing changes: the count alone decides, as upstream.
++*/
++#define LUAEXT_LOW_STACK_HANDLER_CALLS	4
++#endif
++
++
++/*
+ ** Called when 'getCcalls(L)' larger or equal to LUAI_MAXCCALLS.
+ ** If equal, raises an overflow error. If value is larger than
+ ** LUAI_MAXCCALLS (which means it is handling an overflow) but
+@@ -134,6 +147,25 @@
+ ** handling to work).
+ */
+ void luaE_checkcstack (lua_State *L) {
++#if LUAEXT_LUA_HOOKS
++  /*
++  ** luaext: the C stack of the thread or Fiber is nearly used up although the
++  ** count is still below its maximum. Make the count the maximum, which is the
++  ** state upstream raises in, and take the ordinary path: the error is the same
++  ** "C stack overflow", and the message handler runs in the range above the
++  ** maximum, in which this does not raise again (it would raise inside the
++  ** handler without end). 'luaD_rawrunprotected' restores the count when it
++  ** catches the error. The upper 16 bits (non-yieldable calls) are left alone.
++  ** While the stack stays low the handler is held to
++  ** LUAEXT_LOW_STACK_HANDLER_CALLS calls; beyond them it ends as upstream's
++  ** does, in "error in error handling".
++  */
++  if (getCcalls(L) < LUAI_MAXCCALLS && luaext_c_stack_low(L))
++    L->nCcalls = (L->nCcalls & 0xffff0000u) | LUAI_MAXCCALLS;
++  else if (getCcalls(L) > LUAI_MAXCCALLS + LUAEXT_LOW_STACK_HANDLER_CALLS &&
++           luaext_c_stack_low(L))
++    luaD_errerr(L);  /* low stack: the handler has its fewer calls only */
++#endif
+   if (getCcalls(L) == LUAI_MAXCCALLS)
+     luaG_runerror(L, "C stack overflow");
+   else if (getCcalls(L) >= (LUAI_MAXCCALLS / 10 * 11))
+@@ -143,7 +175,11 @@
+ 
+ LUAI_FUNC void luaE_incCstack (lua_State *L) {
+   L->nCcalls++;
+-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS))
++  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS
++#if LUAEXT_LUA_HOOKS
++                 || luaext_c_stack_low(L)  /* luaext: little C stack left */
++#endif
++                 ))
+     luaE_checkcstack(L);
+ }
+ 
+--- a/src/luaext_lua_hooks.h	2026-12-31 12:00:00
++++ b/src/luaext_lua_hooks.h	2026-12-31 12:00:00
+@@ -81,6 +81,14 @@
+    the collector left. Defined by lgc.c. Returns zero only when the collector is
+    mid-cycle and the caller should try again later. */
+ extern int luaext_gc_call_pending_host_finalizers(struct lua_State *L);
++/* Non-zero when the C stack of the thread or Fiber the caller runs on is nearly
++   used up: what is left above PHP's own limit (EG(stack_limit), kept per Fiber)
++   is less than the extension's margin. Zero where PHP keeps no limit, so the
++   count of nested C calls alone decides there. Defined by the extension
++   (src/luaext_cstack.c). 'lstate.c' and 'ldo.c' ask wherever they compare that
++   count with LUAI_MAXCCALLS. Reads the limit of the running thread, touches
++   nothing of the state, allocates nothing and never raises. */
++extern int luaext_c_stack_low(struct lua_State *L);
+ #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
+ /* The hot-path load is relaxed: it only answers "is anything pending?", and
+    costs nothing when nothing is. Ordering is established on the slow path

@@ -36,6 +36,43 @@ refused with `ConfigurationError` rather than ignored. The limits also hold in a
 - **Windows:** MSVC with `/std:c11` and `/experimental:c11atomics`, which `config.w32` sets. The release DLLs
   come from `php/php-windows-builder`; building by hand with the PHP SDK is untested.
 
+## C stack
+
+A sandbox has no stack of its own: it runs on the C stack of the thread or Fiber it is called on, and so do
+Lua's own recursion (a call from a library function back into Lua, a metamethod, a coroutine resumed inside
+another, a nested `pcall`), the parser and the conversion of nested values. Before each level of that
+recursion the sandbox asks PHP where the stack of the running thread or Fiber ends (the limit behind
+`zend.max_allowed_stack_size`, which PHP keeps per Fiber), and when less than a margin is left above it, the
+script gets what it gets at Lua's own limit of 200 nested C calls: the ordinary Lua error `C stack overflow`,
+which `pcall` catches, and the sandbox stays usable. A conversion that runs low raises the `ConversionError`
+it raises for too much depth, with a message that names the stack. A finaliser that would be called there
+stays queued until the stack has unwound. An error handler that runs while the stack is low may nest four
+calls (upstream Lua grants a tenth of the limit); a handler that needs more ends in `error in error
+handling`.
+
+The margin is 48 KiB in an optimised build, 96 KiB in one without optimisation and 144 KiB in one built with
+a sanitizer, on top of the 32 KiB PHP keeps for itself. A Fiber of 128 KiB (`fiber.stack_size=128k`) is the
+smallest that starts a sandbox in an optimised build, and runs an ordinary small script; smaller ones fail
+at construction. How far recursion goes before the error depends on the stack, as measured with an optimised
+arm64 build:
+
+| Stack | `string.gsub` with a callback that recurses | nested `pcall` |
+|---|---|---|
+| 128 KiB | 7 levels | 19 levels |
+| 256 KiB | 67 levels | 187 levels |
+| 512 KiB | 186 levels | 199 levels |
+| 1 MiB and more | 198 levels | 199 levels |
+
+PHP's own default is enough: a Fiber has 2 MiB (`fiber.stack_size`), and the main thread of a CLI process
+has 8 MiB on Linux and macOS, so a script meets Lua's count first, as it always did. A host that lowers
+`fiber.stack_size`, or runs PHP on threads with small stacks (musl's default is 128 KiB), gets the error
+above where it needs it, not a dead process.
+
+Two situations leave only the count of 200 calls to decide, and then the stack must be big enough for 200
+levels: `zend.max_allowed_stack_size=-1`, which switches PHP's own check off, and a platform where PHP has no
+such check. Give a thread or Fiber there at least 1 MiB (2 MiB when `maxConversionDepth` is above its
+default).
+
 ## CPU limits per platform
 
 | Platform | Arch | Install | CPU clock source | Typical resolution | `features()['cpuLimit']` |

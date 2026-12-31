@@ -31,10 +31,12 @@
 /*
  * The patched interpreter calls these. In the extension they live in four
  * files: luaext_raise_interrupt in src/luaext_interrupt.c; luaext_hook_is_ours
- * and luaext_finalizers_deferred in src/luaext_timers.c; luaext_string_limit,
+ * luaext_finalizers_deferred and luaext_host_finalizers_allowed in src/luaext_timers.c;
+ * luaext_gc_is_host_only in src/luaext_defer.c; luaext_string_limit,
  * luaext_raise_string_too_long, luaext_raise_withheld, luaext_note_memory_error
- * and luaext_fatal_pending in src/luaext_error.c; and
- * luaext_withheld_capability in src/luaext_openlibs.c. Here every raise
+ * and luaext_fatal_pending in src/luaext_error.c;
+ * luaext_withheld_capability in src/luaext_openlibs.c; and luaext_c_stack_low in
+ * src/luaext_cstack.c. Here every raise
  * path is dead code: the interrupt flag is never raised and the hook is never
  * ours, the string limit is 0 (meaning no limit), the capability lookup
  * returns NULL, no fatal is ever latched and finalizers are never deferred,
@@ -101,6 +103,24 @@ int luaext_finalizers_deferred(lua_State *L)
 {
 	(void)L;
 	return 0;
+}
+
+int luaext_gc_is_host_only(int (*finalizer)(lua_State *L))
+{
+	(void)finalizer;
+	return 0;
+}
+
+int luaext_host_finalizers_allowed(lua_State *L)
+{
+	(void)L;
+	return 0;
+}
+
+int luaext_c_stack_low(lua_State *L)
+{
+	(void)L;
+	return 0; /* the benchmark's C stack is the process's own, and ample */
 }
 #endif
 
