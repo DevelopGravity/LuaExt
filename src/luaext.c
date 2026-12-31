@@ -12,6 +12,7 @@
 #include "luaext_function.h"
 #include "luaext_sandbox.h"
 #include "luaext_seal.h"
+#include "luaext_secret.h"
 #include "luaext_timers.h"
 #include "luaext_types.h"
 
@@ -342,6 +343,9 @@ static void luaext_register_exceptions(void)
 static PHP_MINIT_FUNCTION(luaext)
 {
 	REGISTER_INI_ENTRIES();
+
+	/* Before any state exists: every table of every state hashes with it. */
+	luaext_address_secret_startup();
 
 	luaext_register_classes();
 	luaext_register_exceptions();

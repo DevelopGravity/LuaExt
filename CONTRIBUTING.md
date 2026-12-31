@@ -135,7 +135,8 @@ Three rules, kept by convention:
 - **`10-lua/` must stay platform-neutral.** Windows runs this directory in CI, and only
   this directory. So no CPU or wall-clock assertions (Windows' thread clock is a ~15.6 ms
   scheduler tick), no host paths, no locale-dependent formatting, and no assumptions about
-  table iteration order: hash order is seeded per sandbox from a CSPRNG on purpose.
+  table iteration order: hash order is seeded on purpose, per sandbox for strings and per process for
+  tables, functions and other objects used as keys.
 - **Timing assertions belong in `02-limits/` only**, and they must survive a contended
   shared runner. Assert *that* a budget ran out, never how long it took.
 

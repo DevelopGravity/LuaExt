@@ -1,6 +1,7 @@
 #ifndef LUAEXT_LUA_HOOKS_H
 #define LUAEXT_LUA_HOOKS_H
 #include <stdatomic.h>
+#include <stdint.h>
 /* The extension's sandbox struct begins with this prefix; a pointer to it
    is stored in every lua_State's extra space (set right after lua_newstate,
    inherited by coroutines via lua_newthread). */
@@ -89,6 +90,24 @@ extern int luaext_gc_call_pending_host_finalizers(struct lua_State *L);
    count with LUAI_MAXCCALLS. Reads the limit of the running thread, touches
    nothing of the state, allocates nothing and never raises. */
 extern int luaext_c_stack_low(struct lua_State *L);
+/* Two independent 64-bit secrets, drawn from the platform's CSPRNG once, in the
+   extension's MINIT and before any state exists, and never written again, so any
+   thread reads them without a lock. 'ltable.c' xors 'before' into the address of
+   a key that is an object (table, function, userdata, thread, light C function),
+   mixes it, and xors 'after' onto the result before it picks the key's place in a
+   table, so the order of 'next' does not follow the address. The mix is a public
+   permutation: with 'before' alone, the 32 bits a script reads for a key would
+   let it test guesses of the address offline; 'after' hides the permutation's
+   output, so a single value says nothing and the guess has to cover both. They
+   share one cache line. They are process-wide because 'mainposition' has no
+   state to ask. Defined by the extension (src/luaext_secret.c). They must never
+   be shown: not to a script, not in an error, not in a statistic or debug
+   output. */
+typedef struct luaext_address_secrets {
+  uint64_t before;
+  uint64_t after;
+} luaext_address_secrets;
+extern luaext_address_secrets luaext_address_secret;
 #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
 /* The hot-path load is relaxed: it only answers "is anything pending?", and
    costs nothing when nothing is. Ordering is established on the slow path

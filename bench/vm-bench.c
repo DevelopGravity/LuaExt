@@ -117,6 +117,10 @@ int luaext_host_finalizers_allowed(lua_State *L)
 	return 0;
 }
 
+/* A fixed value: the benchmark reads no order. */
+luaext_address_secrets luaext_address_secret = {UINT64_C(0x9e3779b97f4a7c15),
+												UINT64_C(0xbf58476d1ce4e5b9)};
+
 int luaext_c_stack_low(lua_State *L)
 {
 	(void)L;
