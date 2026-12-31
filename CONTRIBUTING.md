@@ -14,6 +14,31 @@ threads. Lua 5.5.1 is vendored under `third_party/` and compiled in-tree, so no 
 is needed. It is patched: `tools/vendor-lua.sh --check` verifies that the tree still matches
 the pinned tarball plus `third_party/lua-5.5.1/patches/*.patch`.
 
+`tools/check-lua-suite.sh` checks that the patches leave Lua's own behaviour alone. It
+downloads the release tarball and the official test suite (`lua-5.5.1-tests.tar.gz` from
+lua.org), verifies both against the sha256 values pinned in
+`third_party/lua-5.5.1/UPSTREAM_VERSION`, builds four standalone interpreters (`stock` from the
+release tarball's own source; `patched` from the committed tree; and both again with Lua's
+internal assertions; the assertion builds fail to compile unless `ltests.h` took effect,
+and every build is checked for the test library `T`), and runs 29 of the 30 files that
+`all.lua` runs, each on its own, on all four. The `*.lua` files of the archive are compared
+with the names the script knows (the tests, and helpers such as `all.lua` and `tracegc.lua`
+with the reason for each), so a file a new release adds or drops stops the check with its
+name. `main.lua` is reported as not run: it tests the
+stand-alone `lua.c`, which the extension does not ship, and returns at once in portable
+mode. The patched interpreters have every host hook dormant (the stubs in
+`bench/hook-stubs.c`), so the suite checks what the patches do to the language, not what the
+host does with them. It fails when a file passes on stock and fails on patched, when stock
+itself fails (the only tolerated case is `files.lua` at line 474 on a system where
+`/dev/full` cannot be opened, such as macOS), or when a binary or a test file is missing or
+did not run. No interpreter outlives the script, however it ends. Run it
+with `make lua-suite` (`--tarball` and `--tests-tarball` take local copies, `--keep` leaves
+the scratch directory); it needs a C compiler, perl and about twenty seconds, and CI runs it
+in `lint.yml`. A Lua update pins the new release's `sha256` **and** the new suite's
+`tests_sha256` in `UPSTREAM_VERSION`, the latter from the checksum lua.org publishes on
+https://www.lua.org/tests/. The check puts `%p` and the default `package.path` back for the
+run only, because the patched build removes both on purpose.
+
 ```bash
 make             # phpize && ./configure, then build (a release build)
 make test        # build, then run the .phpt suite
@@ -34,6 +59,7 @@ The targets you will use:
 | `make gen-stubs` | Regenerate the `*_arginfo.h` files from `stubs/*.stub.php`. `make gen-stubs-check` only checks. |
 | `make docs-check` | Check that the documentation's PHP samples use API that exists. |
 | `make vendor-verify` | `tools/vendor-lua.sh --check`. |
+| `make lua-suite` | `tools/check-lua-suite.sh`: the official Lua test suite on stock and patched Lua. Needs the network; see above. |
 | `make fuzz`, `make ci-local`, `make leak-check` | See [Fuzzing](#fuzzing), [Running CI on this machine](#running-ci-on-this-machine) and [The debug PHP](#the-debug-php-and-why-you-need-one). |
 | `make clean` | Removes this project's build output; see [`make clean`](#make-clean-reaches-further-than-you-think). |
 
@@ -71,16 +97,18 @@ make dev
 | `watchdog-purity` | The watchdog reaching anything PHP or Lua owns. |
 | `banned-idioms` | C that compiles cleanly and fails somewhere expensive, also in the vendored Lua where only MSVC refuses it. |
 | `linkage` | An undefined `luaext_*` symbol in the built module. It reads `modules/`, so it fails until the extension is built. |
+| `interpreter-benchmark` | `tools/bench-vm.sh --build-only`: the benchmark no longer links against the patched interpreter. Needs a C compiler; offline, a few seconds. |
 
-**A skipped gate is not a passing gate.** Four gates (`clang-format`, `editorconfig`,
-`shellcheck`, `actionlint`) need a binary that may not be installed. Each reports `SKIPPED`
+**A skipped gate is not a passing gate.** Five gates (`clang-format`, `editorconfig`,
+`shellcheck`, `actionlint`, `interpreter-benchmark`) need a binary that may not be installed. Each reports `SKIPPED`
 with an install hint and **exits non-zero**. `make check ALLOW_SKIP=1` downgrades that to a
 warning, so the loose behaviour is something you ask for by name.
 
 **If you add a gate to CI, add it to `Makefile.dev`'s `check` in the same change.** The list
 is a local copy of what `lint.yml` and `build-matrix.yml` run, and a `make check` missing
 one lies by omission. `tools/check-lua-upstream.sh` is deliberately absent: it is a
-scheduled network poll, not a pre-push gate.
+scheduled network poll, not a pre-push gate. So is `tools/check-lua-suite.sh`, which
+downloads its archives; `make lua-suite` runs it, and CI runs it in `lint.yml`.
 
 ## Pull requests
 
@@ -449,7 +477,7 @@ and the commands, is [`RELEASE.md`](RELEASE.md); this section is the reasoning.
   semver with no `v` prefix, and the tag, `PHP_LUAEXT_VERSION` in `src/php_luaext.h` and
   what Packagist publishes must be the same string. `CHANGELOG.md` and the numbers in
   `docs/performance.md` are updated first. Neither benchmark (`tools/bench-vm.sh`,
-  `tools/bench-matrix.php`) runs in CI, so a release is when they re-earn their figures.
+  `tools/bench-matrix.php`) is timed in CI (the first is only built there), so a release is when they re-earn their figures.
 - `release.yml` rechecks that the tag and the header agree, builds the Windows DLLs at the
   tag, installs from source on Linux and macOS, loads the built DLL on Windows, and only
   then creates a **draft** release carrying those assets. A failed build leaves no release

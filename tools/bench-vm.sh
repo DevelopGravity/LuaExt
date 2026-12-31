@@ -49,9 +49,13 @@ for required in bench/vm-bench.c bench/hook-stubs.c third_party/lua-5.5.1/SOURCE
 	fi
 done
 
-cc="${CC:-cc}"
-if ! command -v "$cc" >/dev/null 2>&1; then
-	echo "bench-vm: no C compiler found ('$cc'); install one or set CC" >&2
+# CC may carry arguments ("ccache cc", "cc -O1"): split it into words.
+read -r -a cc <<<"${CC:-cc}"
+if [ "${#cc[@]}" -eq 0 ]; then
+	cc=(cc)
+fi
+if ! command -v "${cc[0]}" >/dev/null 2>&1; then
+	echo "bench-vm: no C compiler found ('${cc[0]}'); install one or set CC" >&2
 	exit 1
 fi
 
@@ -84,7 +88,7 @@ build() {
 	mkdir -p "$object_dir"
 
 	for file in "${sources[@]}"; do
-		"$cc" "${flags[@]}" "${defines[@]}" \
+		"${cc[@]}" "${flags[@]}" "${defines[@]}" \
 			-c "$src/$file" -o "$object_dir/${file%.c}.o"
 		objects+=("$object_dir/${file%.c}.o")
 	done
@@ -92,12 +96,12 @@ build() {
 	# The stubs go in with the benchmark: every host function the patched
 	# interpreter calls, shared with tools/check-lua-suite.sh.
 	for harness in vm-bench hook-stubs; do
-		"$cc" "${flags[@]}" "${defines[@]}" \
+		"${cc[@]}" "${flags[@]}" "${defines[@]}" \
 			-c "$root/bench/$harness.c" -o "$object_dir/$harness.o"
 		objects+=("$object_dir/$harness.o")
 	done
 
-	"$cc" "${objects[@]}" -lm -o "$out"
+	"${cc[@]}" "${objects[@]}" -lm -o "$out"
 }
 
 echo "building stock lua 5.5.1 (no patches, no hook) ..." >&2
