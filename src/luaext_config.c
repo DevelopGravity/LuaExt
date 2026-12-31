@@ -422,6 +422,12 @@ static bool luaext_config_duration(const zval *value, const char *property, uint
 	 *
 	 * Saturating keeps the direction honest: a ceiling nobody will reach stays
 	 * a ceiling nobody will reach.
+	 *
+	 * The small end has the same hazard in the other direction: a positive
+	 * value below one nanosecond (or one so small that the product is a
+	 * denormal) truncates to zero, which would turn the tightest limit the
+	 * caller can ask for into none at all. A positive value is held as at least
+	 * one nanosecond, so only null and 0.0 mean "no ceiling".
 	 */
 	if (seconds >= LUAEXT_LIMIT_MAX_SECONDS) {
 		*out = UINT64_MAX;
@@ -429,6 +435,10 @@ static bool luaext_config_duration(const zval *value, const char *property, uint
 	}
 
 	*out = (uint64_t)(seconds * 1e9);
+
+	if (*out == 0 && seconds > 0.0) {
+		*out = 1;
+	}
 
 	return true;
 }
