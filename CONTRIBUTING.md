@@ -296,10 +296,12 @@ brew install llvm
 make fuzz CC=/opt/homebrew/opt/llvm/bin/clang
 ```
 
-Corpora land under `fuzz/corpus/`, which is gitignored. libFuzzer writes a crashing input as
-`crash-<hash>` (and `leak-*`, `timeout-*`) into the directory it ran from. `fuzz.yml` runs
-each target for 300 seconds on a pull request that touches `src/`, `third_party/` or
-`fuzz/`, and uploads whatever crashed as an artifact. A crash goes to `03-adversarial/` as a
+Corpora land under `fuzz/corpus/` and crashing inputs under `fuzz/crashes/`, both gitignored.
+`make fuzz` and `fuzz.yml` pass `-artifact_prefix=fuzz/crashes/`, so libFuzzer writes a
+crashing input as `crash-<hash>` (and `leak-*`, `timeout-*`, `oom-*`) there, whatever the
+directory it ran from. `fuzz.yml` runs each target for 300 seconds on a pull request that
+touches `src/`, `third_party/` or `fuzz/`, and uploads `fuzz/crashes/` as an artifact when
+it fails. A crash goes to `03-adversarial/` as a
 regression test before its fix, like any other finding.
 
 ### `make clean` reaches further than you think

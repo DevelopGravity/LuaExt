@@ -271,7 +271,8 @@ docs-check:
 	$(PHP) -n tools/check-docs-api.php
 
 ## Build and run every fuzz/fuzz_*.c target for FUZZ_SECONDS each (default
-## 30s; CI's fuzz.yml uses a longer default).
+## 30s; CI's fuzz.yml uses a longer default). A crashing input is written to
+## fuzz/crashes/ (crash-*, leak-*, timeout-*, oom-*), whatever the directory.
 fuzz:
 	@if [ ! -f fuzz/Makefile ]; then \
 		echo "fuzz/Makefile is missing — this checkout is incomplete."; exit 1; \
@@ -282,8 +283,8 @@ fuzz:
 		target="$${src%.c}"; \
 		if [ -x "$$target" ]; then \
 			echo "== $$target (%FUZZ_SECONDS%s) ==" | sed "s/%FUZZ_SECONDS%/$(FUZZ_SECONDS)/"; \
-			mkdir -p "fuzz/corpus/$$(basename "$$target")"; \
-			"$$target" -max_total_time=$(FUZZ_SECONDS) "fuzz/corpus/$$(basename "$$target")"; \
+			mkdir -p "fuzz/corpus/$$(basename "$$target")" fuzz/crashes; \
+			"$$target" -max_total_time=$(FUZZ_SECONDS) -artifact_prefix=fuzz/crashes/ "fuzz/corpus/$$(basename "$$target")"; \
 		fi; \
 	done
 

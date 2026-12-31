@@ -74,7 +74,9 @@ stubs/*_arginfo.h
 stubs/**/*_arginfo.h
 
 # Fuzzing corpora/crashes (kept out of the tree; fuzz.yml uploads them as
-# workflow artifacts instead)
+# workflow artifacts instead). Both `make fuzz` and fuzz.yml pass
+# -artifact_prefix=fuzz/crashes/, so crash-*, leak-*, timeout-* and oom-* files
+# land in fuzz/crashes/.
 fuzz/corpus/
 fuzz/crashes/
 fuzz/*.o
