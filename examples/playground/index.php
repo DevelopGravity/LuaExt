@@ -7,13 +7,13 @@ declare(strict_types=1);
  *
  * Run it from the repository root with the built-in PHP web server:
  *
- *     php -S localhost:8080 examples/playground/index.php
+ *     php -S 127.0.0.1:8080 examples/playground/index.php
  *
  * With the extension installed and loaded by the PHP configuration, pass no
  * -d extension=… on top of that (PHP warns about a double load). A build that
  * is not installed is run with
  *
- *     php -n -d extension=/path/to/modules/luaext.so -S localhost:8080 examples/playground/index.php
+ *     php -n -d extension=/path/to/modules/luaext.so -S 127.0.0.1:8080 examples/playground/index.php
  *
  * GET serves the UI; POST to the same URL runs one JSON action.
  *
@@ -58,7 +58,7 @@ if (!extension_loaded('luaext')) {
     $advice = sprintf(
         "The luaext extension is not loaded in this PHP (%s, %s).\n\n"
         . "Load it explicitly:\n"
-        . "    php -d extension=modules/luaext.so -S localhost:8080 examples/playground/index.php\n\n"
+        . "    php -d extension=modules/luaext.so -S 127.0.0.1:8080 examples/playground/index.php\n\n"
         . "or install it for this PHP:\n"
         . "    pie install developgravity/lua-ext\n\n"
         . "php.ini in use: %s",

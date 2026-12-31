@@ -9,16 +9,16 @@ It exists for three jobs: kicking the tires of a fresh build, reproducing a beha
 From the repository root, with the extension installed and loaded by your PHP configuration (do **not** add `-d extension=` on top of that; PHP warns about the double load):
 
 ```bash
-php -S localhost:8080 examples/playground/index.php
+php -S 127.0.0.1:8080 examples/playground/index.php
 ```
 
 If the extension is not installed, load a built copy for this one process instead, ignoring the configuration files that might load another build:
 
 ```bash
-php -n -d extension=/path/to/modules/luaext.so -S localhost:8080 examples/playground/index.php
+php -n -d extension=/path/to/modules/luaext.so -S 127.0.0.1:8080 examples/playground/index.php
 ```
 
-Open <http://localhost:8080/>. There is no build step, no dependency, and no state outside your PHP session and your browser's localStorage.
+Open <http://127.0.0.1:8080/>. Use `127.0.0.1` rather than `localhost`: PHP may bind `localhost` to the IPv6 address only, and Safari then does not load the page. There is no build step, no dependency, and no state outside your PHP session and your browser's localStorage.
 
 ## What is on the page
 
