@@ -165,6 +165,7 @@ check:
 	run watchdog-purity       "" "" tools/check-watchdog-purity.sh; \
 	run banned-idioms         "" "" tools/check-banned-idioms.sh; \
 	run linkage               "" "" tools/check-linkage.sh; \
+	run interpreter-benchmark "$${CC:-cc}" "install a C compiler, or set CC" tools/bench-vm.sh --build-only; \
 	echo; \
 	if [ $$fail -gt 0 ]; then \
 		echo "$$fail gate(s) FAILED."; exit 1; \

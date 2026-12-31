@@ -16,7 +16,7 @@
  * the watchdog thread. This is the interpreter alone, which is the only part a
  * Lua author's own benchmark would be comparable to.
  *
- * Build and run both halves with tools/bench-vm.sh.
+ * Build and run both halves with tools/bench-vm.sh; the stubs are bench/hook-stubs.c.
  */
 
 #include "lauxlib.h"
@@ -29,104 +29,10 @@
 #include <time.h>
 
 /*
- * The patched interpreter calls these. In the extension they live in four
- * files: luaext_raise_interrupt in src/luaext_interrupt.c; luaext_hook_is_ours
- * luaext_finalizers_deferred and luaext_host_finalizers_allowed in src/luaext_timers.c;
- * luaext_gc_is_host_only in src/luaext_defer.c; luaext_string_limit,
- * luaext_raise_string_too_long, luaext_raise_withheld, luaext_note_memory_error
- * and luaext_fatal_pending in src/luaext_error.c;
- * luaext_withheld_capability in src/luaext_openlibs.c; and luaext_c_stack_low in
- * src/luaext_cstack.c. Here every raise
- * path is dead code: the interrupt flag is never raised and the hook is never
- * ours, the string limit is 0 (meaning no limit), the capability lookup
- * returns NULL, no fatal is ever latched and finalizers are never deferred,
- * so none of the raise functions is ever reached.
- *
- * Deliberately NOT stubbed out of the patches with another #if: the point is to
- * measure the code that actually ships, including the branch that tests the
- * flag, so what is timed is the real cost of the check rather than a version of
- * it that the compiler was told to ignore.
- *
- * Every extern added to luaext_lua_hooks.h needs a stub here, or this file
- * stops linking.
+ * The patched interpreter calls host functions that the extension defines; the
+ * stand-ins this program links are in bench/hook-stubs.c, which says what each
+ * one does and why none of them changes what is timed.
  */
-#if LUAEXT_LUA_HOOKS
-void luaext_raise_interrupt(lua_State *L)
-{
-	(void)luaL_error(L, "luaext: execution interrupted");
-}
-
-int luaext_hook_is_ours(lua_State *L)
-{
-	(void)L;
-	return 0;
-}
-
-size_t luaext_string_limit(lua_State *L)
-{
-	(void)L;
-	return 0; /* no limit */
-}
-
-void luaext_raise_string_too_long(lua_State *L, size_t len)
-{
-	(void)len;
-	(void)luaL_error(L, "luaext: string too long");
-}
-
-const char *luaext_withheld_capability(lua_State *L, const char *name)
-{
-	(void)L;
-	(void)name;
-	return NULL;
-}
-
-void luaext_raise_withheld(lua_State *L, const char *name, const char *capability)
-{
-	(void)name;
-	(void)capability;
-	(void)luaL_error(L, "luaext: capability withheld");
-}
-
-void luaext_note_memory_error(lua_State *L)
-{
-	(void)L;
-}
-
-int luaext_fatal_pending(lua_State *L)
-{
-	(void)L;
-	return 0;
-}
-
-int luaext_finalizers_deferred(lua_State *L)
-{
-	(void)L;
-	return 0;
-}
-
-int luaext_gc_is_host_only(int (*finalizer)(lua_State *L))
-{
-	(void)finalizer;
-	return 0;
-}
-
-int luaext_host_finalizers_allowed(lua_State *L)
-{
-	(void)L;
-	return 0;
-}
-
-/* A fixed value: the benchmark reads no order. */
-luaext_address_secrets luaext_address_secret = {UINT64_C(0x9e3779b97f4a7c15),
-												UINT64_C(0xbf58476d1ce4e5b9)};
-
-int luaext_c_stack_low(lua_State *L)
-{
-	(void)L;
-	return 0; /* the benchmark's C stack is the process's own, and ample */
-}
-#endif
 
 typedef struct {
 	const char *name;
