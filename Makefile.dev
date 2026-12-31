@@ -181,7 +181,8 @@ dev: test check
 
 ## Run the repository's real GitHub Actions workflows on this machine through
 ## act, in Docker: lint.yml; from ci.yml the Linux build jobs (arm64 and x64),
-## the Linux PIE install, valgrind, and the sanitizer legs except x64 TSan.
+## the Linux PIE install, the source archive job, valgrind, and the sanitizer
+## legs except x64 TSan.
 ## There is no second copy of CI to maintain: act reads the workflow files as
 ## they are, and tools/ci-local.sh only picks jobs, supplies the image and
 ## judges the result. macOS, Windows and x64 TSan are NOT covered, and every run

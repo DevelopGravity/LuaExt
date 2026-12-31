@@ -252,7 +252,7 @@ git clone --depth 1 --branch php-8.6.0 https://github.com/php/php-src .tools/php
 phpize --clean
 "$DEBUG_PREFIX/bin/phpize"
 ./configure --with-php-config="$DEBUG_PREFIX/bin/php-config" --enable-luaext --enable-luaext-debug
-make -f Makefile -j8 && NO_INTERACTION=1 make -f Makefile test
+make -f Makefile -j8 && NO_INTERACTION=1 make -f Makefile.dev test PHP_EXECUTABLE="$DEBUG_PREFIX/bin/php"
 ```
 
 A leaking test then prints, into its own `.diff`:
@@ -262,7 +262,9 @@ zend_string.h(167) : Freeing 0x... (32 bytes), script=...
 === Total 3 memory leaks detected ===
 ```
 
-`--disable-all --enable-cli` is the same recipe `ci.yml`'s sanitizer legs use. On macOS,
+`make -f Makefile.dev test` keeps the per-test timeout and the CPU ceiling that `make test` sets;
+`PHP_EXECUTABLE=` points it at the debug PHP, and it builds nothing new because the tree is
+already configured. `--disable-all --enable-cli` is the same recipe `ci.yml`'s sanitizer legs use. On macOS,
 `buildconf` needs bison 3.0+; Homebrew's is keg-only, so prepend
 `/opt/homebrew/opt/bison/bin` and `/opt/homebrew/opt/re2c/bin` to `PATH`.
 

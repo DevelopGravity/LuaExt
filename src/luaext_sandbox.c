@@ -414,10 +414,13 @@ static void luaext_sandbox_close_with(luaext_sandbox *sandbox, luaext_close_asid
 		 * in_lua counts entries into the interpreter and is decremented by the
 		 * bracket that incremented it -- so reaching here with it above zero means
 		 * that bracket never ran, which means something longjmp'd straight over it.
-		 * PHP does exactly that: a fatal error, PHP's own memory_limit, and
-		 * max_execution_time all zend_bailout, and a bailout runs no C cleanup, so
-		 * it leaves the Lua VM frames on the C stack and this sandbox's bookkeeping
-		 * describing a call that is still notionally in progress.
+		 * PHP does exactly that: a fatal error (E_USER_ERROR, say) and
+		 * max_execution_time zend_bailout, and a bailout runs no C cleanup, so it
+		 * leaves the Lua VM frames on the C stack and this sandbox's bookkeeping
+		 * describing a call that is still notionally in progress. (PHP's own
+		 * memory_limit is not one in PHP 8.5 and 8.6: it is a delayed error that
+		 * unwinds like exit() -- zend_handle_delayed_oom() -- and only the hard
+		 * limit past it is a bailout.)
 		 *
 		 * lua_close() on such a state walks a CallInfo chain whose C frames are gone
 		 * and runs every pending __gc finaliser -- which is untrusted Lua -- against
@@ -426,7 +429,7 @@ static void luaext_sandbox_close_with(luaext_sandbox *sandbox, luaext_close_asid
 		 *
 		 * So the heap is deliberately leaked, for exactly the reason the panic path
 		 * above leaks it: it is malloc'd rather than emalloc'd, so PHP's allocator
-		 * will not reclaim it, and the process pays for the life of the request.
+		 * will not reclaim it, and the process pays for the rest of its life.
 		 * (Under luaext.use_zend_mm the blocks are request memory and the arena
 		 * reclaims them at shutdown -- the abandonment is the same, only the
 		 * bill's lifetime differs.) That is the price of a condition that should
@@ -1690,8 +1693,8 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, compileBinary)
  * The eval() compile cache
  *
  * eval() parses its source on every call and throws the chunk away, which costs
- * an order of magnitude on a chunk of any size (10.2x on 3.8 KB; see
- * docs/performance.md). When the host opts in, the compiled main chunk is kept
+ * a measurable share of the call on a chunk of any size (the measurements are
+ * in docs/performance.md). When the host opts in, the compiled main chunk is kept
  * in a registry table and reused.
  *
  * WHAT THIS DOES NOT HELP: a sandbox built per request, evaluated once, and
@@ -2025,14 +2028,6 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, setGlobal)
 		RETURN_THROWS();
 	}
 }
-
-/* -------------------------------------------------------------------------
- * Pending methods
- *
- * Each of these is a placeholder for a subsystem that is not implemented in
- * this build. Each reports a closed sandbox first, and otherwise refuses
- * plainly.
- * ---------------------------------------------------------------------- */
 
 ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, wrapCallable)
 {

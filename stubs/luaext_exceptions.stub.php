@@ -272,8 +272,8 @@ class CpuLimitError extends FatalError
 }
 
 /**
- * The script exceeded its wall-clock deadline, including time spent waiting on
- * host callbacks.
+ * The script exceeded its wall-clock deadline. Time spent waiting on host
+ * callbacks counts only with Limits::$billHostTime.
  */
 class WallClockLimitError extends FatalError
 {
@@ -298,7 +298,7 @@ class CoroutineLimitError extends FatalError
  * The script used a feature its sandbox was not granted.
  *
  * Raised at the moment of access: touching a withheld library's global
- * (coroutine, utf8, require) or calling a gated member of a library that is
+ * (coroutine, utf8, package, debug, require) or calling a gated member of a library that is
  * always present (os.getenv, io.open, string.dump, load, warn, the gated
  * debug functions). Fatal on purpose — the message names the capability, and
  * a script is expected to be written for the capabilities its host grants

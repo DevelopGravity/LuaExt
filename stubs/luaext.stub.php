@@ -81,15 +81,15 @@ enum LimitSupport
  * How Sandbox::dump() seals bytecode, and what compileBinary() will accept.
  *
  * Lua's binary loader validates a chunk's header and little else, and the
- * checked fraction shrinks as blobs grow -- on a 297 KB chunk only 17% of
- * single-byte corruptions were refused and 82% loaded and ran. Sealing is how a
- * blob is vouched for before the loader sees it.
+ * checked fraction shrinks as blobs grow: most single-byte corruptions of a
+ * large chunk load and run. Sealing is how a blob is vouched for before the
+ * loader sees it.
  */
 enum SealMode
 {
     /**
      * xxh128, unkeyed. Tamper-EVIDENT: 128 bits catch corruption essentially
-     * always, at ~12 GB/s -- 25us on a 297 KB blob against 1219us for HMAC.
+     * always, and it is far cheaper than HMAC.
      *
      * Stops nobody deliberate, because anyone can recompute it. Right when the
      * bytecode never leaves the process that made it, which is the only place
@@ -102,7 +102,7 @@ enum SealMode
      *
      * Adds what a checksum cannot: a blob sealed under one key will not load
      * under another, so a bytecode store shared between processes fails CLOSED
-     * rather than silently working. Costs roughly 48x the checksum.
+     * rather than silently working. Costs more than the checksum.
      *
      * Still authenticates ORIGIN, not safety, and does not survive host
      * compromise -- an attacker who can read process memory has the key.
@@ -314,10 +314,11 @@ final readonly class Capabilities
     /**
      * A permissive preset for code you wrote yourself.
      *
-     * Enables runtime compilation, require(), the VFS, debug introspection, GC
-     * control and warn(). Deliberately leaves bytecode loading, debug mutation
-     * and debug hooks off: each voids a guarantee the sandbox otherwise makes,
-     * so they must be requested one at a time.
+     * Enables runtime compilation, bytecode dumping (dumpBytecode), require(),
+     * the VFS (read only), debug introspection, GC control and warn().
+     * Deliberately leaves bytecode loading, VFS writes, debug mutation and debug
+     * hooks off: each voids a guarantee the sandbox otherwise makes, so they
+     * must be requested one at a time.
      */
     public static function trusted(): Capabilities {}
 
@@ -336,13 +337,16 @@ final readonly class Capabilities
  */
 final readonly class Limits
 {
-    /** Peak bytes the Lua heap plus host-side buffers may occupy. */
+    /** Bytes the Lua heap plus host-side buffers may occupy at once: a bound on the live total, not on a peak. */
     public ?int $memoryBytes;
 
     /** CPU seconds charged to the thread running the script. */
     public ?float $cpuSeconds;
 
-    /** Wall-clock seconds, covering time spent inside host callbacks. */
+    /**
+     * Wall-clock seconds. Time spent inside host callbacks counts only with
+     * $billHostTime: true.
+     */
     public ?float $wallClockSeconds;
 
     /** Bytes a script may print before $outputOverflow applies. */
@@ -380,7 +384,7 @@ final readonly class Limits
      */
     public int $maxSourceBytes;
 
-    /** Nesting depth when converting values between PHP and Lua. */
+    /** Nesting depth when converting values between PHP and Lua. Zero means the default, 64. */
     public int $maxConversionDepth;
 
     /**
@@ -570,7 +574,8 @@ final readonly class SandboxConfig
     public SealMode $sealMode;
 
     /**
-     * Key that seals and verifies bytecode, at least 16 bytes.
+     * Key that seals and verifies bytecode, at least 16 bytes. It needs
+     * SealMode::Authenticated and is refused at construction without it.
      *
      * With a key set, dump() returns a sealed blob and compileBinary() accepts
      * only sealed blobs it can verify -- an unsealed one is refused rather than
@@ -867,8 +872,8 @@ final class Sandbox
     /**
      * Compile and run a chunk, returning all of its results.
      *
-     * Recompiles on every call; use compile() once and reuse the LuaFunction in
-     * a hot path.
+     * Recompiles on every call unless SandboxConfig::$cacheCompiledChunks is on;
+     * otherwise use compile() once and reuse the LuaFunction in a hot path.
      *
      * @return list<mixed>
      * @throws Exception\SyntaxError|Exception\RuntimeError|Exception\FatalError
@@ -927,7 +932,7 @@ final class Sandbox
      * under strict_types=1 semantics with exact arity (no coercion, no
      * silently dropped surplus), and a mismatch is a catchable Lua error.
      * Enum-typed parameters are unsatisfiable from Lua — take the backing
-     * scalar and ::from() it. See docs/lua-api.md for the full map.
+     * scalar and ::from() it. See https://github.com/DevelopGravity/LuaExt/blob/main/docs/lua-api.md for the full map.
      *
      * @param array<string, callable> $functions Lua name => PHP callable
      * @throws Exception\ConfigurationError if the name is already claimed.
@@ -1035,6 +1040,9 @@ final class Sandbox
     /**
      * Abort the running script with a HostAbortError.
      *
+     * Called on a sandbox that is idle, it ends the next call into it, which
+     * then raises the HostAbortError; the call after that runs normally.
+     *
      * The only method safe to call from another thread.
      */
     public function interrupt(): void {}
@@ -1042,10 +1050,8 @@ final class Sandbox
     /**
      * Everything this sandbox has spent, as one snapshot.
      *
-     * The only way to read usage. There were once separate getMemoryUsage(),
-     * getCpuUsage() and four more like them, kept to make a LuaSandbox rename
-     * mechanical; each returned one field of this object, and together they made
-     * the surface larger than the thing it described.
+     * The only way to read usage: memory, CPU and wall-clock time, output,
+     * coroutines, modules, VFS and host-call figures, all in one object.
      */
     public function stats(): SandboxStats {}
 

@@ -84,8 +84,20 @@ printf '\n%-22s %9s %9s %7s %9s %7s\n' \
 printf '%-22s %9s %9s %7s %9s %7s\n' \
 	"----------------------" "---------" "---------" "-------" "---------" "-------"
 
-join -t$'\t' "$work/stock.tsv" "$work/luaext.tsv" |
-	join -t$'\t' - "$work/hooked.tsv" |
+# join(1) needs both inputs sorted on the join field, in the collation it runs
+# under: with an unsorted side it drops or refuses lines. Sorting under
+# LC_ALL=C on both sides makes the join well defined; the rows are then put
+# back in the order the benchmarks ran in (stock.tsv's order).
+sorted_by_name() {
+	LC_ALL=C sort -t$'\t' -k1,1 "$1"
+}
+
+LC_ALL=C join -t$'\t' <(sorted_by_name "$work/stock.tsv") <(sorted_by_name "$work/luaext.tsv") |
+	LC_ALL=C join -t$'\t' - <(sorted_by_name "$work/hooked.tsv") |
+	awk -F'\t' -v OFS='\t' 'NR == FNR { position[$1] = FNR; next } { print position[$1], $0 }' \
+		"$work/stock.tsv" - |
+	sort -t$'\t' -n -k1,1 |
+	cut -f2- |
 	awk -F'\t' '
 		{
 			stock = $2 + 0; ours = $3 + 0; hooked = $4 + 0

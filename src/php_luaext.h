@@ -119,20 +119,22 @@ ZEND_BEGIN_MODULE_GLOBALS(luaext)
 luaext_sandbox *live_sandboxes;
 zend_long live_count;
 
-/* Instruction interval for the always-armed interrupt hook; 0 disables it. */
+/* Instruction interval for the fallback count hook, armed only when the
+ * watchdog thread could not be started; 0 disables it. */
 zend_long hook_count;
 
 /* Floor on watchdog wake-ups, bounding worst-case limit overshoot. */
 zend_long watchdog_resolution_us;
 
 /*
- * Whether UNSEALED binary chunks may be loaded at all -- by compileBinary()
- * or by a script's own load(..., "b").
+ * Whether UNSEALED binary chunks may be loaded at all -- by compileBinary(),
+ * by a script's own load(..., "b"), or as a module a ModuleResolver returns.
  *
  * Off by default. Lua's loader does not validate the instruction stream, so a
- * blob nothing can vouch for is a crash or worse; sealed blobs carry an HMAC
- * and are always allowed. PHP_INI_SYSTEM because a gate ini_set() could open
- * from userland would not be a gate.
+ * blob nothing can vouch for is a crash or worse; sealed blobs carry a seal
+ * (an unkeyed checksum by default, an HMAC under SealMode::Authenticated) and
+ * are always allowed when it verifies. PHP_INI_SYSTEM because a gate
+ * ini_set() could open from userland would not be a gate.
  */
 bool allow_raw_bytecode;
 

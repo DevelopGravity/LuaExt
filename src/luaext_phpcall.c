@@ -1268,15 +1268,22 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 *
 		 * Nor is there anything else to recover. The watchdog slot is released
 		 * by luaext_timers_detach() during close, which runs before that guard.
-		 * A poisoned-sandbox flag would have nothing to protect: a bailout ends
-		 * the request, so there is no later call to refuse.
+		 * A poisoned-sandbox flag would have nothing to protect. A shutdown
+		 * function can still call into the sandbox after a bailout, and that
+		 * call is safe without one: it opens its own protected call above the
+		 * abandoned frames and never returns into them (the PHP stack that held
+		 * them is gone), and close() leaves the state unclosed while in_lua is
+		 * above zero, so nothing ever walks the abandoned frames.
 		 *
 		 * Checked under a debug PHP with assertions on, across six bailout
-		 * shapes -- PHP's memory_limit and max_execution_time, each with an
+		 * shapes -- E_USER_ERROR and max_execution_time, each with an
 		 * open VFS handle, a suspended
 		 * coroutine, a nested Lua->PHP->Lua chain, and pending finalisers. All
 		 * end the request cleanly. exit() is a separate mechanism entirely and
-		 * is handled in luaext_error.c; it is not a bailout at all.
+		 * is handled in luaext_error.c; it is not a bailout at all. PHP's
+		 * memory_limit is not a bailout either in PHP 8.5 and 8.6: it is a
+		 * delayed error that unwinds like exit() (zend_handle_delayed_oom()),
+		 * and only the hard limit past it is one.
 		 */
 		luaext_timers_php_returned(sandbox);
 	}

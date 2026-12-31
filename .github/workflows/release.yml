@@ -7,9 +7,13 @@ name: Release
 # from that tag, and the draft release is created here only once the smoke
 # tests have passed:
 #
-#   1. Bump PHP_LUAEXT_VERSION in src/php_luaext.h and merge it.
-#   2. Tag that commit with the plain-semver version (no "v" prefix) and push:
-#        git tag 1.2.0 && git push origin 1.2.0
+#   1. Cut the release branch with `git flow release start <version>` and bump
+#      PHP_LUAEXT_VERSION in src/php_luaext.h there (RELEASE.md has the list).
+#   2. `git flow release finish -m "<version>" <version>` merges it into main
+#      and tags that commit with the plain-semver version (no "v" prefix). Push
+#      main and develop, and the tag once CI is green on main:
+#        git push origin main develop
+#        git push origin <version>
 #   3. This workflow builds the Windows DLLs at the tag, smoke-tests a source
 #      install on Linux/macOS and the DLLs on Windows, then creates a draft
 #      release carrying those assets.
