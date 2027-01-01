@@ -149,7 +149,7 @@ LuaExt is a separate extension and not a contribution to LuaSandbox because the 
 What that bought:
 
 1. **Limits that are enforced on every platform, or say they aren't.** `LuaSandbox`'s `setCPULimit()` is built on Linux-only POSIX timers; on macOS and Windows it compiles to a stub, so the call succeeds and the limit is never enforced. LuaExt enforces CPU and wall-clock budgets on all three platforms, and `Sandbox::features()` reports the real per-platform enforcement level and clock resolution, so a host is never silently unprotected. See [platform support](docs/platform-support.md).
-2. **A current Lua, vendored and patched in-tree.** `LuaSandbox` targets Lua 5.1. LuaExt vendors and patches **Lua 5.5.1** and never uses the system `liblua`. The sandboxing checks live in the interpreter's hot loops, which is why they cost [0% to +5.5% rather than +80%](docs/performance.md).
+2. **A current Lua, vendored and patched in-tree.** `LuaSandbox` targets Lua 5.1. LuaExt vendors and patches **Lua 5.5.1** and never uses the system `liblua`. The sandboxing checks live in the interpreter's hot loops, which is why they cost [0% to +5.4% rather than +80%](docs/performance.md).
 3. **Coroutines and a filesystem.** `LuaSandbox` removed coroutines because its timeout hook could not span them. LuaExt exposes them by default, capped and strictly call-scoped; the interrupt follows whichever coroutine is running. It also adds a host-implemented virtual filesystem: every path is canonicalised and every quota enforced before a backend is called.
 
 This is a from-scratch rewrite, not a fork, and there is no compatibility shim. See [migrating from LuaSandbox](docs/migrating-from-luasandbox.md).
