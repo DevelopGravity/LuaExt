@@ -30,7 +30,7 @@ $source .= 'return constants';
 
 $sandbox = new Sandbox(new SandboxConfig(
 	capabilities: (new Capabilities())->with(dumpBytecode: true),
-	limits: new Limits(memoryBytes: 4194304),
+	limits: new Limits(memoryBytes: 4194304, cpuSeconds: 30.0, wallClockSeconds: 30.0),
 ));
 
 $function = $sandbox->compile($source, '@many-constants.lua');

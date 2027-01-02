@@ -84,4 +84,7 @@ typedef struct {
  */
 int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *target);
 
+/* The __gc of a callable's storage, exposed for luaext_finalizer_is_host_only() to compare by address. */
+int luaext_phpcall_release(lua_State *L);
+
 #endif /* LUAEXT_PHPCALL_H */

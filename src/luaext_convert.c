@@ -36,6 +36,7 @@
 #include "luaext_convert.h"
 
 #include "luaext_alloc.h"
+#include "luaext_cstack.h"
 #include "luaext_error.h"
 #include "luaext_proxy.h"
 #include "luaext_timers.h"
@@ -265,22 +266,44 @@ static void luaext_convert_sink_key(luaext_convert_sink *sink, const luaext_conv
 	}
 }
 
-/* The subscript chain from the root down to `step`, outermost key first. */
+/*
+ * The shortest key renders as three bytes ("[0]"), so no more than this many of the
+ * outermost levels can show in a buffer of LUAEXT_CONVERT_PATH_MAX bytes.
+ */
+#define LUAEXT_CONVERT_PATH_LEVELS ((LUAEXT_CONVERT_PATH_MAX + 2) / 3)
+
+/*
+ * The subscript chain from the root down to `step`, outermost key first. The chain
+ * is only linked towards the root, and a message is built where the stack may be
+ * nearly used up, so it is walked once without recursion, keeping in a fixed array
+ * the outermost levels that can fit the buffer (a ring: the last ones met on the way
+ * up), and written from the outermost down. What does not fit is cut off at the end,
+ * as the sink always cut it.
+ */
 static void luaext_convert_sink_path(luaext_convert_sink *sink, const luaext_convert_step *step)
 {
-	if (step == NULL) {
-		return;
+	const luaext_convert_step *outermost[LUAEXT_CONVERT_PATH_LEVELS];
+	size_t seen = 0;
+	size_t shown;
+	size_t index;
+
+	for (; step != NULL; step = step->parent) {
+		if (step->has_key) {
+			outermost[seen % LUAEXT_CONVERT_PATH_LEVELS] = step;
+			seen++;
+		}
 	}
 
-	luaext_convert_sink_path(sink, step->parent);
+	shown = seen < LUAEXT_CONVERT_PATH_LEVELS ? seen : LUAEXT_CONVERT_PATH_LEVELS;
 
-	if (!step->has_key) {
-		return;
+	for (index = 0; index < shown; index++) {
+		const luaext_convert_step *level =
+			outermost[(seen - 1 - index) % LUAEXT_CONVERT_PATH_LEVELS];
+
+		luaext_convert_sink_text(sink, "[");
+		luaext_convert_sink_key(sink, level);
+		luaext_convert_sink_text(sink, "]");
 	}
-
-	luaext_convert_sink_text(sink, "[");
-	luaext_convert_sink_key(sink, step);
-	luaext_convert_sink_text(sink, "]");
 }
 
 static void luaext_convert_render_path(const char *root, const luaext_convert_step *step,
@@ -291,6 +314,19 @@ static void luaext_convert_render_path(const char *root, const luaext_convert_st
 	luaext_convert_sink_init(&sink, buffer, size);
 	luaext_convert_sink_text(&sink, root);
 	luaext_convert_sink_path(&sink, step);
+}
+
+/*
+ * Whether a script is running above a conversion that has nothing else to say so: a
+ * host callback is open somewhere on this thread, in this sandbox or another. A
+ * conversion refused for want of C stack answers a running script with the catchable
+ * "C stack overflow" Lua error, which its pcall can handle, as it handles the same
+ * error from a call; a host that called in with nothing running gets the
+ * ConversionError the entry points document.
+ */
+bool luaext_convert_script_open(void)
+{
+	return LUAEXT_G(host_callbacks_open) > 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -306,6 +342,9 @@ typedef struct {
 	int base_top;
 
 	uint32_t max_depth;
+
+	/* A script is running above this conversion (see luaext_convert_script_open). */
+	bool under_script;
 } luaext_convert_push_ctx;
 
 static void luaext_convert_push_value(luaext_convert_push_ctx *ctx, zval *value,
@@ -364,6 +403,20 @@ static void luaext_convert_push_array(luaext_convert_push_ctx *ctx, zend_array *
 		snprintf(detail, sizeof(detail),
 				 "Cannot convert a PHP array nested deeper than %u levels to Lua", ctx->max_depth);
 		luaext_convert_push_fail(ctx, step, detail);
+	}
+
+	/* Each level is a C frame; the depth cap alone does not say how many fit. */
+	if (luaext_c_stack_is_low()) {
+		if (ctx->under_script || luaext_convert_script_open()) {
+			/* The script chose how deep it is: the error is the one a call gets, and
+			 * catchable. The stack is rewound as for any refusal. */
+			lua_settop(ctx->L, ctx->base_top);
+			luaext_error_raise(ctx->L, LUAEXT_ERR_RUNTIME, false, "C stack overflow");
+		}
+
+		luaext_convert_push_fail(ctx, step,
+								 "Cannot convert a PHP array to Lua: too little C stack is left "
+								 "at this depth");
 	}
 
 	/*
@@ -582,7 +635,8 @@ static void luaext_convert_push_value(luaext_convert_push_ctx *ctx, zval *value,
 	}
 }
 
-void luaext_convert_push_zval(luaext_sandbox *sandbox, lua_State *L, zval *value)
+static void luaext_convert_push_zval_with(luaext_sandbox *sandbox, lua_State *L, zval *value,
+										  bool under_script)
 {
 	luaext_convert_push_ctx ctx;
 	luaext_convert_step root;
@@ -591,10 +645,21 @@ void luaext_convert_push_zval(luaext_sandbox *sandbox, lua_State *L, zval *value
 	ctx.L = L;
 	ctx.base_top = lua_gettop(L);
 	ctx.max_depth = luaext_convert_depth_limit(sandbox);
+	ctx.under_script = under_script;
 
 	luaext_convert_step_root(&root);
 
 	luaext_convert_push_value(&ctx, value, &root, 0);
+}
+
+void luaext_convert_push_zval(luaext_sandbox *sandbox, lua_State *L, zval *value)
+{
+	luaext_convert_push_zval_with(sandbox, L, value, false);
+}
+
+void luaext_convert_push_zval_for_script(luaext_sandbox *sandbox, lua_State *L, zval *value)
+{
+	luaext_convert_push_zval_with(sandbox, L, value, true);
 }
 
 /* -------------------------------------------------------------------------
@@ -645,6 +710,9 @@ typedef struct {
 	 * conversion rather than per table, so a wide tree of small tables is bounded
 	 * the same way one large table is. */
 	uint32_t elements;
+
+	/* A script is running above this conversion (see luaext_convert_script_open). */
+	bool under_script;
 } luaext_convert_to_ctx;
 
 static bool luaext_convert_value(luaext_convert_to_ctx *ctx, int index, luaext_convert_step *step,
@@ -1155,6 +1223,21 @@ static bool luaext_convert_table(luaext_convert_to_ctx *ctx, int index, luaext_c
 		return luaext_convert_to_fail(ctx, step, detail);
 	}
 
+	/* Each level is a C frame; the depth cap alone does not say how many fit. */
+	if (luaext_c_stack_is_low()) {
+		if (ctx->under_script || luaext_convert_script_open()) {
+			/* The script chose how deep it is: a catchable RuntimeError, which the
+			 * trampoline raises into it as the error a call gets. Nothing is latched. */
+			zend_throw_exception(luaext_ce_runtime_error, "C stack overflow", 0);
+
+			return false;
+		}
+
+		return luaext_convert_to_fail(
+			ctx, step,
+			"Cannot convert a Lua table to PHP: too little C stack is left at this depth");
+	}
+
 	/* Ancestors only, for the same reason as the other direction: a table
 	 * reachable twice is a shared subtree, not a cycle. */
 	for (ancestor = step->parent; ancestor != NULL; ancestor = ancestor->parent) {
@@ -1413,7 +1496,7 @@ static bool luaext_convert_value(luaext_convert_to_ctx *ctx, int index, luaext_c
 }
 
 static bool luaext_convert_to_zval_inner(luaext_sandbox *sandbox, lua_State *L, int index,
-										 zval *out, bool bill, size_t *billed)
+										 zval *out, bool bill, size_t *billed, bool under_script)
 {
 	/* Zeroed rather than assigned field by field: `bill` and `produced` decide
 	 * whether the memory limit is charged, so a field left out is not a missing
@@ -1429,6 +1512,7 @@ static bool luaext_convert_to_zval_inner(luaext_sandbox *sandbox, lua_State *L, 
 	ctx.bill = bill;
 	ctx.produced = 0;
 	ctx.elements = 0;
+	ctx.under_script = under_script;
 
 	luaext_convert_step_root(&root);
 
@@ -1458,7 +1542,8 @@ bool luaext_convert_to_zval(luaext_sandbox *sandbox, lua_State *L, int index, zv
 
 	/* Billed for the walk only; see luaext_convert_to_ctx::bill. A NULL sandbox
 	 * has nothing to charge. */
-	converted = luaext_convert_to_zval_inner(sandbox, L, index, out, sandbox != NULL, &produced);
+	converted =
+		luaext_convert_to_zval_inner(sandbox, L, index, out, sandbox != NULL, &produced, false);
 
 	if (sandbox != NULL) {
 		luaext_alloc_discharge(sandbox, produced);
@@ -1470,7 +1555,7 @@ bool luaext_convert_to_zval(luaext_sandbox *sandbox, lua_State *L, int index, zv
 bool luaext_convert_to_zval_billed(luaext_sandbox *sandbox, lua_State *L, int index, zval *out,
 								   size_t *billed)
 {
-	return luaext_convert_to_zval_inner(sandbox, L, index, out, true, billed);
+	return luaext_convert_to_zval_inner(sandbox, L, index, out, true, billed, true);
 }
 
 bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int first, int count,
@@ -1556,9 +1641,11 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
 	luaext_convert_settle(&ctx);
 
 	if (!converted) {
-		luaext_host_frame_enter(sandbox);
+		luaext_host_crossing crossing;
+
+		luaext_host_frame_enter(sandbox, &crossing);
 		zval_ptr_dtor(out);
-		luaext_host_frame_leave(sandbox);
+		luaext_host_frame_leave(sandbox, &crossing);
 		array_init(out);
 	}
 
@@ -1591,16 +1678,29 @@ bool luaext_convert_stack_to_array(luaext_sandbox *sandbox, lua_State *L, int fi
  * which runs this finaliser — so the freelist cannot outlive the state it
  * describes and needs no cooperation from the sandbox lifecycle.
  */
+#define LUAEXT_REF_OWNER_MAGIC 0x4C58526Fu /* "LXRo" */
+
 typedef struct {
+	uint32_t magic; /* LUAEXT_REF_OWNER_MAGIC, no script can write it */
 	luaext_sandbox *sandbox;
+	uintptr_t sandbox_inverse; /* ~sandbox: a second word that must agree with the first */
 } luaext_ref_owner;
+
+_Static_assert(
+	offsetof(luaext_ref_owner, magic) == 0,
+	"the magic is the first field, so the box types that share a size are told apart by it");
 
 static int luaext_convert_refs_release_owner(lua_State *L)
 {
 	luaext_ref_owner *owner = (luaext_ref_owner *)lua_touserdata(L, 1);
 
+	/* Under debugMutate a script can hand this finaliser any userdata: size,
+	 * then the struct's own magic, then the sandbox it names must be this
+	 * state's, before a pointer is followed. */
 	if (owner == NULL || lua_type(L, 1) != LUA_TUSERDATA ||
-		lua_rawlen(L, 1) != sizeof(luaext_ref_owner) || owner->sandbox == NULL) {
+		lua_rawlen(L, 1) != sizeof(luaext_ref_owner) || owner->magic != LUAEXT_REF_OWNER_MAGIC ||
+		owner->sandbox == NULL || owner->sandbox != LUAEXT_SB(L) ||
+		owner->sandbox_inverse != ~(uintptr_t)owner->sandbox) {
 		return 0;
 	}
 
@@ -1640,7 +1740,9 @@ static bool luaext_convert_refs_table(luaext_sandbox *sandbox, lua_State *L, boo
 	{
 		luaext_ref_owner *owner = (luaext_ref_owner *)lua_newuserdatauv(L, sizeof(*owner), 0);
 
+		owner->magic = LUAEXT_REF_OWNER_MAGIC;
 		owner->sandbox = sandbox;
+		owner->sandbox_inverse = ~(uintptr_t)sandbox;
 
 		lua_createtable(L, 0, 2);
 		lua_pushcfunction(L, luaext_convert_refs_release_owner);
@@ -1756,13 +1858,14 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 	lua_pushinteger(L, (lua_Integer)ref);
 	lua_pushlightuserdata(L, &ref);
 
+	luaext_fatal_scope ref_scope;
+
+	luaext_fatal_scope_enter(sandbox, &ref_scope);
 	const void *armed = luaext_internal_arm(sandbox, &ref);
 	int status = luaext_pcall_internal(sandbox, L, 3, 0);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
-		const char *message = lua_tostring(L, -1);
-
 		/* Nothing was written, so the slot goes straight back rather than being
 		 * stranded between the counter and the freelist. */
 		(void)luaext_convert_freelist_push(sandbox, ref);
@@ -1772,18 +1875,37 @@ int luaext_convert_ref_create(luaext_sandbox *sandbox, lua_State *L, int index)
 			zend_throw_exception(luaext_ce_memory_limit_error,
 								 "Cannot reference a Lua value: not enough memory", 0);
 			lua_pop(L, 1);
+			luaext_fatal_scope_leave(sandbox, &ref_scope);
 
 			return -1;
 		}
 
-		zend_throw_exception_ex(luaext_ce_conversion_error, 0, "Cannot reference a Lua value: %s",
-								message != NULL ? message : "the interpreter refused the store");
-		lua_pop(L, 1);
+		/* Not a refused allocation: too little C stack, or a latched breach, and each keeps its
+		 * own class. */
+		(void)luaext_error_throw_unless_memory(sandbox, L, status, "Cannot reference a Lua value");
+		luaext_fatal_scope_leave(sandbox, &ref_scope);
 
 		return -1;
 	}
 
+	luaext_fatal_scope_leave(sandbox, &ref_scope);
+
 	return ref;
+}
+
+void luaext_convert_refs_shutdown(luaext_sandbox *sandbox)
+{
+	/* The freelist belongs to the sandbox. The refs table's owner userdata frees
+	 * it too, when its finaliser runs, but a release that arrives after that (or
+	 * after a script ran the finaliser by hand) grows it again, and a stripped
+	 * finaliser never frees it: close is the one place that always does. */
+	if (sandbox->ref_freelist != NULL) {
+		pefree(sandbox->ref_freelist, 1);
+		sandbox->ref_freelist = NULL;
+	}
+
+	sandbox->ref_freelist_len = 0;
+	sandbox->ref_freelist_cap = 0;
 }
 
 void luaext_convert_ref_push(luaext_sandbox *sandbox, lua_State *L, int ref)

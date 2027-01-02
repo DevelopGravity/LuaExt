@@ -1,0 +1,56 @@
+Subject: the debug library's hook table is used only when it is a table
+
+The hook table sits in the registry under "_HOOKKEY", which a script with the
+debug library can overwrite with any value. 'hookf', which runs on every hook
+event, and 'db_gethook' passed whatever they found to 'lua_rawget', which casts
+its argument to a table. Both now read the slot raw (a metatable on the registry
+cannot supply the value) and treat anything but a table as "no hook function":
+'hookf' returns without calling anything and 'db_gethook' answers fail for the
+function. 'db_sethook' already goes through 'luaL_getsubtable', which replaces a
+non-table by a new one.
+
+Guarded by LUAEXT_LUA_HOOKS, so a build without it is byte-identical to stock
+upstream Lua.
+
+--- a/src/ldblib.c	2026-12-26 12:00:00
++++ b/src/ldblib.c	2026-12-26 12:00:00
+@@ -326,7 +326,19 @@
+ static void hookf (lua_State *L, lua_Debug *ar) {
+   static const char *const hooknames[] =
+     {"call", "return", "line", "count", "tail call"};
++#if LUAEXT_LUA_HOOKS
++  /* The hook table is a registry value a script with the debug library can
++  ** replace, and 'lua_rawget' casts the table it is given: read the slot raw
++  ** (a metatable on the registry cannot supply it) and use it only if it is a
++  ** table. Anything else means there is no hook function. */
++  lua_pushstring(L, HOOKKEY);
++  if (lua_rawget(L, LUA_REGISTRYINDEX) != LUA_TTABLE) {
++    lua_pop(L, 1);
++    return;
++  }
++#else
+   lua_getfield(L, LUA_REGISTRYINDEX, HOOKKEY);
++#endif
+   lua_pushthread(L);
+   if (lua_rawget(L, -2) == LUA_TFUNCTION) {  /* is there a hook function? */
+     lua_pushstring(L, hooknames[(int)ar->event]);  /* push event name */
+@@ -408,7 +420,19 @@
+   else if (hook != hookf)  /* external hook? */
+     lua_pushliteral(L, "external hook");
+   else {  /* hook table must exist */
++#if LUAEXT_LUA_HOOKS
++    /* as in 'hookf': a slot that no longer holds a table has no hook */
++    lua_pushstring(L, HOOKKEY);
++    if (lua_rawget(L, LUA_REGISTRYINDEX) != LUA_TTABLE) {
++      lua_pop(L, 1);
++      luaL_pushfail(L);
++      lua_pushstring(L, unmakemask(mask, buff));
++      lua_pushinteger(L, lua_gethookcount(L1));
++      return 3;
++    }
++#else
+     lua_getfield(L, LUA_REGISTRYINDEX, HOOKKEY);
++#endif
+     checkstack(L, L1, 1);
+     lua_pushthread(L1); lua_xmove(L1, L, 1);
+     lua_rawget(L, -2);   /* 1st result = hooktable[L1] */

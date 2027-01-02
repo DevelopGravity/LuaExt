@@ -168,20 +168,8 @@ typedef struct {
 	 */
 	uint32_t magic;
 
-	zend_string *path; /* canonical, owned */
-
-	/*
-	 * Whole-file contents for a buffered handle, NULL for a ranged one. Owned.
-	 */
-	zend_string *buffer;
-
-	/*
-	 * What this handle actually charged against vfs_buffered_bytes and the
-	 * memory ledger -- tracked separately from the buffer's length because a
-	 * refused charge raises with the buffer already attached, and a release
-	 * that refunded the length would hand back bytes never taken.
-	 */
-	size_t buffer_charged;
+	/* The path and the buffer, with their charge: owned by the sandbox's ledger. */
+	luaext_vfs_resources *res;
 
 	uint64_t offset; /* read/write position */
 
@@ -209,6 +197,10 @@ typedef struct {
 	 * still set gives the slot back. */
 	bool slot_charged;
 } luaext_vfs_handle;
+
+_Static_assert(
+	offsetof(luaext_vfs_handle, magic) == 0,
+	"the magic is the first field, so the box types that share a size are told apart by it");
 
 /*
  * The identity gates, mirroring luaext_proxy_test(): NULL unless the value at
@@ -377,9 +369,13 @@ void luaext_vfs_anchor_adopt_pair(lua_State *L, luaext_sandbox *sandbox, zend_st
  * Called by the write path when a buffered handle grows. Raises a fatal Lua
  * error and returns false when the budget is spent -- fatal because a script
  * able to catch it would keep writing.
+ *
+ * `block_bytes` is the size of the ZendMM block the caller is about to
+ * allocate for the grown buffer, or zero when the bytes already exist. It is
+ * checked against PHP's memory_limit before anything is charged.
  */
 bool luaext_vfs_charge_buffer_public(lua_State *L, luaext_sandbox *sandbox,
-									 luaext_vfs_handle *handle, size_t bytes);
+									 luaext_vfs_handle *handle, size_t bytes, size_t block_bytes);
 
 /*
  * Release what a handle owns, WITHOUT calling the backend.
@@ -446,10 +442,29 @@ int luaext_vfs_failed(lua_State *L);
  * Close every handle still open, at the end of the outermost call.
  *
  * Runs at the same point as the coroutine sweep and for the same reason: a file
- * left open is state that must not outlive the call that made it. Errors are
- * swallowed here -- the call is already returning, and a backend that refuses a
- * flush at teardown cannot be reported to a script that has stopped running.
+ * left open is state that must not outlive the call that made it. Every handle is
+ * tried, each with nothing pending, so one failure never skips the next file's
+ * write.
+ *
+ * What a failed flush costs the call:
+ *   - a VfsError or another RuntimeError of this extension (what a script could
+ *     catch, whoever threw it) is dropped: no script is left to hear it;
+ *   - an exit (exit(), or a destroyed Fiber) stays pending and wins; the handles
+ *     not yet flushed are released without a backend call, and anything the sweep
+ *     had kept is queued and released once at a later drain (luaext_exception_meet);
+ *   - any other exception, a LogicException from a backend that lost its database,
+ *     a fatal one a destructor threw, is the flush failing in a way the host must
+ *     hear. The FIRST one is returned: the caller owns that reference and decides
+ *     what the call ends with. A later one is chained to the end of its chain, and
+ *     no destructor runs between two backend calls.
+ *
+ * `*held_opline` receives what luaext_exception_put_back() needs with the
+ * returned exception (NULL when none is returned). With an exit pending nothing is
+ * returned. Never throws by itself: the engine's pending exception is what the
+ * caller found, or an exit.
+ *
+ * Ownership: the returned exception (NULL for none) is the caller's one reference.
  */
-void luaext_vfs_sweep(luaext_sandbox *sandbox);
+zend_object *luaext_vfs_sweep(luaext_sandbox *sandbox, const zend_op **held_opline);
 
 #endif /* LUAEXT_VFS_H */

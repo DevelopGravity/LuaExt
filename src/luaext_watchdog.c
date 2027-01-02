@@ -420,40 +420,62 @@ static void luaext_watch_heap_pop(luaext_watch_entry *out)
  * ---------------------------------------------------------------------- */
 
 /*
- * What this slot has spent, right now.
+ * What this slot had spent at the reading `now`. Reads no clock itself.
  *
- * The CPU clock is read INSIDE the lock rather than snapshotted and read later:
- * luaext_watchdog_release() closes the handle under this same lock, so a
- * snapshot taken outside it is a handle that may already have been closed.
+ * A thread other than the owner takes its reading under the lock:
+ * luaext_watchdog_release() closes the clock handle under this same lock, so
+ * outside it the handle may already have been closed.
  *
  * A CPU clock that cannot be read is reported as spent, not as zero. The only
  * realistic cause is that the owning thread has exited, and a sandbox whose
  * thread is gone must not look like one using no CPU at all.
  */
-static void luaext_watch_sample(luaext_watch_slot *slot, uint64_t *cpu, uint64_t *wall,
-								bool *cpu_lost)
+static void luaext_watch_sample(luaext_watch_slot *slot, const luaext_watch_reading *now,
+								uint64_t *cpu, uint64_t *wall, bool *cpu_lost)
 {
 	*cpu = slot->cpu_used;
 	*wall = slot->wall_used;
 	*cpu_lost = false;
 
 	if ((slot->open & LUAEXT_WATCH_CPU) != 0 && slot->clock_ok) {
-		uint64_t now = 0;
-
-		if (!luaext_clock_read(&slot->clock, &now)) {
+		if (!now->cpu_ok) {
 			*cpu_lost = true;
-		} else if (now > slot->cpu_base) {
-			*cpu += now - slot->cpu_base;
+		} else if (now->cpu_ns > slot->cpu_base) {
+			*cpu += now->cpu_ns - slot->cpu_base;
 		}
 	}
 
-	if ((slot->open & LUAEXT_WATCH_WALL) != 0) {
-		uint64_t now = luaext_clock_monotonic_ns();
-
-		if (now > slot->wall_base) {
-			*wall += now - slot->wall_base;
-		}
+	if ((slot->open & LUAEXT_WATCH_WALL) != 0 && now->wall_ns > slot->wall_base) {
+		*wall += now->wall_ns - slot->wall_base;
 	}
+}
+
+/*
+ * A reading taken under the slot lock, for an operation that was not handed one.
+ * The CPU clock is read only when `cpu` says a segment needs it: reading it is a
+ * system call, and a wall-only close or a slot with nothing open has no use for
+ * the answer. It is read inside the lock for the reason sample() gives:
+ * release() closes the handle under this lock.
+ */
+static void luaext_watch_take(const luaext_watch_slot *slot, luaext_watch_reading *reading,
+							  bool cpu)
+{
+	reading->cpu_ns = 0;
+	reading->cpu_ok = cpu && slot->clock_ok && luaext_clock_read(&slot->clock, &reading->cpu_ns);
+	reading->wall_ns = luaext_clock_monotonic_ns();
+}
+
+/* Whether the slot has a CPU segment open, which a sample would read the clock
+ * for. */
+static bool luaext_watch_cpu_open(const luaext_watch_slot *slot)
+{
+	return slot->clock_ok && (slot->open & LUAEXT_WATCH_CPU) != 0;
+}
+
+/* Whether evaluate() and deadline() have anything to look at. */
+static bool luaext_watch_live(const luaext_watch_slot *slot)
+{
+	return slot->armed && slot->irq != NULL;
 }
 
 static void luaext_watch_raise(luaext_watch_slot *slot, uint8_t reason)
@@ -483,17 +505,17 @@ static void luaext_watch_raise(luaext_watch_slot *slot, uint8_t reason)
  * Lua itself swallows the resulting error -- which is exactly what GCTM does to
  * an error raised inside a finaliser.
  */
-static bool luaext_watch_evaluate(luaext_watch_slot *slot)
+static bool luaext_watch_evaluate(luaext_watch_slot *slot, const luaext_watch_reading *now)
 {
 	uint64_t cpu;
 	uint64_t wall;
 	bool cpu_lost;
 
-	if (!slot->armed || slot->irq == NULL) {
+	if (!luaext_watch_live(slot)) {
 		return false;
 	}
 
-	luaext_watch_sample(slot, &cpu, &wall, &cpu_lost);
+	luaext_watch_sample(slot, now, &cpu, &wall, &cpu_lost);
 
 	/*
 	 * Two ways the clock can betray us, treated identically: it died while a
@@ -534,21 +556,22 @@ static bool luaext_watch_evaluate(luaext_watch_slot *slot)
  * what turns a CPU-bound one-second limit into about one wakeup instead of two
  * thousand polls.
  */
-static bool luaext_watch_deadline(luaext_watch_slot *slot, uint64_t *deadline)
+static bool luaext_watch_deadline(luaext_watch_slot *slot, const luaext_watch_reading *now,
+								  uint64_t *deadline)
 {
 	uint64_t cpu;
 	uint64_t wall;
 	uint64_t remaining = UINT64_MAX;
 	bool cpu_lost;
 
-	if (!slot->armed || slot->irq == NULL || slot->open == 0) {
+	if (!luaext_watch_live(slot) || slot->open == 0) {
 		return false;
 	}
 
-	luaext_watch_sample(slot, &cpu, &wall, &cpu_lost);
+	luaext_watch_sample(slot, now, &cpu, &wall, &cpu_lost);
 
 	if (cpu_lost) {
-		*deadline = luaext_clock_monotonic_ns();
+		*deadline = now->wall_ns;
 		return true;
 	}
 
@@ -578,19 +601,18 @@ static bool luaext_watch_deadline(luaext_watch_slot *slot, uint64_t *deadline)
 		remaining = luaext_watch.floor_ns;
 	}
 
-	{
-		/*
-		 * Saturated rather than wrapped. A limit past LUAEXT_LIMIT_MAX_SECONDS
-		 * becomes UINT64_MAX nanoseconds, and once any of it is spent
-		 * `remaining` is huge without being the sentinel the early return
-		 * catches -- so the addition wrapped to a deadline in the past and the
-		 * thread spun on it. UINT64_MAX sorts last and never fires, which is
-		 * what a ceiling nobody reaches should do.
-		 */
-		uint64_t now = luaext_clock_monotonic_ns();
-
-		*deadline = remaining > UINT64_MAX - now ? UINT64_MAX : now + remaining;
-	}
+	/*
+	 * Saturated rather than wrapped. A limit past LUAEXT_LIMIT_MAX_SECONDS
+	 * becomes UINT64_MAX nanoseconds, and once any of it is spent
+	 * `remaining` is huge without being the sentinel the early return
+	 * catches -- so the addition wrapped to a deadline in the past and the
+	 * thread spun on it. UINT64_MAX sorts last and never fires, which is
+	 * what a ceiling nobody reaches should do.
+	 *
+	 * Counted from the reading's own wall time, taken right after its CPU time,
+	 * so the deadline is late by at most the gap between those two clock reads.
+	 */
+	*deadline = remaining > UINT64_MAX - now->wall_ns ? UINT64_MAX : now->wall_ns + remaining;
 
 	return true;
 }
@@ -680,6 +702,7 @@ static void luaext_watch_service(const luaext_watch_entry *entry)
 {
 	luaext_watch_slot *slot = entry->slot;
 	luaext_watch_entry next;
+	luaext_watch_reading now;
 	bool republish = false;
 
 	luaext_mutex_lock(&slot->lock);
@@ -697,10 +720,12 @@ static void luaext_watch_service(const luaext_watch_entry *entry)
 		 * so nothing covers the slot until the stamp below republishes. */
 		slot->queued = false;
 
-		if (!luaext_watch_evaluate(slot)) {
+		luaext_watch_take(slot, &now, luaext_watch_live(slot) && luaext_watch_cpu_open(slot));
+
+		if (!luaext_watch_evaluate(slot, &now)) {
 			uint64_t deadline;
 
-			if (luaext_watch_deadline(slot, &deadline)) {
+			if (luaext_watch_deadline(slot, &now, &deadline)) {
 				luaext_watch_stamp(slot, &next, deadline);
 				republish = true;
 			}
@@ -827,8 +852,10 @@ void luaext_watchdog_prime(void)
  * ---------------------------------------------------------------------- */
 
 /* Defined with the segment helpers further down. */
-static void luaext_watch_open(luaext_watch_slot *slot, uint8_t mask);
-static void luaext_watch_close(luaext_watch_slot *slot, uint8_t mask);
+static void luaext_watch_open(luaext_watch_slot *slot, uint8_t mask,
+							  const luaext_watch_reading *now);
+static void luaext_watch_close(luaext_watch_slot *slot, uint8_t mask,
+							   const luaext_watch_reading *now);
 
 static struct {
 	bool registered; /* handlers cannot be unregistered, so only ever once */
@@ -912,8 +939,11 @@ static void luaext_watch_fork_prepare(void)
 			 * on a clock it cannot read. Harmless in the parent: close bills the
 			 * segment and open rebases it on the same clock. */
 			if (slot->irq != NULL && slot->owner == self && (slot->open & LUAEXT_WATCH_CPU) != 0) {
-				luaext_watch_close(slot, LUAEXT_WATCH_CPU);
-				luaext_watch_open(slot, LUAEXT_WATCH_CPU);
+				luaext_watch_reading now;
+
+				luaext_watch_take(slot, &now, true);
+				luaext_watch_close(slot, LUAEXT_WATCH_CPU, &now);
+				luaext_watch_open(slot, LUAEXT_WATCH_CPU, &now);
 			}
 		}
 	}
@@ -1249,10 +1279,13 @@ bool luaext_watchdog_cpu_is_degraded(uint64_t limit_ns, uint64_t resolution_ns)
 static void luaext_watchdog_republish(luaext_watch_slot *slot)
 {
 	luaext_watch_entry entry;
+	luaext_watch_reading now;
 	uint64_t deadline;
 	bool queue;
 
 	luaext_mutex_lock(&slot->lock);
+
+	luaext_watch_take(slot, &now, luaext_watch_live(slot) && luaext_watch_cpu_open(slot));
 
 	/*
 	 * Evaluated before republishing, exactly as arm() and resume() do, and for a
@@ -1271,7 +1304,7 @@ static void luaext_watchdog_republish(luaext_watch_slot *slot)
 	 * budget that is already spent trips synchronously and the script stops at
 	 * the next back-edge check, with no watchdog round trip to lose.
 	 */
-	queue = !luaext_watch_evaluate(slot) && luaext_watch_deadline(slot, &deadline) &&
+	queue = !luaext_watch_evaluate(slot, &now) && luaext_watch_deadline(slot, &now, &deadline) &&
 			!luaext_watch_covered(slot, deadline);
 
 	if (queue) {
@@ -1332,18 +1365,24 @@ void luaext_watchdog_set_wall_limit(luaext_watch_slot *slot, uint64_t ns)
  * Arming
  * ---------------------------------------------------------------------- */
 
-/* Open the segments named by `mask` that are not paused. Caller holds the
- * lock. */
-static void luaext_watch_open(luaext_watch_slot *slot, uint8_t mask)
+/*
+ * Open the segments named by `mask` that are not paused, at `now`. Caller holds
+ * the lock.
+ *
+ * `now` may have been taken before the lock, and may be earlier than the moment
+ * the segment really opens: that bills the script the difference, which is the
+ * safe direction. It must not be earlier than the last thing that was not the
+ * script's.
+ */
+static void luaext_watch_open(luaext_watch_slot *slot, uint8_t mask,
+							  const luaext_watch_reading *now)
 {
 	mask = (uint8_t)(mask & ~slot->paused);
 	mask = (uint8_t)(mask & ~slot->open);
 
 	if ((mask & LUAEXT_WATCH_CPU) != 0 && slot->clock_ok) {
-		uint64_t now = 0;
-
-		if (luaext_clock_read(&slot->clock, &now)) {
-			slot->cpu_base = now;
+		if (now->cpu_ok) {
+			slot->cpu_base = now->cpu_ns;
 			slot->open |= LUAEXT_WATCH_CPU;
 		} else {
 			/*
@@ -1357,14 +1396,22 @@ static void luaext_watch_open(luaext_watch_slot *slot, uint8_t mask)
 	}
 
 	if ((mask & LUAEXT_WATCH_WALL) != 0) {
-		slot->wall_base = luaext_clock_monotonic_ns();
+		slot->wall_base = now->wall_ns;
 		slot->open |= LUAEXT_WATCH_WALL;
 	}
 }
 
-/* Close the segments named by `mask`, billing what they measured. Caller holds
- * the lock. */
-static void luaext_watch_close(luaext_watch_slot *slot, uint8_t mask)
+/*
+ * Close the segments named by `mask`, billing what they measured up to `now`.
+ * Caller holds the lock.
+ *
+ * `now` is the instant the script stopped running, so what lies between it and
+ * this call is bookkeeping and belongs to nobody; a reading from before the last
+ * thing the script did would leave that thing unbilled. Only the clocks of the
+ * segments named by `mask` have to be in it.
+ */
+static void luaext_watch_close(luaext_watch_slot *slot, uint8_t mask,
+							   const luaext_watch_reading *now)
 {
 	uint64_t cpu;
 	uint64_t wall;
@@ -1376,7 +1423,7 @@ static void luaext_watch_close(luaext_watch_slot *slot, uint8_t mask)
 		return;
 	}
 
-	luaext_watch_sample(slot, &cpu, &wall, &cpu_lost);
+	luaext_watch_sample(slot, now, &cpu, &wall, &cpu_lost);
 
 	if ((mask & LUAEXT_WATCH_CPU) != 0 && !cpu_lost) {
 		slot->cpu_used = cpu;
@@ -1389,9 +1436,24 @@ static void luaext_watch_close(luaext_watch_slot *slot, uint8_t mask)
 	slot->open = (uint8_t)(slot->open & ~mask);
 }
 
+/* close() for a caller with no reading: takes one, reading the CPU clock only
+ * when a CPU segment is both open and named. Caller holds the lock. */
+static void luaext_watch_close_now(luaext_watch_slot *slot, uint8_t mask)
+{
+	luaext_watch_reading now;
+
+	if ((mask & slot->open) == 0) {
+		return;
+	}
+
+	luaext_watch_take(slot, &now, (mask & LUAEXT_WATCH_CPU) != 0 && luaext_watch_cpu_open(slot));
+	luaext_watch_close(slot, mask, &now);
+}
+
 void luaext_watchdog_arm(luaext_watch_slot *slot)
 {
 	luaext_watch_entry entry;
+	luaext_watch_reading now;
 	uint64_t deadline;
 	bool queue;
 
@@ -1401,9 +1463,9 @@ void luaext_watchdog_arm(luaext_watch_slot *slot)
 	 * ->wallClockSeconds describe what the sandbox actually spent, limits or
 	 * none. A stat that stayed at 0.0 for a no-limit sandbox would misreport
 	 * its spend to any billing pipeline reading it. The cost on the no-limit path
-	 * is this slot's lock and two clock reads per outermost eval()/call(), the
-	 * same price every limit-armed call already paid; what stays gated is the watchdog
-	 * thread, which a sandbox with nothing to enforce never starts.
+	 * is this slot's lock and one reading of each clock per outermost
+	 * eval()/call(), the same price every limit-armed call pays; what stays gated
+	 * is the watchdog thread, which a sandbox with nothing to enforce never starts.
 	 */
 	if (slot == NULL || slot->armed) {
 		return;
@@ -1413,11 +1475,19 @@ void luaext_watchdog_arm(luaext_watch_slot *slot)
 		luaext_watch_restart_thread(slot);
 	}
 
+	/*
+	 * One reading serves the open, the evaluation and the deadline. It is taken
+	 * before the lock and after the thread restart: an earlier time can only bill
+	 * the script more on open, and the segments it opens are the only ones the
+	 * evaluation below looks at, so it sees them at their own base.
+	 */
+	luaext_watchdog_read(slot, &now);
+
 	luaext_mutex_lock(&slot->lock);
 
 	slot->armed = true;
 	slot->open = 0;
-	luaext_watch_open(slot, LUAEXT_WATCH_BOTH);
+	luaext_watch_open(slot, LUAEXT_WATCH_BOTH, &now);
 
 	/*
 	 * Evaluated on the way in, not just on the way round. A budget that is
@@ -1428,8 +1498,8 @@ void luaext_watchdog_arm(luaext_watch_slot *slot)
 	 * exhausted. The flag is sticky, so the boundary that returns to PHP reports
 	 * it even if the chunk never ticks the hook at all.
 	 */
-	queue = slot->has_limits && !luaext_watch_evaluate(slot) &&
-			luaext_watch_deadline(slot, &deadline) && !luaext_watch_covered(slot, deadline);
+	queue = slot->has_limits && !luaext_watch_evaluate(slot, &now) &&
+			luaext_watch_deadline(slot, &now, &deadline) && !luaext_watch_covered(slot, deadline);
 
 	if (queue) {
 		luaext_watch_stamp(slot, &entry, deadline);
@@ -1457,7 +1527,7 @@ void luaext_watchdog_disarm(luaext_watch_slot *slot)
 
 	luaext_mutex_lock(&slot->lock);
 
-	luaext_watch_close(slot, LUAEXT_WATCH_BOTH);
+	luaext_watch_close_now(slot, LUAEXT_WATCH_BOTH);
 	slot->armed = false;
 
 	/*
@@ -1490,7 +1560,21 @@ void luaext_watchdog_disarm(luaext_watch_slot *slot)
  * Pausing
  * ---------------------------------------------------------------------- */
 
+void luaext_watchdog_read(const luaext_watch_slot *slot, luaext_watch_reading *reading)
+{
+	reading->cpu_ns = 0;
+	reading->cpu_ok =
+		slot != NULL && slot->clock_ok && luaext_clock_read(&slot->clock, &reading->cpu_ns);
+	reading->wall_ns = luaext_clock_monotonic_ns();
+}
+
 void luaext_watchdog_pause(luaext_watch_slot *slot, uint8_t mask)
+{
+	luaext_watchdog_pause_at(slot, mask, NULL);
+}
+
+void luaext_watchdog_pause_at(luaext_watch_slot *slot, uint8_t mask,
+							  const luaext_watch_reading *reading)
 {
 	if (slot == NULL || mask == 0) {
 		return;
@@ -1503,9 +1587,21 @@ void luaext_watchdog_pause(luaext_watch_slot *slot, uint8_t mask)
 	 * MEASUREMENT, and stats report exactly what enforcement would have
 	 * billed. The close is a no-op for a slot that never armed, so the lock
 	 * is only ever taken where a pause can matter.
+	 *
+	 * Closed at the reading when there is one. That is the instant the script
+	 * stopped, taken after the last thing it did; the few instructions between it
+	 * and this lock are the extension's own bookkeeping and are billed to nobody.
+	 * Closing at an earlier time would leave script work unbilled, which is why a
+	 * crossing that converts values takes its reading after the conversion.
 	 */
 	luaext_mutex_lock(&slot->lock);
-	luaext_watch_close(slot, mask);
+
+	if (reading != NULL) {
+		luaext_watch_close(slot, mask, reading);
+	} else {
+		luaext_watch_close_now(slot, mask);
+	}
+
 	luaext_mutex_unlock(&slot->lock);
 
 	/*
@@ -1518,7 +1614,14 @@ void luaext_watchdog_pause(luaext_watch_slot *slot, uint8_t mask)
 
 bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 {
+	return luaext_watchdog_resume_at(slot, mask, NULL);
+}
+
+bool luaext_watchdog_resume_at(luaext_watch_slot *slot, uint8_t mask,
+							   const luaext_watch_reading *reading)
+{
 	luaext_watch_entry entry;
+	luaext_watch_reading fresh;
 	uint64_t deadline;
 	bool queue = false;
 	bool spent = false;
@@ -1533,16 +1636,47 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 	 * A callback that forked leaves the child with no watchdog thread, and the
 	 * resume below is the first thing to run on return. Restarting it here, as
 	 * arm() does, is what lets the deadline published below reach a heap.
+	 *
+	 * The atfork child handler has already recaptured the slot's clock, so a
+	 * reading taken after the callback returned is on the child's clock whatever
+	 * happens here. Dropping the caller's reading after a fork is a second line
+	 * of defence, for a caller that holds a reading across the callback: the open,
+	 * the evaluation and the deadline below then take their own, after the
+	 * restart. Without a fork since the slot last looked the caller's reading is
+	 * only a few instructions old.
 	 */
 	if (slot->has_limits) {
+		uint32_t epoch = atomic_load_explicit(&luaext_watch.fork_epoch, memory_order_relaxed);
+
 		luaext_watch_restart_thread(slot);
-		slot->fork_seen = atomic_load_explicit(&luaext_watch.fork_epoch, memory_order_relaxed);
+
+		if (slot->fork_seen != epoch) {
+			reading = NULL;
+		}
+
+		slot->fork_seen = epoch;
+	}
+
+	if (reading == NULL && slot->armed) {
+		luaext_watchdog_read(slot, &fresh);
+		reading = &fresh;
 	}
 
 	luaext_mutex_lock(&slot->lock);
 
 	if (slot->armed) {
-		luaext_watch_open(slot, mask);
+		/*
+		 * One reading for the open, the evaluation and the deadline. The segments
+		 * open at its base, so nothing after the reading goes unbilled; what an
+		 * older reading costs is only that the verdict below is the one for the
+		 * moment of the reading. A budget crossed in the instructions between
+		 * that moment and here is on the open segment and is the next
+		 * evaluation's, which is the watchdog's wakeup at the deadline computed
+		 * from the same reading, or the next back edge. A budget already spent
+		 * -- used up before the pause, or lowered below what is used during the
+		 * callback -- is in cpu_used and wall_used, which no reading can hide.
+		 */
+		luaext_watch_open(slot, mask, reading);
 
 		/*
 		 * Evaluated at the moment of resumption rather than left to the next
@@ -1553,11 +1687,11 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 		 * without limits skips it.
 		 */
 		if (slot->has_limits) {
-			spent = luaext_watch_evaluate(slot);
+			spent = luaext_watch_evaluate(slot, reading);
 
 			if (!spent) {
-				queue =
-					luaext_watch_deadline(slot, &deadline) && !luaext_watch_covered(slot, deadline);
+				queue = luaext_watch_deadline(slot, reading, &deadline) &&
+						!luaext_watch_covered(slot, deadline);
 
 				if (queue) {
 					luaext_watch_stamp(slot, &entry, deadline);
@@ -1588,6 +1722,7 @@ bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask)
 void luaext_watchdog_host_returned(luaext_watch_slot *slot)
 {
 	luaext_watch_entry entry;
+	luaext_watch_reading now;
 	uint64_t deadline;
 	uint32_t epoch;
 	bool queue = false;
@@ -1607,11 +1742,18 @@ void luaext_watchdog_host_returned(luaext_watch_slot *slot)
 
 	luaext_mutex_lock(&slot->lock);
 
-	if (slot->armed && !luaext_watch_evaluate(slot)) {
-		queue = luaext_watch_deadline(slot, &deadline) && !luaext_watch_covered(slot, deadline);
+	if (slot->armed) {
+		/* Taken after the restart, so the one reading is of this thread's clock as
+		 * it is now, whatever the caller read before the fork was noticed. */
+		luaext_watch_take(slot, &now, luaext_watch_cpu_open(slot));
 
-		if (queue) {
-			luaext_watch_stamp(slot, &entry, deadline);
+		if (!luaext_watch_evaluate(slot, &now)) {
+			queue = luaext_watch_deadline(slot, &now, &deadline) &&
+					!luaext_watch_covered(slot, deadline);
+
+			if (queue) {
+				luaext_watch_stamp(slot, &entry, deadline);
+			}
 		}
 	}
 
@@ -1641,6 +1783,7 @@ uint8_t luaext_watchdog_pause_mask(const luaext_watch_slot *slot)
 static void luaext_watchdog_usage(const luaext_watch_slot *slot, uint64_t *cpu, uint64_t *wall)
 {
 	luaext_watch_slot *live = (luaext_watch_slot *)slot;
+	luaext_watch_reading now;
 	bool cpu_lost;
 
 	*cpu = 0;
@@ -1651,7 +1794,8 @@ static void luaext_watchdog_usage(const luaext_watch_slot *slot, uint64_t *cpu, 
 	}
 
 	luaext_mutex_lock(&live->lock);
-	luaext_watch_sample(live, cpu, wall, &cpu_lost);
+	luaext_watch_take(live, &now, luaext_watch_cpu_open(live));
+	luaext_watch_sample(live, &now, cpu, wall, &cpu_lost);
 	luaext_mutex_unlock(&live->lock);
 }
 
@@ -1675,21 +1819,13 @@ uint64_t luaext_watchdog_wall_ns(const luaext_watch_slot *slot)
 	return wall;
 }
 
-bool luaext_watchdog_read_own_cpu(const luaext_watch_slot *slot, uint64_t *ns)
-{
-	if (slot == NULL || !slot->clock_ok) {
-		return false;
-	}
-
-	return luaext_clock_read(&slot->clock, ns);
-}
-
 /* -------------------------------------------------------------------------
  * The in-VM self-check
  * ---------------------------------------------------------------------- */
 
 bool luaext_watchdog_self_check(luaext_watch_slot *slot)
 {
+	luaext_watch_reading now;
 	bool over;
 
 	if (slot == NULL || !slot->has_limits || !slot->armed) {
@@ -1710,7 +1846,8 @@ bool luaext_watchdog_self_check(luaext_watch_slot *slot)
 	slot->hook_ticks = 0;
 
 	luaext_mutex_lock(&slot->lock);
-	over = luaext_watch_evaluate(slot);
+	luaext_watch_take(slot, &now, luaext_watch_cpu_open(slot));
+	over = luaext_watch_evaluate(slot, &now);
 	luaext_mutex_unlock(&slot->lock);
 
 	return over;
@@ -1730,6 +1867,7 @@ bool luaext_watchdog_self_check(luaext_watch_slot *slot)
  */
 bool luaext_watchdog_final_check(luaext_watch_slot *slot)
 {
+	luaext_watch_reading now;
 	bool over;
 
 	if (slot == NULL || !slot->has_limits || !slot->armed) {
@@ -1737,7 +1875,8 @@ bool luaext_watchdog_final_check(luaext_watch_slot *slot)
 	}
 
 	luaext_mutex_lock(&slot->lock);
-	over = luaext_watch_evaluate(slot);
+	luaext_watch_take(slot, &now, luaext_watch_cpu_open(slot));
+	over = luaext_watch_evaluate(slot, &now);
 	luaext_mutex_unlock(&slot->lock);
 
 	return over;

@@ -340,13 +340,32 @@ const char *luaext_withheld_capability(lua_State *L, const char *name)
  * Helpers
  * ---------------------------------------------------------------------- */
 
+bool luaext_sandbox_try_push_globals(lua_State *L)
+{
+	if (lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS) == LUA_TTABLE) {
+		return true;
+	}
+
+	lua_pop(L, 1);
+
+	return false;
+}
+
+void luaext_sandbox_push_globals(lua_State *L)
+{
+	if (!luaext_sandbox_try_push_globals(L)) {
+		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
+						   "The sandbox's globals table was replaced, so the host cannot use it");
+	}
+}
+
 void luaext_openlibs_scratch(lua_State *L, lua_CFunction opener, const char *name)
 {
 	int globals;
 
 	luaL_checkstack(L, LUAEXT_OPENLIBS_SLOTS, "luaext: no stack to open a library");
 
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 	globals = lua_gettop(L);
 
 	/*
@@ -540,7 +559,7 @@ static void luaext_openlibs_publish_globals(lua_State *L, int selected_index)
 
 	selected_index = lua_absindex(L, selected_index);
 
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 	globals = lua_gettop(L);
 
 	lua_pushnil(L);
@@ -571,7 +590,7 @@ static void luaext_openlibs_publish_named(lua_State *L, const char *global, int 
 
 	selected_index = lua_absindex(L, selected_index);
 
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 	lua_pushstring(L, global);
 	lua_pushvalue(L, selected_index);
 	lua_rawset(L, -3);
@@ -711,7 +730,13 @@ bool luaext_openlibs_install(luaext_sandbox *sandbox)
 	 * abandoned by the caller either way, but not one whose globals table is a
 	 * scratch table the destructor will walk.
 	 */
-	lua_pushglobaltable(L);
+	if (!luaext_sandbox_try_push_globals(L)) {
+		zend_throw_exception(luaext_ce_configuration_error,
+							 "Cannot install the standard library: the globals table is missing",
+							 0);
+		return false;
+	}
+
 	globals = lua_gettop(L);
 
 	lua_pushcfunction(L, luaext_openlibs_build);

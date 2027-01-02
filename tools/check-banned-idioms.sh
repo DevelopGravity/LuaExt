@@ -24,6 +24,13 @@
 # stops compiling on 8.6. The standard offsetof (from <stddef.h>) does the same
 # job on every supported PHP. Rules scan src/ and fuzz/.
 #
+# A preprocessor directive inside the arguments of a macro
+# -------------------------------------------------------
+# An '#if' between the parentheses of a macro call (l_unlikely(...), say) is
+# undefined behaviour: gcc and clang accept it, MSVC does not compile it. A patch to
+# the vendored Lua that guards one operand of a condition is how it gets written, so
+# this one scans third_party/, with the warning both compilers have for it.
+#
 # A line may opt out with a trailing
 #     /* luaext-allow: <reason> */
 # which is deliberately noisy: it survives review and shows up in a grep.
@@ -120,6 +127,50 @@ if [ -n "$adjacent_adopts" ]; then
 	status=1
 fi
 
+# The preprocessor is what knows a macro call from a function call, so it is asked
+# rather than a pattern. Both compilers use the same words for it under -Wpedantic.
+lua_source_directory=third_party/lua-5.5.1/src
+compiler="${CC:-cc}"
+
+readonly DIRECTIVE_WARNING='embedding a directive within macro arguments'
+
+check_lua_syntax() {
+	# CC may carry arguments ("ccache cc"), so it is split on purpose.
+	# shellcheck disable=SC2086
+	LC_ALL=C $compiler -fsyntax-only -Wpedantic -DLUAEXT_LUA_HOOKS=1 -Isrc \
+		-I"$lua_source_directory" "$@" 2>&1
+}
+
+# A compiler that does not warn, or words it differently, would pass everything, so
+# it has to find a known case first.
+known_case=$(printf '%s\n' '#define SAME(x) x' 'int sample = SAME(1' '#if 1' '+ 1' '#endif' ');' |
+	check_lua_syntax -x c - || true)
+if [[ "$known_case" != *"$DIRECTIVE_WARNING"* ]]; then
+	printf '%s: "%s" does not report a directive inside macro arguments, so the vendored Lua was not checked.\n%s\n' \
+		"${PROGRAM_NAME}" "$compiler" "$known_case" >&2
+	exit 2
+fi
+
+if ! directive_output=$(
+	for lua_source in "$lua_source_directory"/*.c; do
+		check_lua_syntax "$lua_source" || exit 1
+	done
+); then
+	printf '%s: the compiler failed on the vendored Lua:\n%s\n' "${PROGRAM_NAME}" "$directive_output" >&2
+	exit 2
+fi
+
+embedded_directives=$(printf '%s\n' "$directive_output" |
+	grep -F "$DIRECTIVE_WARNING" || true)
+
+if [ -n "$embedded_directives" ]; then
+	printf '%s: a preprocessor directive inside the arguments of a macro.\n\n%s\n' \
+		"${PROGRAM_NAME}" "$embedded_directives" >&2
+	printf '      MSVC does not compile it: put the whole condition in each branch of the #if.\n' >&2
+	printf '      This rule takes no luaext-allow.\n' >&2
+	status=1
+fi
+
 # One rule outside src/: the default `build` target in Makefile.dev must not
 # reconfigure a tree that is already configured. Bare `make` reaches it through
 # GNUmakefile from every context, including CI jobs that just configured with
@@ -140,4 +191,4 @@ if [ "$status" -ne 0 ]; then
 	exit 1
 fi
 
-echo "check-banned-idioms: ok -- no banned idioms in src/ or fuzz/"
+echo "check-banned-idioms: ok -- no banned idioms in src/, fuzz/ or the vendored Lua"

@@ -192,6 +192,13 @@ static zend_always_inline bool luaext_alloc_fits(size_t live, size_t limit, size
 	return live < limit && growth <= limit - live;
 }
 
+/* The limit an allocation is held to: the configured one, plus the reserve a
+ * recovery run was granted (zero outside one). Zero stays "no limit". */
+static zend_always_inline size_t luaext_alloc_ceiling(const luaext_alloc *alloc)
+{
+	return alloc->limit == 0 ? 0 : alloc->limit + alloc->recovery_reserve;
+}
+
 /*
  * Whether ZendMM can take `demand` more bytes without tripping PHP's own
  * memory_limit.
@@ -216,6 +223,11 @@ static bool luaext_alloc_host_fits(size_t limit, size_t demand)
 	size_t used = zend_memory_usage(true);
 
 	return used < limit && limit - used > demand && limit - used - demand >= chunk_margin;
+}
+
+const char *luaext_alloc_refusal_name(bool host_refused)
+{
+	return host_refused ? "PHP's memory_limit" : "the sandbox's memory budget";
 }
 
 bool luaext_alloc_host_headroom(size_t demand)
@@ -281,7 +293,8 @@ void *luaext_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 	if (nsize > old) {
 		const size_t growth = nsize - old;
 
-		if (!luaext_alloc_fits(alloc->usage + alloc->charged, alloc->limit, growth)) {
+		if (!luaext_alloc_fits(alloc->usage + alloc->charged, luaext_alloc_ceiling(alloc),
+							   growth)) {
 			alloc->refusals++;
 			return NULL;
 		}
@@ -370,7 +383,7 @@ bool luaext_alloc_charge(luaext_sandbox *sandbox, size_t bytes)
 
 	live = alloc->usage + alloc->charged;
 
-	if (!luaext_alloc_fits(live, alloc->limit, bytes)) {
+	if (!luaext_alloc_fits(live, luaext_alloc_ceiling(alloc), bytes)) {
 		return false;
 	}
 
@@ -384,6 +397,139 @@ bool luaext_alloc_charge(luaext_sandbox *sandbox, size_t bytes)
 	luaext_alloc_tune_gc(sandbox);
 
 	return true;
+}
+
+/* The line the reserve and the pressure test share: an eighth of the limit is kept. */
+static size_t luaext_alloc_reserve_line(const luaext_alloc *alloc)
+{
+	return alloc->limit - alloc->limit / 8;
+}
+
+bool luaext_alloc_above_reserve_line(const luaext_sandbox *sandbox)
+{
+	const luaext_alloc *alloc = &sandbox->alloc;
+
+	return alloc->limit != 0 && alloc->usage + alloc->charged > luaext_alloc_reserve_line(alloc);
+}
+
+bool luaext_alloc_recovery_begin(luaext_sandbox *sandbox)
+{
+	luaext_alloc *alloc = &sandbox->alloc;
+
+	if (alloc->limit == 0 || alloc->recovery_reserve != 0 ||
+		alloc->usage + alloc->charged > alloc->limit + LUAEXT_ALLOC_RECOVERY_RESERVE) {
+		return false;
+	}
+
+	alloc->recovery_reserve = LUAEXT_ALLOC_RECOVERY_RESERVE;
+
+	return true;
+}
+
+void luaext_alloc_recovery_end(luaext_sandbox *sandbox)
+{
+	sandbox->alloc.recovery_reserve = 0;
+}
+
+bool luaext_alloc_under_pressure(luaext_sandbox *sandbox)
+{
+	luaext_alloc *alloc = &sandbox->alloc;
+	size_t live = alloc->usage + alloc->charged;
+
+	if (alloc->limit == 0) {
+		return false;
+	}
+
+	/* The floor follows the ledger down: after the errors that held it up are
+	 * released, the next climb is measured from where the ledger is now. */
+	if (alloc->pressure_floor > live) {
+		alloc->pressure_floor = live;
+	}
+
+	/*
+	 * The second test bounds the cost: live data that stays above the line is
+	 * collected again only after the ledger has grown by a step, not for every
+	 * error. The step is a sixteenth of the limit, shrinking to half of what is
+	 * left below the limit as the floor climbs (or the last bytes could never be
+	 * asked for), but never under a 256th. The floor is at most the ledger here, and
+	 * the room is taken only when the floor is below the limit, so nothing wraps.
+	 */
+	size_t room =
+		alloc->limit > alloc->pressure_floor ? (alloc->limit - alloc->pressure_floor) / 2 : 0;
+	size_t step = MIN(alloc->limit / 16, room);
+
+	if (step < alloc->limit / 256) {
+		step = alloc->limit / 256;
+	}
+
+	return live > luaext_alloc_reserve_line(alloc) && live - alloc->pressure_floor >= step;
+}
+
+bool luaext_alloc_within_reserve(const luaext_sandbox *sandbox, size_t bytes)
+{
+	const luaext_alloc *alloc = &sandbox->alloc;
+	size_t live = alloc->usage + alloc->charged;
+
+	return alloc->limit == 0 || (live <= luaext_alloc_reserve_line(alloc) &&
+								 bytes <= luaext_alloc_reserve_line(alloc) - live);
+}
+
+bool luaext_alloc_host_under_pressure(luaext_sandbox *sandbox, luaext_host_pressure_site site)
+{
+	luaext_alloc *alloc = &sandbox->alloc;
+	zend_long limit = PG(memory_limit);
+	size_t zone;
+	size_t used;
+
+	if (limit <= 0) {
+		return false;
+	}
+
+	zone = MAX((size_t)4 * 1024 * 1024, (size_t)limit / 8);
+
+	/* The common case, two loads: real usage is nowhere near the zone. */
+	if ((size_t)limit > zone && zend_memory_usage(true) < (size_t)limit - zone) {
+		return false;
+	}
+
+	used = zend_memory_usage(false);
+
+	if (alloc->host_pressure_floor[site] > used) {
+		alloc->host_pressure_floor[site] = used;
+	}
+
+	return used - alloc->host_pressure_floor[site] >= (size_t)limit / 16;
+}
+
+void luaext_alloc_host_pressure_collected(luaext_sandbox *sandbox, luaext_host_pressure_site site)
+{
+	sandbox->alloc.host_pressure_floor[site] = zend_memory_usage(false);
+}
+
+void luaext_alloc_pressure_collected(luaext_sandbox *sandbox)
+{
+	luaext_alloc *alloc = &sandbox->alloc;
+
+	alloc->pressure_floor = alloc->usage + alloc->charged;
+}
+
+void luaext_alloc_charge_over(luaext_sandbox *sandbox, size_t bytes)
+{
+	luaext_alloc *alloc = &sandbox->alloc;
+	size_t live;
+
+	if (bytes == 0) {
+		return;
+	}
+
+	alloc->charged += bytes;
+	live = alloc->usage + alloc->charged;
+
+	if (live > alloc->peak) {
+		alloc->peak = live;
+	}
+
+	luaext_alloc_tune_gc(sandbox);
 }
 
 void luaext_alloc_discharge(luaext_sandbox *sandbox, size_t bytes)

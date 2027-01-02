@@ -75,8 +75,25 @@
  */
 #define LUAEXT_ERROR_DEGRADED_MESSAGE_MAX ((size_t)128)
 
+/*
+ * What a script reads in place of the text of a host exception that is not a
+ * RuntimeError of this extension. That text is the host's: it may hold a
+ * credential or a path. The host still gets the exception itself, and the
+ * message of an error it reads again keeps the original text.
+ */
+#define LUAEXT_ERROR_HOST_TEXT_GENERIC "a host callback failed"
+
 /* How many exceptions thrown by destructors a dropped host error drains. */
 #define LUAEXT_ERROR_DRAIN_LIMIT 16
+
+/*
+ * What a kept exception object leaves free in PHP's memory_limit beyond its own
+ * cost: one ZendMM chunk, since real usage grows chunk-wise and the next host
+ * call's own check works on the same figure, plus a frame's worth. With less, a
+ * single chunk could carry usage past both checks at once and the loop of
+ * caught errors would meet a refused call before the degraded message.
+ */
+#define LUAEXT_ERROR_HOST_HEADROOM_SLACK ((size_t)2 * 1024 * 1024 + (size_t)64 * 1024)
 
 /*
  * Where the Lua context lives on a thrown exception: two DECLARED private
@@ -150,19 +167,95 @@ static void luaext_error_release_payload(luaext_sandbox *sandbox, luaext_error_u
 	error->retained_bytes = 0;
 }
 
-static int luaext_error_gc(lua_State *L)
-{
-	luaext_error_ud *error = (luaext_error_ud *)lua_touserdata(L, 1);
+/*
+ * The box's own magic. The payload (luaext_error_ud) is not in the userdata but
+ * on the sandbox's ledger, so a script that strips this metatable's __gc cannot
+ * make it outlive the sandbox. See luaext_owned in luaext_types.h.
+ */
+#define LUAEXT_ERROR_BOX_MAGIC 0x4C584562u /* "LXEb" */
 
-	/* Size before magic, as in luaext_error_is_ours(): a __gc fires through
-	 * whatever metatable the value wears at collection time, and a smaller
-	 * foreign userdata must never be read past its end. */
-	if (error == NULL || lua_rawlen(L, 1) != sizeof(luaext_error_ud) ||
-		error->magic != LUAEXT_ERROR_MAGIC) {
-		return 0;
+/*
+ * The box is padded to the size the payload used to take inside the userdata.
+ * The payload is billed to the ledger now, so the padding no longer carries any
+ * bill; it keeps the Lua heap's allocation pattern what it was, which the
+ * collector pacing that the error paths are steered against depends on.
+ */
+#define LUAEXT_ERROR_BOX_SIZE                                                                      \
+	(sizeof(luaext_error_ud) > sizeof(luaext_owned_box) ? sizeof(luaext_error_ud)                  \
+														: sizeof(luaext_owned_box))
+
+/*
+ * The payload behind the error box at `index`, or NULL for anything else. Under
+ * debugMutate a finaliser or metamethod can be handed ANY value, so the type,
+ * the size, the box magic and the owning sandbox are proved, in that order,
+ * before the entry is followed, and the payload's own magic before it is read.
+ * The metatable is not consulted, and must not be: a script can remove or replace the registry
+ * entry at any moment (debugMutate), also in the middle of the allocation that builds the value,
+ * and what the extension raised must stay what it was. Nothing in a box or its payload is
+ * writable by a script. Other userdata can have this size (an open file handle does); they
+ * are told apart by the magic, which is the first field of every box type.
+ */
+static luaext_error_ud *luaext_error_payload(lua_State *L, int index)
+{
+	const luaext_owned_box *box;
+	luaext_error_ud *error;
+
+	if (lua_type(L, index) != LUA_TUSERDATA || lua_rawlen(L, index) != LUAEXT_ERROR_BOX_SIZE) {
+		return NULL;
 	}
 
-	luaext_error_release_payload(LUAEXT_SB(L), error);
+	box = (const luaext_owned_box *)lua_touserdata(L, index);
+
+	if (box == NULL || box->magic != LUAEXT_ERROR_BOX_MAGIC || box->sandbox == NULL ||
+		box->sandbox != LUAEXT_SB(L) || box->node == NULL) {
+		return NULL;
+	}
+
+	error = (luaext_error_ud *)box->node->payload;
+
+	if (error == NULL || error->magic != LUAEXT_ERROR_MAGIC) {
+		return NULL;
+	}
+
+	return error;
+}
+
+/* The ledger's release for an error payload: what it owns, then the payload. */
+static void luaext_error_release_entry(luaext_sandbox *sandbox, void *payload, bool run_host_code)
+{
+	luaext_error_ud *error = (luaext_error_ud *)payload;
+
+	if (run_host_code) {
+		luaext_error_release_payload(sandbox, error);
+	} else {
+		/* A bailout is unwinding: no host code may run. The retained exception
+		 * is request memory the engine reclaims; only persistent memory is ours. */
+		if (error->message != NULL) {
+			zend_string_release(error->message);
+		}
+
+		ZVAL_UNDEF(&error->php_exception);
+	}
+
+	pefree(error, 1);
+}
+
+/* Release the entry of the box at `index` once, whoever asks first. */
+static void luaext_error_settle(luaext_sandbox *sandbox, lua_State *L, int index)
+{
+	luaext_owned_box *box = (luaext_owned_box *)lua_touserdata(L, index);
+	luaext_owned *node = box->node;
+
+	box->node = NULL;
+	luaext_owned_release(sandbox, node, true);
+}
+
+/* __gc of an error value. See luaext_finalizer_is_host_only(). */
+int luaext_error_gc(lua_State *L)
+{
+	if (luaext_error_payload(L, 1) != NULL) {
+		luaext_error_settle(LUAEXT_SB(L), L, 1);
+	}
 
 	return 0;
 }
@@ -173,7 +266,7 @@ void luaext_error_strip(luaext_sandbox *sandbox, lua_State *L, int index)
 		return;
 	}
 
-	luaext_error_release_payload(sandbox, (luaext_error_ud *)lua_touserdata(L, index));
+	luaext_error_settle(sandbox, L, index);
 }
 
 /*
@@ -184,10 +277,20 @@ void luaext_error_strip(luaext_sandbox *sandbox, lua_State *L, int index)
  */
 static int luaext_error_tostring(lua_State *L)
 {
-	const luaext_error_ud *error = (const luaext_error_ud *)lua_touserdata(L, 1);
+	const luaext_error_ud *error = luaext_error_payload(L, 1);
 
-	if (error == NULL || error->magic != LUAEXT_ERROR_MAGIC || error->message == NULL) {
+	/* Under debugMutate this metamethod can be handed any value, a light
+	 * userdata (whose "pointer" is an address) included: only a box that
+	 * names a live payload is read. */
+	if (error == NULL || error->message == NULL) {
 		lua_pushliteral(L, "luaext error");
+		return 1;
+	}
+
+	/* The only reader of the message a script has: the text of a host failure that is
+	 * not the host speaking to the script stays with the host. */
+	if (error->host_text) {
+		lua_pushliteral(L, LUAEXT_ERROR_HOST_TEXT_GENERIC);
 		return 1;
 	}
 
@@ -297,6 +400,8 @@ static luaext_error_ud *luaext_error_push(lua_State *L, luaext_err_kind kind, bo
 										  const char *message, size_t message_len)
 {
 	luaext_error_ud *error;
+	luaext_owned_box *box;
+	size_t charged;
 
 	/*
 	 * Only a bounded prefix of the text becomes the script-visible message,
@@ -320,7 +425,7 @@ static luaext_error_ud *luaext_error_push(lua_State *L, luaext_err_kind kind, bo
 
 	/*
 	 * A plain string once the state is closing, because a userdata built here
-	 * would leak.
+	 * would never be finalised.
 	 *
 	 * lua_close() sets GCSTPCLS for its whole run, and luaC_checkfinalizer()
 	 * returns early when that bit is set -- so an object created inside a
@@ -339,7 +444,7 @@ static luaext_error_ud *luaext_error_push(lua_State *L, luaext_err_kind kind, bo
 	{
 		const luaext_sandbox *owner = LUAEXT_SB(L);
 
-		if (owner != NULL && owner->closed) {
+		if (owner == NULL || owner->closed) {
 			lua_pushlstring(L, message, message_len);
 			return NULL;
 		}
@@ -353,17 +458,49 @@ static luaext_error_ud *luaext_error_push(lua_State *L, luaext_err_kind kind, bo
 		return NULL;
 	}
 
-	error = (luaext_error_ud *)lua_newuserdatauv(L, sizeof(*error), 1);
+	/*
+	 * The box first, empty, then its metatable, then the entry: a refused allocation or a
+	 * collector step in between leaves a box that names nothing. The payload is
+	 * persistent and listed on the sandbox, so close releases it even if this metatable's
+	 * __gc is stripped. What the entry and payload weigh is billed to the ledger when
+	 * listed and given back when released, and may take the ledger over the limit: an
+	 * error must reach the script or the host whatever the budget says.
+	 */
+	/*
+	 * With the ledger near the limit the errors still waiting on their finalisers are
+	 * collected first (each gives its bill back when released), or a loop that raises and
+	 * catches errors would pile them up faster than the collector's pacing frees them. A
+	 * fatal collects nothing: a finaliser that ran before the latch could latch a fatal first.
+	 */
+	if (!fatal && luaext_alloc_under_pressure(LUAEXT_SB(L)) && lua_gc(L, LUA_GCCOLLECT) != -1) {
+		/* Only a collection that really ran moves the floor; inside a finaliser
+		 * lua_gc refuses and the next error asks again. */
+		luaext_alloc_pressure_collected(LUAEXT_SB(L));
+	}
 
-	memset(error, 0, sizeof(*error));
+	box = (luaext_owned_box *)lua_newuserdatauv(L, LUAEXT_ERROR_BOX_SIZE, 1);
+	box->magic = LUAEXT_ERROR_BOX_MAGIC;
+	box->node = NULL;
+	box->sandbox = LUAEXT_SB(L);
+
+	lua_pushvalue(L, -2);
+	lua_setmetatable(L, -2);
+
+	/*
+	 * Nothing from here to the listing can raise or run Lua. Billed past the limit as
+	 * above, and given back exactly when the entry is released, even if a script stripped
+	 * the finaliser. A message the host retains instead (luaext_error_raise_from_exception)
+	 * is billed by its own retention charge.
+	 */
+	charged = luaext_owned_cost(sizeof(*error) + _ZSTR_STRUCT_SIZE(message_len));
+	luaext_alloc_charge_over(box->sandbox, charged);
+
+	error = (luaext_error_ud *)pecalloc(1, sizeof(*error), 1);
 	error->magic = LUAEXT_ERROR_MAGIC;
 	error->kind = (uint8_t)kind;
 	error->fatal = fatal;
 	ZVAL_UNDEF(&error->php_exception);
-
-	/* Arm __gc before anything the finaliser must release is stored. */
-	lua_pushvalue(L, -2);
-	lua_setmetatable(L, -2);
+	box->node = luaext_owned_add(box->sandbox, error, luaext_error_release_entry, charged);
 
 	/*
 	 * Persistent rather than request-allocated: __gc can run from lua_close()
@@ -427,15 +564,18 @@ static bool luaext_fatal_latch_top(lua_State *L)
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
 	const luaext_error_ud *error;
 
-	if (!luaext_fatal_latch_available(sandbox) || !luaext_error_is_fatal(L, -1)) {
+	/* The payload's own flag, not the metatable: building the value can run a finaliser that
+	 * removes the registry entry, and a fatal must be latched whatever a script did meanwhile. */
+	error = luaext_error_payload(L, -1);
+
+	if (!luaext_fatal_latch_available(sandbox) || error == NULL || !error->fatal) {
 		return false;
 	}
-
-	error = (const luaext_error_ud *)lua_touserdata(L, -1);
 
 	sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
 	sandbox->fatal.error.kind = error->kind;
 	sandbox->fatal.error.fatal = true;
+	sandbox->fatal.error.host_text = error->host_text;
 	sandbox->fatal.error.message = error->message != NULL ? zend_string_copy(error->message) : NULL;
 
 	if (Z_TYPE(error->php_exception) == IS_OBJECT) {
@@ -454,6 +594,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise(lua_State *L, luaext_err_kind ki
 {
 	char message[LUAEXT_ERROR_MESSAGE_MAX];
 	va_list arguments;
+	luaext_error_ud *error;
 	int length;
 
 	luaext_error_assert_may_raise(L);
@@ -468,9 +609,28 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise(lua_State *L, luaext_err_kind ki
 		length = (int)sizeof(message) - 1;
 	}
 
-	luaext_error_push(L, kind, fatal, message, (size_t)length);
+	error = luaext_error_push(L, kind, fatal, message, (size_t)length);
 
-	luaext_fatal_latch_top(L);
+	/*
+	 * No error value could be built (its metatable is gone, or no stack): the string on the
+	 * stack is all a script gets, and a fatal must not depend on a value a script can have
+	 * stripped of its meaning. It is latched from the text, as the value would have been.
+	 */
+	if (!luaext_fatal_latch_top(L) && fatal && error == NULL) {
+		luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+		if (luaext_fatal_latch_available(sandbox)) {
+			sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
+			sandbox->fatal.error.kind = (uint8_t)kind;
+			sandbox->fatal.error.fatal = true;
+			sandbox->fatal.error.host_text = false;
+			sandbox->fatal.error.message = zend_string_init(message, (size_t)length, 1);
+			ZVAL_UNDEF(&sandbox->fatal.error.php_exception);
+			sandbox->fatal.error.retained_bytes = 0;
+			sandbox->fatal.set = true;
+		}
+	}
+
 	lua_error(L);
 	ZEND_UNREACHABLE();
 }
@@ -493,12 +653,13 @@ static zend_string *luaext_error_exception_message(luaext_sandbox *sandbox, zend
 	zval holder;
 	zval *message;
 	zend_string *copy = NULL;
+	luaext_host_crossing crossing;
 
 	ZVAL_UNDEF(&holder);
 
 	/* Counted as a host frame as defence: the exception is still pending, so the engine
 	 * does not run a hook here today, but releasing what the read returned may. */
-	luaext_host_frame_enter(sandbox);
+	luaext_host_frame_enter(sandbox, &crossing);
 	message = zend_read_property_ex(scope, exception, ZSTR_KNOWN(ZEND_STR_MESSAGE), true, &holder);
 
 	if (message != NULL && Z_TYPE_P(message) == IS_STRING) {
@@ -506,7 +667,7 @@ static zend_string *luaext_error_exception_message(luaext_sandbox *sandbox, zend
 	}
 
 	zval_ptr_dtor(&holder);
-	luaext_host_frame_leave(sandbox);
+	luaext_host_frame_leave(sandbox, &crossing);
 
 	return copy;
 }
@@ -543,10 +704,11 @@ static size_t luaext_error_retained_cost(luaext_sandbox *sandbox, zend_object *e
 {
 	size_t cost = luaext_error_saturating_add(LUAEXT_ERROR_RETAINED_BASE, message_len);
 	zend_object *current = exception;
+	luaext_host_crossing crossing;
 
 	/* Counted as a host frame as defence: the exception is still pending, so the engine
 	 * runs no property hook here today, but releasing a result may run host PHP. */
-	luaext_host_frame_enter(sandbox);
+	luaext_host_frame_enter(sandbox, &crossing);
 
 	for (int link = 0; current != NULL && link <= LUAEXT_ERROR_RETAINED_PREVIOUS_LINKS; link++) {
 		zend_class_entry *scope =
@@ -642,7 +804,7 @@ static size_t luaext_error_retained_cost(luaext_sandbox *sandbox, zend_object *e
 		current = next;
 	}
 
-	luaext_host_frame_leave(sandbox);
+	luaext_host_frame_leave(sandbox, &crossing);
 
 	return cost;
 }
@@ -697,6 +859,250 @@ static void luaext_error_charge_message(luaext_sandbox *sandbox, luaext_error_ud
 		zend_string_release(error->message);
 		error->message = ZSTR_EMPTY_ALLOC();
 	}
+}
+
+/* What luaext_error_raise_from_exception() asks the protected push for. */
+typedef struct {
+	luaext_err_kind kind;
+	bool fatal;
+} luaext_error_push_request;
+
+/*
+ * The push, under lua_pcall: argument 1 is a luaext_error_push_request. Leaves the
+ * error value (the userdata, or a plain string when there is no metatable) on top.
+ */
+static int luaext_error_push_protected(lua_State *L)
+{
+	const luaext_error_push_request *request;
+
+	LUAEXT_INTERNAL_ONLY(L, 1);
+	request = (const luaext_error_push_request *)lua_touserdata(L, 1);
+	lua_settop(L, 0);
+	(void)luaext_error_push(L, request->kind, request->fatal, "", 0);
+
+	return 1;
+}
+
+/* Whether the pending exception is the engine's exit sentinel, which is not ours to clear. */
+static bool luaext_error_exit_pending(void)
+{
+	return EG(exception) != NULL &&
+		   (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)));
+}
+
+/*
+ * Whether what is pending ends the call and must not be cleared: the exit sentinel
+ * (clearing it would cancel the exit) or a fatal exception, one that is not a
+ * RuntimeError (clearing it would let a script that catches the failure it was
+ * dropped beside go on, and nobody would receive it).
+ */
+bool luaext_error_pending_is_final(void)
+{
+	return EG(exception) != NULL &&
+		   (luaext_error_exit_pending() ||
+			!instanceof_function(EG(exception)->ce, luaext_ce_runtime_error));
+}
+
+/*
+ * Clear what is pending and a script may catch, running its destructors as host
+ * code and draining what they leave behind, up to the bound used everywhere an
+ * exception is dropped. Whether what is pending is final (luaext_error_pending_is_final)
+ * is asked again before every clear, because the destructor of the one just cleared
+ * can leave a fatal exception or an exit behind: that one is left pending where it
+ * is. Returns true when what is pending afterwards is final; false with an exception
+ * still pending means the bound was reached on catchable ones.
+ */
+bool luaext_error_drain_pending(luaext_sandbox *sandbox)
+{
+	for (int drain = 0; EG(exception) != NULL && drain <= LUAEXT_ERROR_DRAIN_LIMIT; drain++) {
+		if (luaext_error_pending_is_final()) {
+			return true;
+		}
+
+		luaext_host_exception_clear(sandbox);
+	}
+
+	return luaext_error_pending_is_final();
+}
+
+/*
+ * Give back this frame's reference to the host exception, which is never the last one
+ * released in the open: a destructor that throws would leave another exception pending
+ * or, under an exit, replace the exit. The frame owns exactly one reference, taken
+ * before the protected push, and this function consumes it:
+ *   1. the exception is still the pending one: only the count drops, and the clear
+ *      that follows does the last release;
+ *   2. something else is pending (an exit, or an exception past the drain bound): the
+ *      reference goes to the deferred queue, released at a drain, never on top of what
+ *      is pending; the queue cannot fail or run anything here;
+ *   3. nothing is pending: released as a host frame (luaext_host_zval_release).
+ * Callers drain first, so 3 is the usual way. Called only with a sandbox: the protected
+ * push that takes the reference exists only then.
+ */
+static void luaext_error_give_back(luaext_sandbox *sandbox, zend_object *exception)
+{
+	zval holder;
+
+	if (EG(exception) == exception) {
+		GC_DELREF(exception);
+		return;
+	}
+
+	ZVAL_OBJ(&holder, exception);
+
+	if (EG(exception) != NULL) {
+		luaext_defer_zval(sandbox, &holder);
+	} else {
+		luaext_host_zval_release(sandbox, &holder);
+	}
+}
+
+/*
+ * Record a fatal host exception on the sandbox's latch directly, the way the
+ * latch does for an error value, but with no Lua allocation: the caller has just
+ * seen the push that would have made the value fail, and nothing script-side may
+ * run between the host's failure and the latch, or the script could catch the
+ * failure and go on. The latch takes its own reference to `exception`.
+ */
+static void luaext_error_latch_host_exception(luaext_sandbox *sandbox, zend_object *exception)
+{
+	zend_string *message = luaext_error_exception_message(sandbox, exception);
+	size_t length = message != NULL ? MIN(ZSTR_LEN(message), LUAEXT_ERROR_SCRIPT_MESSAGE_MAX) : 0;
+
+	sandbox->fatal.error.magic = LUAEXT_ERROR_MAGIC;
+	sandbox->fatal.error.kind = (uint8_t)LUAEXT_ERR_ABORT;
+	sandbox->fatal.error.fatal = true;
+	sandbox->fatal.error.host_text = true;
+	sandbox->fatal.error.message =
+		zend_string_init(message != NULL ? ZSTR_VAL(message) : "", length, 1);
+	sandbox->fatal.error.retained_bytes = 0;
+	ZVAL_OBJ_COPY(&sandbox->fatal.error.php_exception, exception);
+	sandbox->fatal.set = true;
+
+	if (message != NULL) {
+		zend_string_release(message);
+	}
+}
+
+/*
+ * Ends the call, past any pcall, for a final pending exception
+ * (luaext_error_pending_is_final). An exit stays pending: PHP finishes it. A fatal
+ * exception is latched as the call's first breach (the host receives that very
+ * object; nothing is allocated in Lua first, and the latch's own reference means the
+ * clear below runs no destructor of it). When an earlier breach holds the latch it is
+ * what the host receives, and this exception stays pending to be chained beneath it
+ * by the throw that delivers it. A fatal that itself arrives while the latch is held
+ * never gets here: it is released at once (luaext_error_raise_from_exception) and is
+ * not chained, by decision: chaining would keep it, and its destructor waiting, for as
+ * long as the host keeps the first (a-second-fatal-in-a-call-is-never-retained.phpt).
+ */
+static ZEND_NORETURN void luaext_error_raise_final_pending(lua_State *L)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+	if (luaext_error_exit_pending()) {
+		luaext_error_raise(L, LUAEXT_ERR_ABORT, true, "%s",
+						   "the host ended the request from inside a callback");
+	}
+
+	if (luaext_fatal_latch_available(sandbox)) {
+		luaext_error_latch_host_exception(sandbox, EG(exception));
+		luaext_host_exception_clear(sandbox);
+	}
+
+	luaext_error_raise(L, LUAEXT_ERR_ABORT, true, "%s",
+					   "a host exception ended the call while another failure was being reported");
+}
+
+/*
+ * The protected push of the error value failed: Lua's error is on top of the
+ * stack, and this frame owns one reference to `exception`. Settled here, in this
+ * order, and never returns:
+ *   1. the exit sentinel is pending: it is left alone and the abort is raised;
+ *   2. a fatal is already latched (a finaliser's, a memory error): it is
+ *      re-raised, with the host's exception still pending to be chained to it;
+ *   3. the host's exception is fatal: it is latched here without allocating,
+ *      then Lua's error is re-raised, so no boundary can catch it;
+ *   4. the host's exception is catchable: it is cleared, and Lua's own error is
+ *      the one that reaches the script.
+ * Every exit gives the reference back before it raises. With no sandbox there is no latch
+ * and nothing to clear against: Lua's error is simply re-raised.
+ */
+ZEND_NORETURN void luaext_error_raise_after_failed_push(lua_State *L, luaext_sandbox *sandbox,
+														zend_object *exception, bool fatal)
+{
+	if (luaext_error_pending_is_final()) {
+		luaext_error_give_back(sandbox, exception);
+		luaext_error_raise_final_pending(L);
+	}
+
+	if (sandbox == NULL || sandbox->fatal.set) {
+		luaext_error_give_back(sandbox, exception);
+		lua_error(L);
+		ZEND_UNREACHABLE();
+	}
+
+	if (fatal && luaext_fatal_latch_available(sandbox)) {
+		luaext_error_latch_host_exception(sandbox, exception);
+
+		(void)luaext_error_drain_pending(sandbox);
+		luaext_error_give_back(sandbox, exception);
+		(void)luaext_error_drain_pending(sandbox);
+
+		if (luaext_error_pending_is_final()) {
+			luaext_error_raise_final_pending(L);
+		}
+
+		lua_error(L);
+		ZEND_UNREACHABLE();
+	}
+
+	(void)luaext_error_drain_pending(sandbox);
+	luaext_error_give_back(sandbox, exception);
+	(void)luaext_error_drain_pending(sandbox);
+
+	if (luaext_error_pending_is_final()) {
+		luaext_error_raise_final_pending(L);
+	}
+
+	lua_error(L);
+	ZEND_UNREACHABLE();
+}
+
+/*
+ * The protected push succeeded; this frame owns one reference to `exception`.
+ * The finalisers it ran can have taken, cleared or replaced the pending exception
+ * (rule 5): whatever else is pending is drained, the sentinel is looked for again
+ * (and wins), and only then is the original put back, the reference becoming the
+ * pending exception's. If something else stays pending past the drain bound the
+ * original is given up and the failure is raised as it stands.
+ */
+static void luaext_error_restore_pending(lua_State *L, luaext_sandbox *sandbox,
+										 zend_object *exception, bool fatal)
+{
+	if (EG(exception) == exception) {
+		GC_DELREF(exception);
+		return;
+	}
+
+	if (EG(exception) != NULL) {
+		(void)luaext_error_drain_pending(sandbox);
+	}
+
+	if (EG(exception) != NULL) {
+		bool final_pending = luaext_error_pending_is_final();
+
+		luaext_error_give_back(sandbox, exception);
+
+		if (final_pending) {
+			luaext_error_raise_final_pending(L);
+		}
+
+		luaext_error_raise(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal, "%s",
+						   "a host callback failed and its exception was replaced");
+	}
+
+	zend_throw_exception_internal(exception);
 }
 
 ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
@@ -780,8 +1186,58 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 	 * raise afterwards (the no-userdata fallback's push, the drain's exit re-raise)
 	 * does so only once this frame has given up everything it owns.
 	 */
-	error = luaext_error_push(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal, "", 0);
 	sandbox = LUAEXT_SB(L);
+
+	/*
+	 * The push can run a finaliser, and a finaliser can call the host: whatever
+	 * that does with the pending exception (take it into an error value of its
+	 * own, clear it, replace it) must not leave `exception` pointing at freed
+	 * memory. So this frame holds a reference of its own across the push, and the
+	 * push runs protected so that the reference is given back whether it returns
+	 * or raises. What happens to the exception afterwards is settled in one place
+	 * for each outcome (luaext_error_raise_after_failed_push and
+	 * luaext_error_restore_pending). Everything past that uses `exception` and owns
+	 * nothing else. With no sandbox nothing can run in the push, so it is plain.
+	 */
+	if (sandbox == NULL) {
+		error = luaext_error_push(L, fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME, fatal, "", 0);
+	} else {
+		luaext_error_push_request request;
+		const void *armed;
+		int status;
+
+		request.kind = fatal ? LUAEXT_ERR_ABORT : LUAEXT_ERR_RUNTIME;
+		request.fatal = fatal;
+
+		GC_ADDREF(exception);
+
+		if (!lua_checkstack(L, 3)) {
+			GC_DELREF(exception);
+			luaext_error_raise(L, LUAEXT_ERR_MEMORY, true, "%s",
+							   "no stack to describe a host failure");
+		}
+
+		lua_pushcfunction(L, luaext_error_push_protected);
+		lua_pushlightuserdata(L, &request);
+		armed = luaext_internal_arm(sandbox, &request);
+		status = lua_pcall(L, 1, 1, 0);
+		luaext_internal_disarm(sandbox, armed);
+
+		if (status != LUA_OK) {
+			luaext_error_raise_after_failed_push(L, sandbox, exception, fatal);
+		}
+
+		luaext_error_restore_pending(L, sandbox, exception, fatal);
+		error = luaext_error_payload(L, -1);
+	}
+
+	/*
+	 * Decided by the class alone, never by what the message turns out to hold: an
+	 * empty one is the host's too, and so is one the later steps shorten or drop.
+	 */
+	if (error != NULL) {
+		error->host_text = fatal;
+	}
 
 	message = luaext_error_exception_message(sandbox, exception);
 
@@ -806,7 +1262,12 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 		char plain[LUAEXT_ERROR_SCRIPT_MESSAGE_MAX];
 		size_t plain_length = MIN(message_length, sizeof(plain));
 
-		if (plain_length > 0) {
+		if (fatal) {
+			/* No payload to mark: the string is all the script can get, and the
+			 * exception stays pending for the host. */
+			plain_length = sizeof(LUAEXT_ERROR_HOST_TEXT_GENERIC) - 1;
+			memcpy(plain, LUAEXT_ERROR_HOST_TEXT_GENERIC, plain_length);
+		} else if (plain_length > 0) {
 			memcpy(plain, ZSTR_VAL(message), plain_length);
 		}
 
@@ -864,7 +1325,14 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 			size_t persistent_cost = _ZSTR_STRUCT_SIZE(ZSTR_LEN(error->message));
 			size_t total_cost = luaext_error_saturating_add(retained_cost, persistent_cost);
 
-			if (luaext_alloc_charge(sandbox, total_cost)) {
+			/* Only while the ledger stays out of the last eighth of the limit: objects
+			 * the errors keep must not fill the budget to its last byte, or the
+			 * degraded errors that are meant to follow have nothing left. The same
+			 * goes for PHP's own memory_limit, which memoryBytes may exceed or not
+			 * set at all; the slack keeps the next host call's own check passing. */
+			if (luaext_alloc_within_reserve(sandbox, total_cost) &&
+				luaext_alloc_host_headroom(total_cost + LUAEXT_ERROR_HOST_HEADROOM_SLACK) &&
+				luaext_alloc_charge(sandbox, total_cost)) {
 				error->retained_bytes = total_cost;
 				retain = true;
 			} else {
@@ -887,7 +1355,7 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 			 * The object is dropped, and released right here so its memory
 			 * (possibly megabytes of message and trace the budget could not
 			 * afford) is never pinned: deferring it would keep that uncharged
-			 * memory alive until the outermost return from Lua, per raise.
+			 * memory alive until the next callback window, per raise.
 			 *
 			 * Releasing can run user code -- the exception's own __destruct,
 			 * or one on an object it owns through getPrevious() or a
@@ -895,8 +1363,8 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 			 * pending while lua_error() raises a catchable error, so the
 			 * script's next host call would be skipped. Drain whatever the
 			 * release left pending; the failure being raised already reports
-			 * this call as failed, so the destructor's exception is dropped
-			 * with the one it outlived. The drain is bounded so destructors
+			 * this call as failed, so a catchable exception from a destructor is
+			 * dropped with the one it outlived. The drain is bounded so destructors
 			 * that keep throwing cannot loop here forever: past
 			 * LUAEXT_ERROR_DRAIN_LIMIT the next exception is left pending and
 			 * surfaces from the call like any other uncleared host exception.
@@ -906,30 +1374,36 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L)
 			/*
 			 * A destructor that called exit() leaves PHP's unwind sentinel
 			 * pending. Clearing it would cancel the exit, so the drain stops at
-			 * it and leaves it where it is.
+			 * it and leaves it where it is. It stops at a fatal exception too,
+			 * which the script must not outlive.
 			 */
-			for (int drain = 0;
-				 EG(exception) != NULL && drain < LUAEXT_ERROR_DRAIN_LIMIT &&
-				 !zend_is_unwind_exit(EG(exception)) && !zend_is_graceful_exit(EG(exception));
+			for (int drain = 0; EG(exception) != NULL && drain < LUAEXT_ERROR_DRAIN_LIMIT &&
+								!luaext_error_pending_is_final();
 				 drain++) {
 				luaext_host_exception_clear(sandbox);
 			}
 
 			/* Route it as the exit case above does: a fatal abort, so the script
-			 * cannot pcall its way past the exit the host asked for. */
-			if (EG(exception) != NULL &&
-				(zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)))) {
-				luaext_error_raise(L, LUAEXT_ERR_ABORT, true, "%s",
-								   "the host ended the request from inside a callback");
+			 * cannot pcall its way past the exit the host asked for or past the
+			 * fatal exception, which is what the host then receives. */
+			if (luaext_error_pending_is_final()) {
+				luaext_error_raise_final_pending(L);
 			}
 		}
 	}
 
 	/*
-	 * Otherwise the exception deliberately stays pending: with no value to
-	 * retain it on, leaving it in flight at least chains it onto whatever this
-	 * unwind eventually throws instead of discarding it.
+	 * No error value to carry it (its metatable is gone, or the state is closing): a fatal
+	 * exception goes to the latch all the same, as when the push fails, and is cleared from
+	 * the engine, so the script cannot catch it and the host receives the original object.
+	 * A catchable one deliberately stays pending: with no value to retain it on, leaving it
+	 * in flight at least chains it onto whatever this unwind eventually throws instead of
+	 * discarding it.
 	 */
+	if (error == NULL && fatal && luaext_fatal_latch_available(sandbox)) {
+		luaext_error_latch_host_exception(sandbox, exception);
+		luaext_host_exception_clear(sandbox);
+	}
 
 	latched = luaext_fatal_latch_top(L);
 
@@ -1006,57 +1480,19 @@ ZEND_COLD ZEND_NORETURN void luaext_raise_string_too_long(lua_State *L, size_t l
 
 bool luaext_error_is_ours(lua_State *L, int index)
 {
-	const luaext_error_ud *error;
-	bool ours;
-
-	/* Full userdata only: a light userdata is a bare pointer with no metatable. */
-	if (lua_type(L, index) != LUA_TUSERDATA) {
-		return false;
-	}
-
 	/*
-	 * Checked before the magic word is read, so that a smaller userdata
-	 * belonging to some other extension is never read past its end.
+	 * Full userdata, size, box magic, sandbox and a live payload. The metatable is not part of
+	 * the proof: a script can remove it from the registry or replace it on the value, and a
+	 * value the extension raised would then no longer be recognised, a fatal one included.
 	 */
-	if (lua_rawlen(L, index) != sizeof(luaext_error_ud)) {
-		return false;
-	}
-
-	error = (const luaext_error_ud *)lua_touserdata(L, index);
-
-	if (error == NULL || error->magic != LUAEXT_ERROR_MAGIC) {
-		return false;
-	}
-
-	if (!lua_checkstack(L, 2)) {
-		return false;
-	}
-
-	index = lua_absindex(L, index);
-
-	if (!lua_getmetatable(L, index)) {
-		return false;
-	}
-
-	/*
-	 * The proof. The magic word only says the memory looks right; identity with
-	 * the registry's own table is what a script cannot reproduce, because it
-	 * can neither read the table out of a userdata nor write it onto one.
-	 */
-	lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_errmt);
-	ours = lua_rawequal(L, -1, -2) != 0;
-	lua_pop(L, 2);
-
-	return ours;
+	return luaext_error_payload(L, index) != NULL;
 }
 
 bool luaext_error_is_fatal(lua_State *L, int index)
 {
-	if (!luaext_error_is_ours(L, index)) {
-		return false;
-	}
+	const luaext_error_ud *error = luaext_error_payload(L, index);
 
-	return ((const luaext_error_ud *)lua_touserdata(L, index))->fatal;
+	return error != NULL && error->fatal;
 }
 
 /* -------------------------------------------------------------------------
@@ -1080,6 +1516,18 @@ static bool luaext_error_is_own_frame(lua_State *L, lua_Debug *frame)
 
 	return function == luaext_error_capture || function == luaext_error_traceback_handler;
 }
+
+/*
+ * Integer keys of one frame table in the traceback kept on an error value.
+ */
+enum luaext_trace_field {
+	LUAEXT_TRACE_SOURCE = 1,
+	LUAEXT_TRACE_WHAT,
+	LUAEXT_TRACE_CURRENT_LINE,
+	LUAEXT_TRACE_NAME,
+	LUAEXT_TRACE_NAME_WHAT,
+	LUAEXT_TRACE_LINE_DEFINED,
+};
 
 /*
  * Record the erroring stack on the error value, innermost frame first, in the
@@ -1116,35 +1564,37 @@ static void luaext_error_attach_trace(lua_State *L, int error_index)
 	while (captured < LUAEXT_ERROR_TRACE_FRAMES && lua_getstack(L, level, &frame)) {
 		lua_getinfo(L, "Slnt", &frame);
 
-		lua_createtable(L, 0, 6);
+		lua_createtable(L, 6, 0);
 
 		/*
+		 * Integer keys, not names: the host reads the frame back outside any
+		 * protected call, where a name that is not already interned would have
+		 * to be allocated, and a refused allocation there reaches the panic
+		 * handler. A raw integer lookup allocates nothing.
+		 *
 		 * short_src, not source: the raw source of a chunk loaded from a string
 		 * is the script text itself, and a traceback is not the place to hand
 		 * the host a megabyte of it.
 		 */
 		lua_pushstring(L, frame.short_src);
-		lua_setfield(L, -2, "source");
+		lua_rawseti(L, -2, LUAEXT_TRACE_SOURCE);
 
 		lua_pushstring(L, frame.what != NULL ? frame.what : "");
-		lua_setfield(L, -2, "what");
+		lua_rawseti(L, -2, LUAEXT_TRACE_WHAT);
 
 		lua_pushinteger(L, frame.currentline);
-		lua_setfield(L, -2, "currentLine");
+		lua_rawseti(L, -2, LUAEXT_TRACE_CURRENT_LINE);
 
 		if (frame.name != NULL) {
 			lua_pushstring(L, frame.name);
-		} else {
-			lua_pushnil(L);
+			lua_rawseti(L, -2, LUAEXT_TRACE_NAME);
 		}
 
-		lua_setfield(L, -2, "name");
-
 		lua_pushstring(L, frame.namewhat != NULL ? frame.namewhat : "");
-		lua_setfield(L, -2, "nameWhat");
+		lua_rawseti(L, -2, LUAEXT_TRACE_NAME_WHAT);
 
 		lua_pushinteger(L, frame.linedefined);
-		lua_setfield(L, -2, "lineDefined");
+		lua_rawseti(L, -2, LUAEXT_TRACE_LINE_DEFINED);
 
 		lua_rawseti(L, -2, ++captured);
 		level++;
@@ -1177,9 +1627,9 @@ static int luaext_error_capture(lua_State *L)
 
 		/*
 		 * Whatever __tostring returned is the script's, and luaext_error_push()
-		 * copies it into a persistent allocation that the sandbox's accounting
-		 * never sees. Keeping a bounded prefix is what stops one error from
-		 * parking megabytes outside every budget the host set.
+		 * copies it into a persistent allocation that is billed to the sandbox's
+		 * memory ledger when the error is made. Keeping a bounded prefix is what
+		 * stops one error from taking megabytes of the budget the host set.
 		 */
 		if (length > LUAEXT_ERROR_SCRIPT_MESSAGE_MAX) {
 			length = LUAEXT_ERROR_SCRIPT_MESSAGE_MAX;
@@ -1266,36 +1716,43 @@ int luaext_error_traceback_handler(lua_State *L)
  * Surfacing the traceback to PHP
  * ---------------------------------------------------------------------- */
 
-static void luaext_error_push_field(lua_State *L, int frame_index, const char *field)
-{
-	lua_pushstring(L, field);
-	lua_rawget(L, frame_index);
-}
-
-static void luaext_error_copy_string_field(lua_State *L, int frame_index, const char *field,
+/*
+ * Read one string field of a frame table into the PHP frame under `name`.
+ *
+ * Runs outside any protected call, so it only raw-reads an integer key and
+ * only takes a value that is already a string: lua_tolstring on a number would
+ * convert it in place and allocate.
+ */
+static void luaext_error_copy_string_field(lua_State *L, int frame_index,
+										   enum luaext_trace_field field, const char *name,
 										   zval *target, bool nullable)
 {
-	luaext_error_push_field(L, frame_index, field);
-
-	if (lua_type(L, -1) == LUA_TSTRING) {
+	if (lua_rawgeti(L, frame_index, field) == LUA_TSTRING) {
 		size_t length = 0;
 		const char *value = lua_tolstring(L, -1, &length);
 
-		add_assoc_stringl(target, field, value, length);
+		add_assoc_stringl(target, name, value, length);
 	} else if (nullable) {
-		add_assoc_null(target, field);
+		add_assoc_null(target, name);
 	} else {
-		add_assoc_string(target, field, "");
+		add_assoc_string(target, name, "");
 	}
 
 	lua_pop(L, 1);
 }
 
-static void luaext_error_copy_long_field(lua_State *L, int frame_index, const char *field,
+/* Read one integer field of a frame table; anything but a number reads as 0. */
+static void luaext_error_copy_long_field(lua_State *L, int frame_index,
+										 enum luaext_trace_field field, const char *name,
 										 zval *target)
 {
-	luaext_error_push_field(L, frame_index, field);
-	add_assoc_long(target, field, (zend_long)lua_tointeger(L, -1));
+	zend_long value = 0;
+
+	if (lua_rawgeti(L, frame_index, field) == LUA_TNUMBER) {
+		value = (zend_long)lua_tointeger(L, -1);
+	}
+
+	add_assoc_long(target, name, value);
 	lua_pop(L, 1);
 }
 
@@ -1330,12 +1787,17 @@ void luaext_error_trace_to_zval(lua_State *L, int index, zval *out)
 		frame_index = lua_gettop(L);
 
 		array_init_size(&php_frame, 6);
-		luaext_error_copy_string_field(L, frame_index, "source", &php_frame, false);
-		luaext_error_copy_string_field(L, frame_index, "what", &php_frame, false);
-		luaext_error_copy_long_field(L, frame_index, "currentLine", &php_frame);
-		luaext_error_copy_string_field(L, frame_index, "name", &php_frame, true);
-		luaext_error_copy_string_field(L, frame_index, "nameWhat", &php_frame, false);
-		luaext_error_copy_long_field(L, frame_index, "lineDefined", &php_frame);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_SOURCE, "source", &php_frame,
+									   false);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_WHAT, "what", &php_frame,
+									   false);
+		luaext_error_copy_long_field(L, frame_index, LUAEXT_TRACE_CURRENT_LINE, "currentLine",
+									 &php_frame);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_NAME, "name", &php_frame, true);
+		luaext_error_copy_string_field(L, frame_index, LUAEXT_TRACE_NAME_WHAT, "nameWhat",
+									   &php_frame, false);
+		luaext_error_copy_long_field(L, frame_index, LUAEXT_TRACE_LINE_DEFINED, "lineDefined",
+									 &php_frame);
 
 		add_next_index_zval(out, &php_frame);
 		lua_pop(L, 1);
@@ -1593,9 +2055,16 @@ static zend_class_entry *luaext_error_class_for(const luaext_error_ud *error, in
 			return luaext_ce_syntax_error;
 		case LUA_ERRMEM:
 			return luaext_ce_memory_limit_error;
-		case LUA_ERRERR:
-			return luaext_ce_error_handler_error;
 		default:
+			/*
+			 * LUA_ERRERR is among them, on purpose. The handler over a call is ours, and
+			 * whatever of its work can raise (building the trace, the error value's
+			 * __tostring) runs in a protected call of its own, so the one way it fails is
+			 * that too little C stack was left to run it (see luaext_cstack.c): an
+			 * ordinary error of the script's, whose description could not be made. It
+			 * is a catchable RuntimeError, latches nothing, and ErrorHandlerError
+			 * stays reserved.
+			 */
 			return luaext_ce_runtime_error;
 		}
 	}
@@ -1667,6 +2136,18 @@ static zend_string *luaext_error_message_for(lua_State *L, int index, const luae
 	}
 
 	/*
+	 * LUA_ERRERR with no error value of ours: Lua's own "error in error handling"
+	 * string says nothing the host can use. What it means here is that the error was
+	 * raised with too little C stack left to run the handler that describes it.
+	 */
+	if (error == NULL && status == LUA_ERRERR) {
+		return zend_string_init(
+			ZEND_STRL("An error was raised with too little C stack left to describe it (the C "
+					  "stack of this thread or Fiber is nearly used up)"),
+			0);
+	}
+
+	/*
 	 * Only a genuine string is read back. Converting a number would make Lua
 	 * allocate, and LUA_ERRMEM is precisely the case where it cannot — which is
 	 * why this path exists at all rather than calling luaL_tolstring.
@@ -1681,8 +2162,6 @@ static zend_string *luaext_error_message_for(lua_State *L, int index, const luae
 	switch (status) {
 	case LUA_ERRMEM:
 		return zend_string_init(ZEND_STRL("The script exhausted its memory budget"), 0);
-	case LUA_ERRERR:
-		return zend_string_init(ZEND_STRL("A Lua error handler failed while handling an error"), 0);
 	default:
 		break;
 	}
@@ -1726,6 +2205,20 @@ void luaext_note_memory_error(lua_State *L)
 	sandbox->fatal.error.message = NULL;
 	ZVAL_UNDEF(&sandbox->fatal.error.php_exception);
 	sandbox->fatal.set = true;
+}
+
+ZEND_COLD ZEND_NORETURN void luaext_fatal_reraise(lua_State *L)
+{
+	const luaext_sandbox *sandbox = LUAEXT_SB(L);
+	luaext_err_kind kind = LUAEXT_ERR_ABORT;
+
+	if (sandbox != NULL && sandbox->fatal.set) {
+		kind = sandbox->fatal.error.kind;
+	}
+
+	/* The latch is taken, so this only supplies a marker for the unwind. */
+	luaext_error_raise(L, kind, true, "%s",
+					   "the call already hit a limit that scripts may not catch");
 }
 
 void luaext_fatal_clear(luaext_sandbox *sandbox)
@@ -1780,7 +2273,19 @@ int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_co
 {
 	bool latched_before = sandbox->fatal.set;
 	uint64_t finalizers_before = sandbox->finalizer_starts;
-	int status = lua_pcall(L, argument_count, result_count, 0);
+	int outer_no_raise_depth = sandbox->no_raise_depth;
+	int status;
+
+	/*
+	 * Lifted for exactly the length of the protected call, as luaext_pcall_host() does: a
+	 * raise inside it ends at this lua_pcall and strands nothing the frames above own. A
+	 * host callback that makes one of these calls (a nested eval(), a registration) is
+	 * itself inside a frame that owns values, and the interpreter raises in here for the
+	 * string limit as much as for the memory one.
+	 */
+	sandbox->no_raise_depth = 0;
+	status = lua_pcall(L, argument_count, result_count, 0);
+	sandbox->no_raise_depth = outer_no_raise_depth;
 
 	/*
 	 * Only a memory latch this call's own allocation set is this call's to clear. One
@@ -1796,6 +2301,56 @@ int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_co
 	}
 
 	return status;
+}
+
+int luaext_pcall_host(luaext_sandbox *sandbox, lua_State *L, int argument_count, int result_count,
+					  int handler_index)
+{
+	int outer_no_raise_depth = sandbox->no_raise_depth;
+	int status;
+
+	sandbox->no_raise_depth = 0;
+	status = lua_pcall(L, argument_count, result_count, handler_index);
+	sandbox->no_raise_depth = outer_no_raise_depth;
+
+	return status;
+}
+
+/*
+ * Throws the object in `rethrown` (one reference, consumed) as what the call ends with.
+ * Whatever is pending is taken off the engine first and meets it afterwards, the call's
+ * own on top: zend_throw_exception_object() chains what is pending beneath the new
+ * exception, and when the chains share any exception (a cached connection error wrapped
+ * anew) the engine releases the pending one while it is still EG(exception), which ends
+ * the request with "Attempt to destruct pending exception" if its class has a destructor.
+ */
+static void luaext_error_throw_over_pending(luaext_sandbox *sandbox, zval *rethrown)
+{
+	zend_object *pending = EG(exception);
+	const zend_op *pending_opline = EG(opline_before_exception);
+	zend_object *top;
+
+	if (pending == NULL) {
+		zend_throw_exception_object(rethrown);
+
+		return;
+	}
+
+	EG(exception) = NULL;
+	zend_throw_exception_object(rethrown);
+	top = EG(exception);
+
+	if (top == NULL) {
+		/* Not a Throwable: nothing was thrown, and what was pending stays. */
+		EG(exception) = pending;
+		EG(opline_before_exception) = pending_opline;
+
+		return;
+	}
+
+	EG(exception) = NULL;
+	luaext_exception_meet(sandbox, &top, pending, LUAEXT_MEET_TOP_STAYS);
+	EG(exception) = top;
 }
 
 bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int status)
@@ -1845,7 +2400,7 @@ bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int statu
 		thrown = Z_OBJ(rethrown);
 
 		luaext_error_attach(thrown, sandbox, &trace);
-		zend_throw_exception_object(&rethrown);
+		luaext_error_throw_over_pending(sandbox, &rethrown);
 	} else {
 		zend_string *message;
 
@@ -1868,6 +2423,41 @@ bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int statu
 	}
 
 	luaext_fatal_clear(sandbox);
+
+	return true;
+}
+
+bool luaext_error_throw_unless_memory(luaext_sandbox *sandbox, lua_State *L, int status,
+									  const char *what)
+{
+	const char *message;
+
+	if (status == LUA_ERRMEM) {
+		return false;
+	}
+
+	/*
+	 * A breach the sandbox has latched, or an error value of the extension's own (a
+	 * string above maxStringLength, a refused feature, a host exception) keeps the class
+	 * and the fatal flag it carries: it goes the ordinary way. Only Lua's plain strings
+	 * are a generic RuntimeError. The callers hold a latch scope, so a latch seen here is
+	 * this operation's and not an outer call's.
+	 */
+	if ((sandbox != NULL && sandbox->fatal.set) ||
+		(lua_gettop(L) > 0 && luaext_error_is_ours(L, -1))) {
+		luaext_error_throw_from_lua(sandbox, L, status);
+
+		return true;
+	}
+
+	/* lua_tostring(), not luaL_tolstring(): there is no protected call around this. */
+	message = lua_gettop(L) > 0 ? lua_tostring(L, -1) : NULL;
+	zend_throw_exception_ex(luaext_ce_runtime_error, 0, "%s: %s", what,
+							message != NULL ? message : "the interpreter failed");
+
+	if (lua_gettop(L) > 0) {
+		lua_pop(L, 1);
+	}
 
 	return true;
 }
@@ -1917,7 +2507,7 @@ void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int stat
 	}
 
 	if (luaext_error_is_ours(L, -1)) {
-		error = (const luaext_error_ud *)lua_touserdata(L, -1);
+		error = luaext_error_payload(L, -1);
 	}
 
 	luaext_error_trace_to_zval(L, -1, &trace);
@@ -1934,7 +2524,7 @@ void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int stat
 		thrown = Z_OBJ(rethrown);
 
 		luaext_error_attach(thrown, sandbox, &trace);
-		zend_throw_exception_object(&rethrown);
+		luaext_error_throw_over_pending(sandbox, &rethrown);
 	} else {
 		zend_string *message = luaext_error_message_for(L, -1, error, status);
 

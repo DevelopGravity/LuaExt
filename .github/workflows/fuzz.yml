@@ -81,9 +81,9 @@ jobs:
               echo "::warning::expected fuzz binary '$target' not found after 'make' in fuzz/ — check fuzz/Makefile's output naming convention."
               continue
             fi
-            mkdir -p "fuzz/corpus/$name"
+            mkdir -p "fuzz/corpus/$name" fuzz/crashes
             echo "::group::$name (${LUAEXT_FUZZ_SECONDS}s)"
-            "$target" -max_total_time="$LUAEXT_FUZZ_SECONDS" "fuzz/corpus/$name" || status=$?
+            "$target" -max_total_time="$LUAEXT_FUZZ_SECONDS" -artifact_prefix=fuzz/crashes/ "fuzz/corpus/$name" || status=$?
             echo "::endgroup::"
           done
           exit "$status"
@@ -93,9 +93,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashes
-          path: |
-            fuzz/crash-*
-            fuzz/leak-*
-            fuzz/timeout-*
+          path: fuzz/crashes/
           if-no-files-found: ignore
           retention-days: 14

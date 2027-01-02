@@ -18,6 +18,7 @@
 #include "luaext_alloc.h"
 #include "luaext_config.h"
 #include "luaext_convert.h"
+#include "luaext_cstack.h"
 #include "luaext_defer.h"
 #include "luaext_error.h"
 #include "luaext_exec.h"
@@ -39,6 +40,7 @@
 #include <stdlib.h>
 
 #include <Zend/zend_enum.h>
+#include <Zend/zend_weakrefs.h>
 #include <Zend/zend_exceptions.h>
 #include <Zend/zend_extensions.h>
 #include <ext/random/php_random.h>
@@ -79,6 +81,25 @@ static bool luaext_sandbox_check_open(const luaext_sandbox *sandbox)
 {
 	if (sandbox->closed) {
 		zend_throw_exception(luaext_ce_closed_sandbox_error, "The sandbox has been closed", 0);
+		return false;
+	}
+
+	return true;
+}
+
+/*
+ * Reject use of a sandbox whose constructor has not finished: running (host code it
+ * runs, an autoloader, is refused entry) or never run. A closed one reports itself as
+ * closed first, which is what a sandbox whose constructor failed is.
+ */
+static bool luaext_sandbox_check_constructed(const luaext_sandbox *sandbox)
+{
+	if (sandbox->construction != LUAEXT_CONSTRUCTION_DONE) {
+		zend_throw_exception(luaext_ce_configuration_error,
+							 sandbox->construction == LUAEXT_CONSTRUCTION_RUNNING
+								 ? "The sandbox is still being constructed"
+								 : "The sandbox has not been constructed",
+							 0);
 		return false;
 	}
 
@@ -247,7 +268,9 @@ static void luaext_sandbox_reclaim_after_bailout(luaext_sandbox *sandbox, bool s
 	(void)state_closed;
 
 	luaext_defer_discard(sandbox);
+	luaext_owned_release_all(sandbox, false);
 	luaext_proxy_shutdown(sandbox);
+	luaext_convert_refs_shutdown(sandbox);
 
 	/* Runs no host code and is idempotent; a bailout in output shutdown skips it. */
 	luaext_profiler_shutdown(sandbox);
@@ -261,7 +284,66 @@ static void luaext_sandbox_reclaim_after_bailout(luaext_sandbox *sandbox, bool s
 	ZVAL_UNDEF(&sandbox->config_zv);
 }
 
-void luaext_sandbox_close(luaext_sandbox *sandbox)
+bool luaext_sandbox_any_call_open(const luaext_sandbox *sandbox)
+{
+	if (sandbox != NULL && sandbox->in_lua > 0) {
+		return true;
+	}
+
+	for (const luaext_sandbox *other = LUAEXT_G(live_sandboxes); other != NULL;
+		 other = other->live_next) {
+		if (other->in_lua > 0) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * The exception a destroyed sandbox's close holds aside while it runs host code (see
+ * luaext_sandbox_dtor_object): `top` is one reference owned by the close, the chain of the
+ * exception that was under way with what the close's steps threw above it. NULL means the
+ * close runs the plain way. After each step the close takes what the step left pending off
+ * the engine and chains it above `top`, so the next step runs with nothing pending.
+ */
+typedef struct {
+	zend_object *volatile top;
+	const luaext_user_frame_guard *guard;
+} luaext_close_aside;
+
+/*
+ * Ends a step of a close that holds an exception aside: whatever the step left pending
+ * meets `top` through luaext_exception_meet (the newest above, an exit above everything), and
+ * the frame is armed again for the next step, as PHP does before each destructor it runs.
+ */
+static void luaext_sandbox_close_settle(luaext_sandbox *sandbox, luaext_close_aside *aside)
+{
+	zend_object *thrown;
+
+	if (aside == NULL) {
+		return;
+	}
+
+	thrown = EG(exception);
+
+	if (thrown != NULL) {
+		zend_object *above = aside->top;
+
+		EG(exception) = NULL;
+
+		if (above == NULL) {
+			aside->top = thrown;
+		} else {
+			luaext_exception_meet(sandbox, &above, thrown, LUAEXT_MEET_DESTRUCTION_ORDER);
+			aside->top = above;
+		}
+	}
+
+	luaext_user_frame_rearm(aside->guard);
+}
+
+static void luaext_sandbox_close_with(luaext_sandbox *sandbox, luaext_close_aside *aside)
 {
 	lua_State *volatile L = NULL;
 	volatile bool lua_closed = false;
@@ -300,13 +382,28 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		 * aborting the close.
 		 */
 		luaext_timers_detach(sandbox);
+
+		/*
+		 * The configuration is queued FIRST, before the references the sandbox holds of the
+		 * objects in it (file system, module resolver, output callback). Released first, it
+		 * drops only its own references; each of those objects is then released on its own,
+		 * and what its destructor throws meets the rest under the rule for the order. Queued
+		 * after them it would be the last reference to all of them at once, and PHP orders
+		 * what they throw. Queueing cannot fail, and the final drain releases it.
+		 */
+		if (Z_TYPE(sandbox->config_zv) != IS_UNDEF) {
+			luaext_defer_zval(sandbox, &sandbox->config_zv);
+		}
+
 		luaext_output_shutdown(sandbox);
+		luaext_sandbox_close_settle(sandbox, aside);
 		luaext_vfs_shutdown(sandbox);
 		luaext_require_shutdown(sandbox);
 		luaext_profiler_shutdown(sandbox);
 
 		/* Deferred with the rest, so a retained exception is drained rather than leaked. */
 		luaext_fatal_clear(sandbox);
+		luaext_sandbox_close_settle(sandbox, aside);
 
 		L = sandbox->L;
 		sandbox->L = NULL;
@@ -318,10 +415,13 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		 * in_lua counts entries into the interpreter and is decremented by the
 		 * bracket that incremented it -- so reaching here with it above zero means
 		 * that bracket never ran, which means something longjmp'd straight over it.
-		 * PHP does exactly that: a fatal error, PHP's own memory_limit, and
-		 * max_execution_time all zend_bailout, and a bailout runs no C cleanup, so
-		 * it leaves the Lua VM frames on the C stack and this sandbox's bookkeeping
-		 * describing a call that is still notionally in progress.
+		 * PHP does exactly that: a fatal error (E_USER_ERROR, say) and
+		 * max_execution_time zend_bailout, and a bailout runs no C cleanup, so it
+		 * leaves the Lua VM frames on the C stack and this sandbox's bookkeeping
+		 * describing a call that is still notionally in progress. (PHP's own
+		 * memory_limit is not one in PHP 8.5 and 8.6: it is a delayed error that
+		 * unwinds like exit() -- zend_handle_delayed_oom() -- and only the hard
+		 * limit past it is a bailout.)
 		 *
 		 * lua_close() on such a state walks a CallInfo chain whose C frames are gone
 		 * and runs every pending __gc finaliser -- which is untrusted Lua -- against
@@ -330,7 +430,7 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		 *
 		 * So the heap is deliberately leaked, for exactly the reason the panic path
 		 * above leaks it: it is malloc'd rather than emalloc'd, so PHP's allocator
-		 * will not reclaim it, and the process pays for the life of the request.
+		 * will not reclaim it, and the process pays for the rest of its life.
 		 * (Under luaext.use_zend_mm the blocks are request memory and the arena
 		 * reclaims them at shutdown -- the abandonment is the same, only the
 		 * bill's lifetime differs.) That is the price of a condition that should
@@ -354,46 +454,130 @@ void luaext_sandbox_close(luaext_sandbox *sandbox)
 		if (L != NULL && sandbox->in_lua == 0 && !sandbox->panicked) {
 			lua_close(L);
 			lua_closed = true;
-		} else if (L != NULL) {
-			/*
-			 * The abandoned state's finalisers will never run, so the PHP
-			 * references its proxies hold would leak with the heap. The heap's
-			 * loss is the price documented above; the objects need not be —
-			 * the live-proxy list knows each one, and the leaked heap is
-			 * precisely what keeps those payloads valid to read.
-			 */
-			luaext_proxy_release_abandoned(sandbox);
+			luaext_sandbox_close_settle(sandbox, aside);
 		}
 
 		/*
-		 * After lua_close(), which is the whole point: closing runs every pending
-		 * finaliser, and those hand their PHP references here rather than releasing
-		 * them mid-sweep. By this line the state does not exist, so a __destruct
-		 * released below cannot re-enter it -- the sandbox is already marked closed,
-		 * so one that touches it gets a ClosedSandboxError rather than undefined
-		 * behaviour.
+		 * The proxies the finalisers never reached (an abandoned state's, or those whose
+		 * metatable lost its __gc under debugMutate): the list owns every payload, so this
+		 * is where they are released, each delisted before its destructor runs so an exit()
+		 * or a throw cannot see it twice. Before the final drain, so what they defer is
+		 * drained.
 		 */
-		luaext_defer_shutdown(sandbox);
+		luaext_proxy_release_abandoned(sandbox);
+		luaext_sandbox_close_settle(sandbox, aside);
+
+		/*
+		 * Every host resource a userdata stood for whose finaliser never ran (an
+		 * error value's retained exception, a callable's references): those
+		 * payloads belong to the sandbox, not to Lua, and are released here once.
+		 * Before the drain, so what they defer is drained.
+		 */
+		luaext_owned_release_all(sandbox, true);
+		luaext_sandbox_close_settle(sandbox, aside);
+
+		/* The shared record every released file handle points at is never written;
+		 * a released handle that was written would have lost its string for good. */
+		LUAEXT_ASSERT(sandbox->vfs_dead_resources.path == NULL &&
+					  sandbox->vfs_dead_resources.buffer == NULL &&
+					  sandbox->vfs_dead_resources.buffer_charged == 0);
+
+		/*
+		 * After lua_close(): closing runs every pending finaliser, and those hand their
+		 * PHP references to the queue rather than releasing them mid-sweep. The state no
+		 * longer exists, so a __destruct released here cannot re-enter it: the sandbox is
+		 * marked closed and a destructor that touches it gets a ClosedSandboxError. This is
+		 * the one place that releases everything, whatever exit is pending.
+		 */
+		if (aside != NULL) {
+			/* The drain takes what is pending as the chain it adds to, and leaves the result pending. */
+			EG(exception) = aside->top;
+			aside->top = NULL;
+			luaext_defer_final_drain_later_above(sandbox);
+		} else {
+			luaext_defer_final_drain(sandbox);
+		}
 
 		/* After the drain: registry records are never read by finalisers, and the
 		 * proxy GC list they anchor is gone with the state. */
 		luaext_proxy_shutdown(sandbox);
+		luaext_convert_refs_shutdown(sandbox);
 
 		if (sandbox->claimed_globals != NULL) {
 			zend_hash_destroy(sandbox->claimed_globals);
 			pefree(sandbox->claimed_globals, 1);
 			sandbox->claimed_globals = NULL;
 		}
-
-		zval_ptr_dtor(&sandbox->config_zv);
-		ZVAL_UNDEF(&sandbox->config_zv);
 	}
 	zend_catch
 	{
 		luaext_sandbox_reclaim_after_bailout(sandbox, lua_closed);
+
+		/*
+		 * The exception held aside is dropped, not released and not given back: a bailout is
+		 * unwinding, no destructor may run, and PHP does the same with the one it sets aside
+		 * around a destructor (it stays in the C frame that was cut off). The object store
+		 * frees it at the end of the request without running its destructor.
+		 */
+		if (aside != NULL) {
+			aside->top = NULL;
+		}
+
 		zend_bailout();
 	}
 	zend_end_try();
+}
+
+void luaext_sandbox_close_keeping_pending(luaext_sandbox *sandbox)
+{
+	luaext_sandbox_close_with(sandbox, NULL);
+}
+
+/*
+ * The close that ends a sandbox, by destruction, close() or the shutdown sweep. Whatever
+ * it throws is chained as PHP chains the exceptions of destructors that run one after the
+ * other: the newest on top, and the exception under way, if one is pending, at the bottom
+ * (luaext_exception_meet with LUAEXT_MEET_DESTRUCTION_ORDER, which also keeps a fatal
+ * exception above a catchable one while a call into Lua is open). Every step runs with
+ * nothing pending, so the engine does not refuse host code.
+ *
+ * An exit pending is left pending as it is: it ends the request, and nothing is delivered
+ * after it. The frame is the PHP user frame that released the sandbox (a function's end, an
+ * unset(), a destroyed Fiber) or an internal one (close(), the collector), and the guard
+ * puts a user frame where PHP puts it for a destructor (luaext_user_frame_guard); the last
+ * drain's own guard nests inside it.
+ */
+void luaext_sandbox_close(luaext_sandbox *sandbox)
+{
+	zend_object *under_way = EG(exception);
+	luaext_user_frame_guard guard;
+	luaext_close_aside aside;
+
+	if (sandbox->closed) {
+		return;
+	}
+
+	if (under_way != NULL && (zend_is_unwind_exit(under_way) || zend_is_graceful_exit(under_way))) {
+		luaext_sandbox_close_with(sandbox, NULL);
+
+		return;
+	}
+
+	luaext_user_frame_begin(&guard);
+
+	aside.top = under_way;
+	aside.guard = &guard;
+	EG(exception) = NULL;
+
+	luaext_sandbox_close_with(sandbox, &aside);
+
+	/* A close that returned before its last drain: nothing of it is pending, so the original is. */
+	if (aside.top != NULL) {
+		EG(exception) = aside.top;
+		aside.top = NULL;
+	}
+
+	luaext_user_frame_end(&guard);
 }
 
 /* -------------------------------------------------------------------------
@@ -426,13 +610,31 @@ static zend_object *luaext_sandbox_create_object(zend_class_entry *ce)
  */
 static void luaext_sandbox_dtor_object(zend_object *object)
 {
-	luaext_sandbox_close(luaext_sandbox_from_obj(object));
+	luaext_sandbox *sandbox = luaext_sandbox_from_obj(object);
+
+	luaext_sandbox_close(sandbox);
+
 	zend_objects_destroy_object(object);
 }
 
 static void luaext_sandbox_free_object(zend_object *object)
 {
-	luaext_sandbox_close(luaext_sandbox_from_obj(object));
+	luaext_sandbox *sandbox = luaext_sandbox_from_obj(object);
+
+	/*
+	 * Host code can still run from this close when the destructor phase was skipped for the
+	 * object, and it may then reach the object through a WeakReference or a WeakMap, which
+	 * zend_object_std_dtor() clears only afterwards. They are cleared first, and the flag with
+	 * them: the engine clears again when it is set, and a debug PHP asserts the entry is gone.
+	 * A constructor that failed closes the sandbox itself, so this is a backstop.
+	 */
+	if (GC_FLAGS(object) & IS_OBJ_WEAKLY_REFERENCED) {
+		zend_weakrefs_notify(object);
+		GC_DEL_FLAGS(object, IS_OBJ_WEAKLY_REFERENCED);
+	}
+
+	luaext_sandbox_close(sandbox);
+
 	zend_object_std_dtor(object);
 }
 
@@ -508,14 +710,18 @@ void luaext_sandbox_startup(void)
 
 /*
  * The handlers the gate replaced, one table per class, keyed by the method's name
- * string (interned, so the pointer is its identity). A table of our own rather
- * than the function's reserved[] slots: those are a small shared pool
- * (zend_get_resource_handle() answers -1 once extensions have used it up). The key
- * is not the zend_function: a closure made from a method (`$sandbox->eval(...)`,
- * Closure::fromCallable(), ReflectionMethod::getClosure()) carries a memcpy of the
- * function, so its address differs while its scope and name are unchanged. The name
- * alone is not enough, since Sandbox::call and LuaFunction::call share one, hence a
- * table per scope. Filled once at startup and only read afterwards.
+ * text. Not by the name string's address: opcache moves internal function names into
+ * shared memory after startup, so the pointer a method carries at call time is not
+ * the one it carried when it was installed, and an address-keyed lookup misses every
+ * time. The text is the same either way, and each table owns a persistent copy of
+ * its keys. A table of our own rather than the function's reserved[] slots: those are
+ * a small shared pool (zend_get_resource_handle() answers -1 once extensions have
+ * used it up). The key is not the zend_function: a closure made from a method
+ * (`$sandbox->eval(...)`, Closure::fromCallable(), ReflectionMethod::getClosure())
+ * carries a memcpy of the function, so its address differs while its scope and name
+ * are unchanged. The name alone is not enough, since Sandbox::call and
+ * LuaFunction::call share one, hence a table per scope. Filled once at startup and
+ * only read afterwards.
  */
 #define LUAEXT_ENTRY_GATE_CLASSES 2
 
@@ -564,10 +770,9 @@ static luaext_sandbox *luaext_entry_gate_sandbox(const zval *self)
 static ZEND_NAMED_FUNCTION(luaext_entry_gate)
 {
 	HashTable *table = luaext_entry_gate_table(EX(func));
-	zif_handler original = table != NULL
-							   ? (zif_handler)zend_hash_index_find_ptr(
-									 table, (zend_ulong)(uintptr_t)EX(func)->common.function_name)
-							   : NULL;
+	zif_handler original =
+		table != NULL ? (zif_handler)zend_hash_find_ptr(table, EX(func)->common.function_name)
+					  : NULL;
 	luaext_sandbox *sandbox;
 	bool reentry;
 
@@ -595,7 +800,7 @@ static ZEND_NAMED_FUNCTION(luaext_entry_gate)
 	}
 }
 
-void luaext_entry_gate_install(void)
+zend_result luaext_entry_gate_install(void)
 {
 	zend_class_entry *classes[] = {luaext_ce_sandbox, luaext_ce_lua_function};
 	zend_function *method;
@@ -613,13 +818,19 @@ void luaext_entry_gate_install(void)
 				continue;
 			}
 
-			zend_hash_index_add_ptr(luaext_entry_gate_table(method),
-									(zend_ulong)(uintptr_t)method->common.function_name,
-									(void *)method->internal_function.handler);
+			if (zend_hash_str_add_ptr(luaext_entry_gate_table(method),
+									  ZSTR_VAL(method->common.function_name),
+									  ZSTR_LEN(method->common.function_name),
+									  (void *)method->internal_function.handler) == NULL) {
+				return FAILURE;
+			}
+
 			method->internal_function.handler = luaext_entry_gate;
 		}
 		ZEND_HASH_FOREACH_END();
 	}
+
+	return SUCCESS;
 }
 
 void luaext_entry_gate_shutdown(void)
@@ -662,6 +873,20 @@ const zend_function_entry luaext_debug_functions[] = {
  * Lifecycle methods
  * ---------------------------------------------------------------------- */
 
+/*
+ * A constructor that fails after the interpreter exists closes the sandbox there and then:
+ * the object may outlive the failure (a backtrace, an autoloader), and nobody may use a
+ * half-built one. The exception being thrown stays the one the host receives (the close
+ * sets it aside while destructors run and puts it back on top).
+ */
+static void luaext_sandbox_fail_construction(luaext_sandbox *sandbox)
+{
+	/* Nothing could enter while the constructor ran, so no call is open. */
+	LUAEXT_ASSERT(sandbox->in_lua == 0 && sandbox->in_php == 0);
+	luaext_sandbox_close_keeping_pending(sandbox);
+	sandbox->construction = LUAEXT_CONSTRUCTION_DONE;
+}
+
 ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 {
 	zval *config = NULL;
@@ -680,11 +905,42 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 	 * new state could never be torn down and the object would be freed while
 	 * still linked into the per-thread live list.
 	 */
+	if (sandbox->construction == LUAEXT_CONSTRUCTION_RUNNING) {
+		zend_throw_exception(luaext_ce_configuration_error,
+							 "The sandbox is still being constructed", 0);
+		RETURN_THROWS();
+	}
+
 	if (sandbox->L != NULL || sandbox->closed) {
 		zend_throw_exception(luaext_ce_configuration_error,
 							 "The sandbox has already been constructed", 0);
 		RETURN_THROWS();
 	}
+
+	/*
+	 * The interpreter runs on the C stack of the thread or Fiber it is created on. Asked
+	 * before anything is built, so that a stack too small is named as that and not found
+	 * halfway as a failure that looks like a limit of the script's.
+	 */
+	{
+		size_t stack_available;
+		size_t stack_needed;
+
+		if (!luaext_c_stack_has_room_to_start(&stack_available, &stack_needed)) {
+			zend_throw_exception_ex(
+				luaext_ce_configuration_error, 0,
+				"Cannot create a sandbox: the C stack of this thread or Fiber is too small "
+				"(%zu bytes are left above PHP's limit, %zu are needed). Create it on a larger "
+				"stack, for instance with a bigger fiber.stack_size (docs/platform-support.md, "
+				"\"C stack\", says what a build needs)",
+				stack_available, stack_needed);
+			RETURN_THROWS();
+		}
+	}
+
+	/* Set before any host code can run (the config's resolution, the autoloader), so that
+	 * none of it can construct this object again or enter it. */
+	sandbox->construction = LUAEXT_CONSTRUCTION_RUNNING;
 
 	/*
 	 * A NULL config resolves to the untrusted baseline, so an unconfigured
@@ -693,6 +949,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 	 * quietly do not mean what the host asked for.
 	 */
 	if (!luaext_config_resolve(config, &sandbox->policy)) {
+		sandbox->construction = LUAEXT_CONSTRUCTION_NEW;
 		RETURN_THROWS();
 	}
 
@@ -728,6 +985,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 
 		zend_throw_exception(luaext_ce_memory_limit_error, "Could not allocate a Lua interpreter",
 							 0);
+		sandbox->construction = LUAEXT_CONSTRUCTION_NEW;
 		RETURN_THROWS();
 	}
 
@@ -762,28 +1020,34 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 							 "This sandbox's memory limit is too small to hold its own error "
 							 "machinery",
 							 0);
+		luaext_sandbox_fail_construction(sandbox);
 		RETURN_THROWS();
 	}
 
 	/* Before the libraries: os.clock reports billed CPU, and the count hook the
 	 * limits ride on has to be installed before any script can exist. */
 	if (!luaext_timers_attach(sandbox)) {
+		luaext_sandbox_fail_construction(sandbox);
 		RETURN_THROWS();
 	}
 
 	if (!luaext_output_init(sandbox, config)) {
+		luaext_sandbox_fail_construction(sandbox);
 		RETURN_THROWS();
 	}
 
 	if (!luaext_vfs_init_from_config(sandbox, config)) {
+		luaext_sandbox_fail_construction(sandbox);
 		RETURN_THROWS();
 	}
 
 	if (!luaext_require_init_from_config(sandbox, config)) {
+		luaext_sandbox_fail_construction(sandbox);
 		RETURN_THROWS();
 	}
 
 	if (!luaext_openlibs_install(sandbox)) {
+		luaext_sandbox_fail_construction(sandbox);
 		RETURN_THROWS();
 	}
 
@@ -818,11 +1082,13 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 						luaext_ce_configuration_error,
 						"SandboxConfig::$classes must hold non-empty class-name strings", 0);
 					zval_ptr_dtor(&holder);
+					luaext_sandbox_fail_construction(sandbox);
 					RETURN_THROWS();
 				}
 
 				if (!luaext_proxy_register(sandbox, Z_STR_P(class_name), NULL, NULL, NULL)) {
 					zval_ptr_dtor(&holder);
+					luaext_sandbox_fail_construction(sandbox);
 					RETURN_THROWS();
 				}
 			}
@@ -840,6 +1106,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, __construct)
 	luaext_timers_gc_park(sandbox);
 
 	luaext_sandbox_link(sandbox);
+	sandbox->construction = LUAEXT_CONSTRUCTION_DONE;
 }
 
 ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, close)
@@ -857,6 +1124,14 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, close)
 	 * freed by the thread that owns it.
 	 */
 	if (!luaext_sandbox_check_thread(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Refused, not deferred: the constructor goes on using the interpreter after the
+	 * host code (an autoloader) that called this returns. */
+	if (sandbox->construction == LUAEXT_CONSTRUCTION_RUNNING) {
+		zend_throw_exception(luaext_ce_configuration_error,
+							 "The sandbox is still being constructed", 0);
 		RETURN_THROWS();
 	}
 
@@ -1024,10 +1299,52 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, features)
  * are the same ones the ceiling is enforced against.
  * ---------------------------------------------------------------------- */
 
-/* Both guards, in the order every method needs them; see luaext_sandbox.h. */
+/*
+ * The thread and open guards alone, for the methods that must stay answerable
+ * while a call is open in another Fiber. Most read only host-side fields.
+ * stats() also walks the coroutine table on the main state, which is safe
+ * there because the walk pushes and pops in balance, allocates nothing and
+ * runs no PHP or finaliser, so it cannot interleave with the open frames.
+ */
+bool luaext_sandbox_check_reachable(const luaext_sandbox *sandbox)
+{
+	return luaext_sandbox_check_thread(sandbox) && luaext_sandbox_check_open(sandbox) &&
+		   luaext_sandbox_check_constructed(sandbox);
+}
+
+/* The Fiber rule of luaext_sandbox_check_usable(). */
+static bool luaext_sandbox_check_not_busy(const luaext_sandbox *sandbox)
+{
+	if (sandbox->in_lua > 0 && (const void *)EG(active_fiber) != sandbox->lua_fiber) {
+		zend_throw_exception(luaext_ce_configuration_error,
+							 "This sandbox is busy: a call into it is still open in another Fiber",
+							 0);
+		return false;
+	}
+
+	return true;
+}
+
+bool luaext_sandbox_check_building(const luaext_sandbox *sandbox)
+{
+	return luaext_sandbox_check_thread(sandbox) && luaext_sandbox_check_open(sandbox) &&
+		   luaext_sandbox_check_not_busy(sandbox);
+}
+
+/*
+ * Every guard, in the order every method that touches the interpreter needs
+ * them; see luaext_sandbox.h.
+ *
+ * The last one is the Fiber rule. A callback that suspends its Fiber leaves its
+ * Lua and C frames open on that Fiber's stack, and anything else that works the
+ * same lua_State meanwhile is unwound into out of order when the first resumes.
+ * So while a call is open, only the Fiber that made the innermost entry may
+ * enter; a Fiber started from inside a callback is refused too, since nothing
+ * says it will not suspend half-way.
+ */
 bool luaext_sandbox_check_usable(const luaext_sandbox *sandbox)
 {
-	return luaext_sandbox_check_thread(sandbox) && luaext_sandbox_check_open(sandbox);
+	return luaext_sandbox_check_reachable(sandbox) && luaext_sandbox_check_not_busy(sandbox);
 }
 
 /* -------------------------------------------------------------------------
@@ -1168,6 +1485,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, compile)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	if (!luaext_exec_load(sandbox, ZSTR_VAL(code), ZSTR_LEN(code),
 						  luaext_sandbox_chunk_name(chunk_name, "=(load)"), false)) {
 		RETURN_THROWS();
@@ -1224,6 +1546,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, validate)
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
 	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -1314,6 +1641,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, compileBinary)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	if (!luaext_has_cap(&sandbox->policy, LUAEXT_CAP_LOAD_BYTECODE)) {
 		zend_throw_exception(luaext_ce_capability_error,
 							 "Loading precompiled bytecode requires the loadBytecode capability, "
@@ -1383,8 +1715,8 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, compileBinary)
  * The eval() compile cache
  *
  * eval() parses its source on every call and throws the chunk away, which costs
- * an order of magnitude on a chunk of any size (10.2x on 3.8 KB; see
- * docs/performance.md). When the host opts in, the compiled main chunk is kept
+ * a measurable share of the call on a chunk of any size (the measurements are
+ * in docs/performance.md). When the host opts in, the compiled main chunk is kept
  * in a registry table and reused.
  *
  * WHAT THIS DOES NOT HELP: a sandbox built per request, evaluated once, and
@@ -1490,6 +1822,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	resolved_name = luaext_sandbox_chunk_name(chunk_name, "=(eval)");
 	L = luaext_exec_state(sandbox);
 
@@ -1504,18 +1841,30 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 		lua_pushlightuserdata(L, (void *)(uintptr_t)resolved_name);
 		lua_pushlightuserdata(L, (void *)code);
 
+		luaext_fatal_scope key_scope;
+
+		luaext_fatal_scope_enter(sandbox, &key_scope);
 		const void *armed = luaext_internal_arm(sandbox, code);
 		int key_status = luaext_pcall_internal(sandbox, L, 2, 2);
 		luaext_internal_disarm(sandbox, armed);
 
 		if (key_status != LUA_OK) {
-			lua_pop(L, 1);
-			zend_throw_exception(luaext_ce_memory_limit_error,
-								 "Cannot evaluate a chunk: its cache key does not fit in the "
-								 "sandbox's memory budget",
-								 0);
+			/* A refused allocation is the memory limit; anything else (too little C stack)
+			 * is what it is, and a latched breach keeps its class. */
+			if (!luaext_error_throw_unless_memory(sandbox, L, key_status,
+												  "Cannot evaluate a chunk")) {
+				lua_pop(L, 1);
+				zend_throw_exception(luaext_ce_memory_limit_error,
+									 "Cannot evaluate a chunk: its cache key does not fit in the "
+									 "sandbox's memory budget",
+									 0);
+			}
+
+			luaext_fatal_scope_leave(sandbox, &key_scope);
 			RETURN_THROWS();
 		}
+
+		luaext_fatal_scope_leave(sandbox, &key_scope);
 
 		lua_pushvalue(L, -1); /* keep the key; a miss needs it to store under */
 
@@ -1568,6 +1917,12 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, eval)
 
 					if (store_status == LUA_OK) {
 						sandbox->cached_chunks++;
+					} else {
+						/* The refusal left its error value on top of
+						 * [cache][key][chunk]: drop it, so the removals
+						 * below take the cache and the key, as they do after
+						 * a store that worked, and the chunk still runs. */
+						lua_pop(L, 1);
 					}
 				}
 
@@ -1605,6 +1960,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, call)
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
 	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -1649,6 +2009,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, getGlobal)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	if (!luaext_exec_push_path(sandbox, ZSTR_VAL(path), ZSTR_LEN(path))) {
 		RETURN_THROWS();
 	}
@@ -1678,6 +2043,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, setGlobal)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	/*
 	 * Converted before anything is written, so a value with no Lua
 	 * representation costs the host an exception rather than a global that was
@@ -1692,14 +2062,6 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, setGlobal)
 		RETURN_THROWS();
 	}
 }
-
-/* -------------------------------------------------------------------------
- * Pending methods
- *
- * Each of these is a placeholder for a subsystem that is not implemented in
- * this build. Each reports a closed sandbox first, and otherwise refuses
- * plainly.
- * ---------------------------------------------------------------------- */
 
 ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, wrapCallable)
 {
@@ -1730,6 +2092,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, wrapCallable)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	if (!luaext_phpcall_push(sandbox, luaext_exec_state(sandbox), &callback_info.function_name,
 							 name != NULL ? ZSTR_VAL(name) : NULL)) {
 		RETURN_THROWS();
@@ -1753,8 +2120,17 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, registerLibrary)
 
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
-	if (!luaext_sandbox_check_usable(sandbox) ||
-		!luaext_sandbox_global_available(sandbox, ZSTR_VAL(name), ZSTR_LEN(name))) {
+	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* After the recovery: a destructor it runs can register the same name. */
+	if (!luaext_sandbox_global_available(sandbox, ZSTR_VAL(name), ZSTR_LEN(name))) {
 		RETURN_THROWS();
 	}
 
@@ -1783,8 +2159,17 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, registerObject)
 
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
-	if (!luaext_sandbox_check_usable(sandbox) ||
-		!luaext_sandbox_global_available(sandbox, ZSTR_VAL(name), ZSTR_LEN(name))) {
+	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* After the recovery: a destructor it runs can register the same name. */
+	if (!luaext_sandbox_global_available(sandbox, ZSTR_VAL(name), ZSTR_LEN(name))) {
 		RETURN_THROWS();
 	}
 
@@ -1828,6 +2213,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, registerClass)
 		RETURN_THROWS();
 	}
 
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
+		RETURN_THROWS();
+	}
+
 	if (!luaext_proxy_register(sandbox, class_name, methods, lua_name, operators)) {
 		RETURN_THROWS();
 	}
@@ -1843,7 +2233,7 @@ static int luaext_sandbox_clear_global(lua_State *L)
 
 	/* Raw, like every host-side write into the globals table: a script-
 	 * installed _G metamethod must not run unmetered inside a host call. */
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 	lua_pushstring(L, name);
 	lua_pushnil(L);
 	lua_rawset(L, 1);
@@ -1866,6 +2256,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, unregister)
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
 	if (!luaext_sandbox_check_usable(sandbox)) {
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -1896,7 +2291,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, unregister)
 	lua_pushlightuserdata(L, (void *)ZSTR_VAL(name));
 	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	const void *armed = luaext_internal_arm(sandbox, ZSTR_VAL(name));
-	status = lua_pcall(L, 1, 0, 0);
+	status = luaext_pcall_host(sandbox, L, 1, 0, 0);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
@@ -1964,6 +2359,11 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, preloadModule)
 							 "Preloading a module needs the require capability, which this sandbox "
 							 "was not granted",
 							 0);
+		RETURN_THROWS();
+	}
+
+	/* Before anything is read from the interpreter or pushed to it. */
+	if (!luaext_exec_recover_budget(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -2129,7 +2529,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, limits)
 
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
-	if (!luaext_sandbox_check_usable(sandbox)) {
+	if (!luaext_sandbox_check_reachable(sandbox)) {
 		RETURN_THROWS();
 	}
 
@@ -2187,7 +2587,8 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, interrupt)
 	 * airtight from here, because PHP's object refcounts are not atomic; a
 	 * caller racing the last reference away has already lost. The stub says so.
 	 */
-	if (sandbox->owner_thread == luaext_thread_self() && !luaext_sandbox_check_open(sandbox)) {
+	if (sandbox->owner_thread == luaext_thread_self() &&
+		!(luaext_sandbox_check_open(sandbox) && luaext_sandbox_check_constructed(sandbox))) {
 		RETURN_THROWS();
 	}
 
@@ -2202,7 +2603,7 @@ ZEND_METHOD(DevelopGravity_LuaExt_Sandbox, stats)
 
 	sandbox = Z_LUAEXT_SANDBOX_P(ZEND_THIS);
 
-	if (!luaext_sandbox_check_usable(sandbox)) {
+	if (!luaext_sandbox_check_reachable(sandbox)) {
 		RETURN_THROWS();
 	}
 

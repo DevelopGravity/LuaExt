@@ -7,17 +7,25 @@ declare(strict_types=1);
  *
  * Run it from the repository root with the built-in PHP web server:
  *
- *     php -S localhost:8080 examples/playground/index.php
+ *     php -S 127.0.0.1:8080 examples/playground/index.php
  *
- * The extension must already be loaded (it is installed via conf.d on a normal
- * `make install`; do NOT pass -d extension=… on top of that or PHP warns about a
- * double load). GET serves the UI; POST to the same URL runs one JSON action.
+ * With the extension installed and loaded by the PHP configuration, pass no
+ * -d extension=… on top of that (PHP warns about a double load). A build that
+ * is not installed is run with
+ *
+ *     php -n -d extension=/path/to/modules/luaext.so -S 127.0.0.1:8080 examples/playground/index.php
+ *
+ * GET serves the UI; POST to the same URL runs one JSON action.
  *
  * SECURITY: this file refuses to serve anything except loopback clients, and
- * even then it is a development tool only. The "Host classes" panel evaluates
- * real PHP submitted from the browser — that PHP runs with the full privileges
- * of this process and is NOT sandboxed. Only the Lua side of the bridge is
- * sandboxed. Never expose this file beyond localhost.
+ * even then it is a development tool only. A request is also served only when
+ * it comes from this page itself: the Host must be localhost, 127.0.0.1 or
+ * [::1], and a POST must be JSON from the same origin (see
+ * playgroundRequestRefusal()), so another site open in the same browser cannot
+ * make it run anything. The "Host classes" panel evaluates real PHP submitted
+ * from the browser — that PHP runs with the full privileges of this process and
+ * is NOT sandboxed. Only the Lua side of the bridge is sandboxed. Never expose
+ * this file beyond localhost.
  */
 
 use DevelopGravity\LuaExt\Capabilities;
@@ -50,7 +58,7 @@ if (!extension_loaded('luaext')) {
     $advice = sprintf(
         "The luaext extension is not loaded in this PHP (%s, %s).\n\n"
         . "Load it explicitly:\n"
-        . "    php -d extension=modules/luaext.so -S localhost:8080 examples/playground/index.php\n\n"
+        . "    php -d extension=modules/luaext.so -S 127.0.0.1:8080 examples/playground/index.php\n\n"
         . "or install it for this PHP:\n"
         . "    pie install developgravity/lua-ext\n\n"
         . "php.ini in use: %s",
@@ -137,6 +145,119 @@ function assertRequestIsFromLocalhost(): void
         header('Content-Type: text/plain; charset=utf-8');
         echo "Forbidden: the LuaExt playground only serves 127.0.0.1 / ::1.\n";
         exit;
+    }
+}
+
+/**
+ * Decide whether a request comes from the playground's own page: the reason
+ * to refuse it, or null to serve it.
+ *
+ * The page runs the PHP it is sent, and a browser sends requests to
+ * 127.0.0.1 for any site open in it, so the loopback address check alone does
+ * not say who is asking. Each rule closes one way another page could ask:
+ *
+ *  - The Host must be localhost, 127.0.0.1 or [::1] (any port, any case), on
+ *    every request. A name that resolves to a loopback address after the page
+ *    was loaded (DNS rebinding) arrives with that name as Host, and a page
+ *    served under it would be readable by the site that owns the name.
+ *  - A POST must carry a JSON media type. A cross-site form or a "simple"
+ *    fetch can only send text/plain, form or multipart bodies without asking
+ *    the server first; requiring application/json (parameters such as charset
+ *    are fine) means a cross-site request is preflighted, and this file
+ *    answers no preflight.
+ *  - An Origin, when sent, must be this server's own http:// or https:// Host.
+ *    A browser attaches it to cross-origin POSTs, and "null" (sandboxed
+ *    frames, redirects across origins) is never this page.
+ *  - Sec-Fetch-Site, when sent, must be same-origin, or none for a request the
+ *    person typed. A browser sets it itself and a page cannot change it.
+ *
+ * A client that sends none of Origin and Sec-Fetch-Site (curl, a test) passes
+ * those two rules and is held to the Host and Content-Type rules only.
+ *
+ * @param array<string, mixed> $server The request's server variables ($_SERVER).
+ */
+function playgroundRequestRefusal(array $server): ?string
+{
+    $hostHeader = $server['HTTP_HOST'] ?? null;
+
+    if (!is_string($hostHeader) || $hostHeader === '') {
+        return 'Forbidden: the request names no Host.';
+    }
+
+    if (str_starts_with($hostHeader, '[')) {
+        $closing = strpos($hostHeader, ']');
+        $hostName = $closing === false ? $hostHeader : substr($hostHeader, 0, $closing + 1);
+    } else {
+        $hostName = explode(':', $hostHeader, 2)[0];
+    }
+
+    if (!in_array(strtolower($hostName), ['localhost', '127.0.0.1', '[::1]'], true)) {
+        return 'Forbidden: the Host must be localhost, 127.0.0.1 or [::1].';
+    }
+
+    if (($server['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+        return null;
+    }
+
+    $contentType = $server['CONTENT_TYPE'] ?? $server['HTTP_CONTENT_TYPE'] ?? '';
+    $mediaType = is_string($contentType) ? strtolower(trim(explode(';', $contentType, 2)[0])) : '';
+
+    if ($mediaType !== 'application/json') {
+        return 'Forbidden: a POST must have Content-Type application/json.';
+    }
+
+    $origin = $server['HTTP_ORIGIN'] ?? null;
+
+    if ($origin !== null) {
+        $ownOrigins = ['http://' . strtolower($hostHeader), 'https://' . strtolower($hostHeader)];
+
+        if (!is_string($origin) || !in_array(strtolower($origin), $ownOrigins, true)) {
+            return 'Forbidden: the Origin is not this server.';
+        }
+    }
+
+    $fetchSite = $server['HTTP_SEC_FETCH_SITE'] ?? null;
+
+    if ($fetchSite !== null && (!is_string($fetchSite) || !in_array(strtolower($fetchSite), ['same-origin', 'none'], true))) {
+        return 'Forbidden: Sec-Fetch-Site says the request is not from this page.';
+    }
+
+    return null;
+}
+
+/**
+ * Refuse a request that does not come from the playground's own page, before
+ * anything reads its body.
+ */
+function assertRequestIsFromOwnPage(): void
+{
+    $refusal = playgroundRequestRefusal($_SERVER);
+
+    if ($refusal !== null) {
+        http_response_code(403);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo $refusal, "\n";
+        exit;
+    }
+}
+
+/**
+ * Keep another site from framing the page: a frame would let it click through
+ * the page's controls. Sent unless the response already carries them.
+ */
+function sendFramingProtection(): void
+{
+    $present = array_map(
+        static fn (string $line): string => strtolower(explode(':', $line, 2)[0]),
+        headers_list(),
+    );
+
+    if (!in_array('x-frame-options', $present, true)) {
+        header('X-Frame-Options: DENY');
+    }
+
+    if (!in_array('content-security-policy', $present, true)) {
+        header("Content-Security-Policy: frame-ancestors 'none'");
     }
 }
 
@@ -2857,6 +2978,8 @@ PLAYGROUND_HTML;
 // ---------------------------------------------------------------------------
 
 assertRequestIsFromLocalhost();
+assertRequestIsFromOwnPage();
+sendFramingProtection();
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     handlePostRequest();

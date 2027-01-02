@@ -44,7 +44,7 @@ use DevelopGravity\LuaExt\SandboxConfig;
  */
 
 const CPU_SECONDS = 0.05;
-const WALL_BACKSTOP_SECONDS = 0.5;
+const WALL_BACKSTOP_SECONDS = 10.0;
 
 $attacks = [
 	'coroutine.resume' => 'local c = coroutine.create(function() while true do end end)

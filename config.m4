@@ -159,6 +159,7 @@ if test "$PHP_LUAEXT" != "no"; then
      src/luaext_clock.c \
      src/luaext_config.c \
      src/luaext_convert.c \
+     src/luaext_cstack.c \
      src/luaext_corolib.c \
      src/luaext_debuglib.c \
      src/luaext_defer.c \
@@ -171,6 +172,7 @@ if test "$PHP_LUAEXT" != "no"; then
      src/luaext_profiler.c \
      src/luaext_require.c \
      src/luaext_seal.c \
+     src/luaext_secret.c \
      src/luaext_mathlib.c \
      src/luaext_openlibs.c \
      src/luaext_oslib.c \

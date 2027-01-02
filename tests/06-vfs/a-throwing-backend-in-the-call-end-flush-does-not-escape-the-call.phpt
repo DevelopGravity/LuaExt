@@ -1,5 +1,5 @@
 --TEST--
-A backend write() that throws during the call-end flush is cleared, the walk goes on and the call returns
+A backend write() that throws during the call-end flush does not stop the walk, and the call ends with the first exception
 --EXTENSIONS--
 luaext
 --INI--
@@ -45,7 +45,10 @@ try {
 		LUA);
 	echo "eval returned: ", json_encode($result), "\n";
 } catch (Throwable $caught) {
-	echo "ESCAPED: ", get_class($caught), "\n";
+	// The walk's order is the table's, so what is checked is that the exception thrown is the first write()'s.
+	echo "eval threw: ", get_class($caught), "\n";
+	echo "the first write()'s exception on top: ", var_export($caught->getMessage() === 'backend failed on ' . $backend->written[0], true), "\n";
+	echo "the second one beneath it: ", var_export($caught->getPrevious()?->getMessage() === 'backend failed on ' . $backend->written[1], true), "\n";
 }
 
 sort($backend->written);
@@ -53,6 +56,8 @@ echo "flushed: ", implode(",", $backend->written), "\n";
 echo "script continues\n";
 ?>
 --EXPECT--
-eval returned: [1]
+eval threw: RuntimeException
+the first write()'s exception on top: true
+the second one beneath it: true
 flushed: /a,/b
 script continues

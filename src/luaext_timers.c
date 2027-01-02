@@ -446,23 +446,11 @@ void luaext_timers_gc_unpark(luaext_sandbox *sandbox)
 	sandbox->gc_parked = false;
 }
 
-/*
- * The question the patched collector asks before it calls a finaliser (vendored
- * patch 0015). Parking does not stop the collector: it keeps reclaiming host
- * garbage, which is what keeps a host loop bounded when there is no memory
- * ceiling to force an emergency collection. It only defers the finalisers,
- * which are script code, to the next window.
- */
-int luaext_finalizers_deferred(lua_State *L)
+bool luaext_finalizers_would_defer(const luaext_sandbox *sandbox)
 {
-	luaext_sandbox *sandbox = LUAEXT_SB(L);
-
-	if (sandbox == NULL) {
-		return 0;
-	}
-
+	/* Read only by the one frame that parks around a callback's result push. */
 	if (sandbox->gc_parked) {
-		return 1;
+		return true;
 	}
 
 	/*
@@ -479,7 +467,7 @@ int luaext_finalizers_deferred(lua_State *L)
 	 * itself outermost and still defers for its whole window.
 	 */
 	if (sandbox->in_php > 0 || sandbox->in_host_service > 0) {
-		return 1;
+		return true;
 	}
 
 	/*
@@ -489,10 +477,11 @@ int luaext_finalizers_deferred(lua_State *L)
 	 * enter the sandbox with none of the frames above counted. The scope itself
 	 * is the one thing every nested entry that swaps the latch passes through.
 	 */
-	if (sandbox->nested_scope_depth > 0 || sandbox->host_entry_depth > 0) {
-		return 1;
-	}
+	return sandbox->nested_scope_depth > 0 || sandbox->host_entry_depth > 0;
+}
 
+void luaext_finalizers_note_start(luaext_sandbox *sandbox)
+{
 	sandbox->finalizer_starts++;
 
 	/*
@@ -503,13 +492,60 @@ int luaext_finalizers_deferred(lua_State *L)
 	 */
 	luaext_watchdog_host_returned(sandbox->slot);
 	luaext_timers_settle_enforcer(sandbox);
+}
+
+/*
+ * The question the patched collector asks before it calls a finaliser (vendored
+ * patch 0015). Parking does not stop the collector: it keeps reclaiming host
+ * garbage, which is what keeps a host loop bounded when there is no memory
+ * ceiling to force an emergency collection. It only defers the finalisers,
+ * which are script code, to the next window, and every refusal says so, so the
+ * next callback return that may run them does.
+ */
+int luaext_finalizers_deferred(lua_State *L)
+{
+	luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+	if (sandbox == NULL) {
+		return 0;
+	}
+
+	if (luaext_finalizers_would_defer(sandbox)) {
+		if (sandbox->gc_parked) {
+			sandbox->finalizers_refused = true;
+		}
+
+		sandbox->finalizers_awaiting_window = true;
+		sandbox->host_finalizers_awaiting = true;
+		return 1;
+	}
+
+	luaext_finalizers_note_start(sandbox);
 
 	return 0;
+}
+
+/*
+ * The question the patched collector asks after a refusal, to decide whether the
+ * finalisers of the extension's own that run no script code and no host PHP may
+ * run anyway (vendored patch 0022). The only thing that stops them is the park:
+ * an argument or result walk in progress, or no call at all. A host frame does
+ * not, because what they do (hand a reference to the queue, give a charge back)
+ * is what the frame itself may already cause the collector to do. No effect of
+ * its own: nothing is counted, since no script code runs.
+ */
+int luaext_host_finalizers_allowed(lua_State *L)
+{
+	const luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+	return sandbox != NULL && !sandbox->gc_parked && !sandbox->closed;
 }
 
 void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 {
 	frame->gc_was_parked = sandbox->gc_parked;
+	frame->outer_fiber = sandbox->lua_fiber;
+	sandbox->lua_fiber = EG(active_fiber);
 	frame->prev_allow_pause = (uint8_t)(sandbox->allow_pause ? 1 : 0);
 	frame->was_paused = luaext_watchdog_pause_mask(sandbox->slot);
 
@@ -551,11 +587,21 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 			luaext_timers_settle_enforcer(sandbox);
 
 			/*
-			 * The collector stays parked: this entry sits inside a host frame, and
-			 * a finaliser that ran in this window would latch its fatal on this
+			 * The park the callback's pause made is lifted for this entry, and
+			 * put back by leave_lua. The clocks run again here, so the park no
+			 * longer says "nothing bounds the code"; what it would still guard
+			 * (an argument or result walk) is parked by its own frame, and a
+			 * walk cannot be open here, because it runs no script code.
+			 * Finalisers of the script still wait, whatever the park says: this
+			 * entry sits inside a host frame, so luaext_finalizers_would_defer()
+			 * answers yes and one that ran here would latch its fatal on this
 			 * nested call's scope instead of the outer call's. They run once the
-			 * frame has returned into the outermost window.
+			 * frame has returned into the outermost window. What the park keeps
+			 * from the collector is only the finalisers of the extension's own
+			 * that touch no script value (vendored patch 0022), which is
+			 * what keeps one long callback from filling the budget.
 			 */
+			luaext_timers_gc_unpark(sandbox);
 		} else {
 			/*
 			 * Nothing was paused (billHostTime), so resume() did not run. If the
@@ -572,6 +618,8 @@ void luaext_timers_enter_lua(luaext_sandbox *sandbox, luaext_watch_frame *frame)
 
 void luaext_timers_leave_lua(luaext_sandbox *sandbox, const luaext_watch_frame *frame)
 {
+	sandbox->lua_fiber = frame->outer_fiber;
+
 	if (sandbox->in_lua > 0) {
 		sandbox->in_lua--;
 	}
@@ -632,13 +680,55 @@ bool luaext_timers_may_pause(const luaext_sandbox *sandbox)
 	return sandbox->allow_pause;
 }
 
+void luaext_timers_read_clocks(const luaext_sandbox *sandbox, luaext_watch_reading *reading)
+{
+	luaext_watchdog_read(sandbox->slot, reading);
+}
+
+const luaext_watch_reading *luaext_timers_way_out(const luaext_sandbox *sandbox,
+												  const uint32_t *depth, uint8_t mask,
+												  luaext_watch_reading *storage)
+{
+	/* Used by the span when it is the outermost one, and by the pause when the
+	 * crossing really pauses (the same test luaext_timers_pause_at() makes). */
+	if (*depth != 0 && (mask == 0 || !sandbox->allow_pause)) {
+		return NULL;
+	}
+
+	luaext_timers_read_clocks(sandbox, storage);
+
+	return storage;
+}
+
+const luaext_watch_reading *luaext_timers_way_back(const luaext_sandbox *sandbox,
+												   const struct luaext_host_span *span,
+												   luaext_watch_reading *storage)
+{
+	/* Used by the span when it is the outermost one, and by the reopen when
+	 * anything is paused. The mask is read now, after the host code, which may
+	 * have changed it. */
+	if (!span->outermost && luaext_watchdog_pause_mask(sandbox->slot) == 0) {
+		return NULL;
+	}
+
+	luaext_timers_read_clocks(sandbox, storage);
+
+	return storage;
+}
+
 bool luaext_timers_pause(luaext_sandbox *sandbox, uint8_t mask)
+{
+	return luaext_timers_pause_at(sandbox, mask, NULL);
+}
+
+bool luaext_timers_pause_at(luaext_sandbox *sandbox, uint8_t mask,
+							const luaext_watch_reading *reading)
 {
 	if (!sandbox->allow_pause || mask == 0) {
 		return false;
 	}
 
-	luaext_watchdog_pause(sandbox->slot, mask);
+	luaext_watchdog_pause_at(sandbox->slot, mask, reading);
 
 	/*
 	 * With the clocks stopped nothing can bound a finaliser, and the host
@@ -653,6 +743,12 @@ bool luaext_timers_pause(luaext_sandbox *sandbox, uint8_t mask)
 
 void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask)
 {
+	luaext_timers_resume_at(sandbox, mask, NULL);
+}
+
+void luaext_timers_resume_at(luaext_sandbox *sandbox, uint8_t mask,
+							 const luaext_watch_reading *reading)
+{
 	if (mask == 0) {
 		return;
 	}
@@ -666,7 +762,7 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask)
 	 * only safe answer -- this is reachable from a PHP method body, where a
 	 * longjmp has nothing to unwind to.
 	 */
-	(void)luaext_watchdog_resume(sandbox->slot, mask);
+	(void)luaext_watchdog_resume_at(sandbox->slot, mask, reading);
 	luaext_timers_settle_enforcer(sandbox);
 
 	/*
@@ -679,7 +775,7 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask)
 	}
 }
 
-void luaext_timers_php_returned(luaext_sandbox *sandbox)
+void luaext_timers_php_returned(luaext_sandbox *sandbox, const luaext_watch_reading *reading)
 {
 	/*
 	 * A callback that paused and forgot to resume does not get to keep the
@@ -694,11 +790,61 @@ void luaext_timers_php_returned(luaext_sandbox *sandbox)
 	uint8_t paused = luaext_watchdog_pause_mask(sandbox->slot);
 
 	if (paused != 0) {
-		luaext_timers_resume(sandbox, paused);
+		luaext_timers_resume_at(sandbox, paused, reading);
 	}
 
 	luaext_watchdog_host_returned(sandbox->slot);
 	luaext_timers_settle_enforcer(sandbox);
+}
+
+void luaext_timers_crossing_begin(luaext_sandbox *sandbox, uint8_t timers_to_pause,
+								  luaext_host_crossing *crossing)
+{
+	luaext_timers_crossing_begin_at(sandbox, timers_to_pause, crossing, NULL);
+}
+
+void luaext_timers_crossing_begin_at(luaext_sandbox *sandbox, uint8_t timers_to_pause,
+									 luaext_host_crossing *crossing,
+									 const luaext_watch_reading *reading)
+{
+	crossing->paused_on_entry = luaext_watchdog_pause_mask(sandbox->slot);
+
+	if (timers_to_pause != 0) {
+		(void)luaext_timers_pause_at(sandbox, timers_to_pause, reading);
+	}
+}
+
+void luaext_timers_crossing_end(luaext_sandbox *sandbox, const luaext_host_crossing *crossing)
+{
+	luaext_timers_crossing_end_at(sandbox, crossing, NULL);
+}
+
+void luaext_timers_crossing_end_at(luaext_sandbox *sandbox, const luaext_host_crossing *crossing,
+								   const luaext_watch_reading *reading)
+{
+	uint8_t live = luaext_watchdog_pause_mask(sandbox->slot);
+	uint8_t release = (uint8_t)(live & ~crossing->paused_on_entry);
+	uint8_t restore = (uint8_t)(crossing->paused_on_entry & ~live);
+
+	/*
+	 * What the host code paused, or what this crossing paused for it, reopens.
+	 * Bits that were already paused on the way in are left to whoever paused
+	 * them.
+	 */
+	if (release != 0) {
+		luaext_timers_resume_at(sandbox, release, reading);
+	}
+
+	/*
+	 * A timer an outer frame had paused and this host code resumed goes back to
+	 * paused: that frame's host code is still running and expects the pause.
+	 */
+	if (restore != 0) {
+		luaext_watchdog_pause(sandbox->slot, restore);
+		luaext_timers_gc_park(sandbox);
+	}
+
+	luaext_timers_host_returned(sandbox);
 }
 
 void luaext_timers_host_returned(luaext_sandbox *sandbox)
@@ -711,22 +857,32 @@ void luaext_timers_host_returned(luaext_sandbox *sandbox)
  * Timing a host crossing, for stats
  * ---------------------------------------------------------------------- */
 
-void luaext_timers_span_begin(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span)
+void luaext_timers_span_begin(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span,
+							  const luaext_watch_reading *reading)
 {
+	luaext_watch_reading fresh;
+
 	span->outermost = ((*depth)++ == 0);
 
 	if (!span->outermost) {
 		return;
 	}
 
-	span->wall_start = luaext_clock_monotonic_ns();
-	span->cpu_ok = luaext_watchdog_read_own_cpu(sandbox->slot, &span->cpu_start);
+	if (reading == NULL) {
+		luaext_timers_read_clocks(sandbox, &fresh);
+		reading = &fresh;
+	}
+
+	span->wall_start = reading->wall_ns;
+	span->cpu_start = reading->cpu_ns;
+	span->cpu_ok = reading->cpu_ok;
 }
 
 void luaext_timers_span_end(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span,
-							uint64_t *wall_ns, uint64_t *cpu_ns)
+							const luaext_watch_reading *reading, uint64_t *wall_ns,
+							uint64_t *cpu_ns)
 {
-	uint64_t now;
+	luaext_watch_reading fresh;
 
 	if (*depth != 0) {
 		(*depth)--;
@@ -736,18 +892,20 @@ void luaext_timers_span_end(luaext_sandbox *sandbox, uint32_t *depth, luaext_hos
 		return;
 	}
 
+	if (reading == NULL) {
+		luaext_timers_read_clocks(sandbox, &fresh);
+		reading = &fresh;
+	}
+
 	/* Guarded like the CPU half below: a failed or regressed clock read would
 	 * wrap the subtraction and poison the accumulated stat permanently. A span
 	 * the clock cannot measure contributes nothing rather than everything. */
-	now = luaext_clock_monotonic_ns();
-
-	if (now >= span->wall_start) {
-		*wall_ns += now - span->wall_start;
+	if (reading->wall_ns >= span->wall_start) {
+		*wall_ns += reading->wall_ns - span->wall_start;
 	}
 
-	if (span->cpu_ok && luaext_watchdog_read_own_cpu(sandbox->slot, &now) &&
-		now >= span->cpu_start) {
-		*cpu_ns += now - span->cpu_start;
+	if (span->cpu_ok && reading->cpu_ok && reading->cpu_ns >= span->cpu_start) {
+		*cpu_ns += reading->cpu_ns - span->cpu_start;
 	}
 }
 
@@ -818,6 +976,11 @@ int luaext_hook_is_ours(lua_State *L)
 bool luaext_timers_final_check(luaext_sandbox *sandbox)
 {
 	return luaext_watchdog_final_check(sandbox->slot);
+}
+
+bool luaext_timers_interrupt_flagged(const luaext_sandbox *sandbox)
+{
+	return atomic_load_explicit(&sandbox->irq.interrupted, memory_order_relaxed);
 }
 
 bool luaext_timers_throw_if_interrupted(luaext_sandbox *sandbox)

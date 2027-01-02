@@ -1,0 +1,104 @@
+Subject: let the host run the finalizers it deferred once a window allows it
+
+Patch 0015 lets the host refuse queued finalizers while one of its frames is
+open, and they then wait for a later collection. A script whose allocation
+comes mostly from the results of host calls can have every collector step land
+inside such a frame, so the queue is never reached and what the finalizers
+release (object proxies, and the host objects they hold) piles up. The public
+API cannot reach the queue from outside: a LUA_GCSTEP from the pause state
+starts a new cycle instead of calling the pending finalizers.
+
+'luaext_gc_call_pending_finalizers' runs the pending queue the way a
+collection that reaches 'callallpendingfinalizers' does. It does nothing while
+the collector is stopped, while a finalizer is already running, while closing
+or in an emergency collection, so those keep their meaning, and it declines
+(returning zero, so the caller tries again later) unless the collector is at a
+point where it calls finalizers itself: between cycles or at the call-finalizer
+step, or at the end of a minor generational collection. A sweep cursor into
+the list of objects to be finalized would otherwise carry on in the wrong list.
+Keep that test even though no script is known to reach the state: a build changed
+to run the queue only in GCSswptobefnz, with a fatal stopping it part of the way,
+failed the assertion in 'traversestrongtable' on a later cycle.
+
+Guarded by LUAEXT_LUA_HOOKS, so a build without it is byte-identical to stock
+upstream Lua.
+
+--- a/src/lgc.c	2026-12-26 12:00:00
++++ b/src/lgc.c	2026-12-26 12:00:00
+@@ -1070,7 +1070,62 @@
+ }
+ 
+ 
++#if LUAEXT_LUA_HOOKS
+ /*
++** luaext: run the queued finalizers now, as a collection that reaches
++** 'callallpendingfinalizers' would, for a host that refused them earlier
++** (see 'deferfinalizers') and has since reached a window where they may run.
++**
++** Returns non-zero when there is nothing left to retry: the queue was run,
++** was empty, or must be left alone (the collector is stopped by the script or
++** the host, a finalizer is already running so they do not nest (GCTM sets
++** GCSTPGC), the state is closing, or this is an emergency collection, none of
++** which a later call can change). Returns zero when the collector is at a
++** moment where the queue cannot be touched, so the caller should try again
++** later.
++**
++** The invariant: the finalizers are called only at a point where the
++** collector itself calls them, with no cycle half way through. 'udata2finalize'
++** moves an object from 'tobefnz' to 'allgc', and a sweep cursor ('sweepgc')
++** that points into 'tobefnz' (state GCSswptobefnz) would then carry on in the
++** wrong list and leave the rest of the queue with last cycle's marks. So the
++** states are:
++**   GCSpause, GCScallfin (incremental): a cycle just ended, or the step that
++**     is about to call the finalizers. No cursor is live, nothing is gray.
++**   GCSpropagate in minor generational mode: where 'finishgencycle' calls them
++**     from ('gcstate' is set to it just before). Between steps this is where
++**     a generational collector rests, with the gray lists corrected.
++**   GCSpropagate (incremental), GCSenteratomic, GCSatomic: refused. The gray
++**     lists and the marks are live, and a finalizer that ran there would be a
++**     mutator running against a partly marked heap that the barriers of a
++**     finalized object do not expect.
++**   GCSswpallgc to GCSswpend: refused, for the cursor above.
++**   Major generational mode: refused. It steps like incremental mode and would
++**     be sound in the same states; the host waits for an ordinary step instead.
++** 'gcstopem' is non-zero only inside a collector step; a call from inside one
++** is refused rather than allowed to nest in the collector.
++*/
++int luaext_gc_call_pending_finalizers (lua_State *L) {
++  global_State *g = G(L);
++  if (g->tobefnz == NULL || g->gcstp != 0 || g->gcemergency)
++    return 1;
++  if (g->gcstopem != 0)
++    return 0;
++  if (g->gckind == KGC_INC) {
++    if (g->gcstate != GCSpause && g->gcstate != GCScallfin)
++      return 0;
++  }
++  else if (g->gckind != KGC_GENMINOR || g->gcstate != GCSpropagate)
++    return 0;
++  if (!luaD_checkminstack(L))
++    return 0;
++  callallpendingfinalizers(L);
++  return 1;
++}
++#endif
++
++
++/*
+ ** find last 'next' field in list 'p' list (to add elements in its end)
+ */
+ static GCObject **findlast (GCObject **p) {
+--- a/src/luaext_lua_hooks.h	2026-12-26 12:00:00
++++ b/src/luaext_lua_hooks.h	2026-12-26 12:00:00
+@@ -58,6 +58,11 @@
+    must only run where the limits can stop it, in the window of the call that
+    owns it. Deferred finalizers stay queued, as in an emergency collection. */
+ extern int luaext_finalizers_deferred(struct lua_State *L);
++/* Runs the finalizers 'luaext_finalizers_deferred' made the collector leave
++   queued, now, in the caller's window. Defined by lgc.c. Returns zero only
++   when the collector is mid-cycle (mark or sweep) and the caller should try
++   again later; non-zero when the queue was run, was empty or must be left. */
++extern int luaext_gc_call_pending_finalizers(struct lua_State *L);
+ #define LUAEXT_IRQ(L) (*(luaext_irq **)lua_getextraspace(L))
+ /* The hot-path load is relaxed: it only answers "is anything pending?", and
+    costs nothing when nothing is. Ordering is established on the slow path

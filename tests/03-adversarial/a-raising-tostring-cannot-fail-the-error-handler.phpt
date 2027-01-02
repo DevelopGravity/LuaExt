@@ -12,9 +12,9 @@ use DevelopGravity\LuaExt\Sandbox;
 
 // The traceback handler installed over every call is the last thing standing
 // when a script errors, so it must not be able to fail: a handler that raises
-// turns an ordinary error into LUA_ERRERR, which is the one status the host
-// can do nothing useful with. It therefore DESCRIBES a non-string error value
-// rather than converting it, and a hostile __tostring never runs.
+// turns an ordinary error into LUA_ERRERR, and the script's own message is
+// lost. It therefore DESCRIBES a non-string error value rather than converting
+// it, and a hostile __tostring never runs.
 //
 // This is why ErrorHandlerError has no reachable path today, which its stub
 // docblock records. Anything here starting to report ErrorHandlerError means

@@ -243,10 +243,33 @@ jobs:
       - name: Check src/ for idioms that compile and still fail
         run: tools/check-banned-idioms.sh
 
+  # -------------------------------------------------------------------
+  # The patches change a copy of Lua whose behaviour the language pins. The
+  # official test suite (lua.org/tests) runs on stock Lua and on the patched
+  # tree, with and without Lua's internal assertions, and a file that passes on
+  # stock and fails on patched fails this job. The two archives are pinned by
+  # sha256 in third_party/lua-5.5.1/UPSTREAM_VERSION and verified before they
+  # are unpacked; the script retries each download itself. The benchmark's
+  # build comes first because it links the same stubs and `make check` builds it.
+  # -------------------------------------------------------------------
+  lua-suite:
+    name: Official Lua test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: The interpreter benchmark builds with every hook
+        run: tools/bench-vm.sh --build-only
+
+      - name: Run the official Lua test suite on stock and patched Lua
+        run: tools/check-lua-suite.sh
+
   lint-required:
     name: Lint required checks
     if: always()
-    needs: [clang-format, editorconfig, shellcheck, actionlint, drift-checks, docs-api, watchdog-purity, banned-idioms]
+    needs: [clang-format, editorconfig, shellcheck, actionlint, drift-checks, docs-api, watchdog-purity, banned-idioms, lua-suite]
     runs-on: ubuntu-latest
     steps:
       - name: Check required jobs

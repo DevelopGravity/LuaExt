@@ -6,6 +6,11 @@
 # The sha256 below was computed locally from the downloaded tarball and
 # matches the checksum published on https://www.lua.org/ftp/ for the same
 # file name, date and size.
+#
+# The tests_* keys pin the official test suite for the same release, run on
+# stock and on patched Lua by tools/check-lua-suite.sh. Its sha256 is the one
+# published on https://www.lua.org/tests/ for that file name and size. A Lua
+# update pins the new release and its suite here together.
 
 version=5.5.1
 url=https://www.lua.org/ftp/lua-5.5.1.tar.gz
@@ -13,3 +18,8 @@ sha256=1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce
 size=398643
 released=2026-07-24
 tarball_prefix=lua-5.5.1
+tests_url=https://www.lua.org/tests/lua-5.5.1-tests.tar.gz
+tests_sha256=da07b543872dc0bb2ff12aabd0c248578d78df3eb6b67efdc537a46d455c7f31
+tests_size=150553
+tests_released=2026-07-24
+tests_prefix=lua-5.5.1-tests

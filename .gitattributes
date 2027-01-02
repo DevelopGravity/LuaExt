@@ -10,6 +10,14 @@ bench/         export-ignore
 tools/         export-ignore
 .github/       export-ignore
 
+# Developer conveniences. GNU make reads GNUmakefile before the Makefile that
+# ./configure generates, and Makefile.dev needs /bin/bash and the directories
+# above, so shipping either makes the plain `make` and `make install` an
+# installer runs fail on a system without bash. Without them the installer's make
+# reads the generated Makefile directly.
+GNUmakefile    export-ignore
+Makefile.dev   export-ignore
+
 .gitattributes    export-ignore
 .gitignore        export-ignore
 .editorconfig     export-ignore

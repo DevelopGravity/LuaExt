@@ -326,7 +326,19 @@ static int db_upvaluejoin (lua_State *L) {
 static void hookf (lua_State *L, lua_Debug *ar) {
   static const char *const hooknames[] =
     {"call", "return", "line", "count", "tail call"};
+#if LUAEXT_LUA_HOOKS
+  /* The hook table is a registry value a script with the debug library can
+  ** replace, and 'lua_rawget' casts the table it is given: read the slot raw
+  ** (a metatable on the registry cannot supply it) and use it only if it is a
+  ** table. Anything else means there is no hook function. */
+  lua_pushstring(L, HOOKKEY);
+  if (lua_rawget(L, LUA_REGISTRYINDEX) != LUA_TTABLE) {
+    lua_pop(L, 1);
+    return;
+  }
+#else
   lua_getfield(L, LUA_REGISTRYINDEX, HOOKKEY);
+#endif
   lua_pushthread(L);
   if (lua_rawget(L, -2) == LUA_TFUNCTION) {  /* is there a hook function? */
     lua_pushstring(L, hooknames[(int)ar->event]);  /* push event name */
@@ -408,7 +420,19 @@ static int db_gethook (lua_State *L) {
   else if (hook != hookf)  /* external hook? */
     lua_pushliteral(L, "external hook");
   else {  /* hook table must exist */
+#if LUAEXT_LUA_HOOKS
+    /* as in 'hookf': a slot that no longer holds a table has no hook */
+    lua_pushstring(L, HOOKKEY);
+    if (lua_rawget(L, LUA_REGISTRYINDEX) != LUA_TTABLE) {
+      lua_pop(L, 1);
+      luaL_pushfail(L);
+      lua_pushstring(L, unmakemask(mask, buff));
+      lua_pushinteger(L, lua_gethookcount(L1));
+      return 3;
+    }
+#else
     lua_getfield(L, LUA_REGISTRYINDEX, HOOKKEY);
+#endif
     checkstack(L, L1, 1);
     lua_pushthread(L1); lua_xmove(L1, L, 1);
     lua_rawget(L, -2);   /* 1st result = hooktable[L1] */

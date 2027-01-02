@@ -5,7 +5,7 @@
 #
 # Usage: tools/ci-local.sh [--arch arm64|x64] [--php VERSION] [--job JOB]
 #                          [--pie-ref BRANCH] [--allow-skip]
-#   JOB is lint, build, pie, sanitizers or valgrind. `make ci-local` is the usual
+#   JOB is lint, build, pie, sanitizers, valgrind or source-archive. `make ci-local` is the usual
 #   way in. CONTRIBUTING.md ("Running CI on this machine") explains what it
 #   covers, what it leaves out and what a pass means; the comments here say why
 #   the code is shaped as it is.
@@ -30,7 +30,11 @@ readonly KEPT_RUNS=8
 # than a couple at once starves the timing tests of CPU for reasons GitHub's
 # runners never have.
 readonly CONCURRENT_JOBS="${CI_LOCAL_CONCURRENCY:-2}"
-readonly ALL_JOBS=(lint build pie sanitizers valgrind)
+# Test workers per job: GitHub's Linux runners have four cores, and run-tests.php
+# starts one worker per core. Docker shows every job all of this machine's cores, so
+# without a cap each job would start a worker for every one of them.
+readonly TEST_WORKERS="${CI_LOCAL_TEST_WORKERS:-4}"
+readonly ALL_JOBS=(lint build pie sanitizers valgrind source-archive)
 readonly ALL_ARCHES=(arm64 x64)
 
 selected_arch=""
@@ -62,6 +66,7 @@ progress_shown=0
 pie_description=""
 pie_skip_reason=""
 pie_event_file=""
+archive_checkout=""
 
 declare -a selected_php_versions=()
 declare -a plan_labels=() plan_jobs=() plan_arches=() plan_workflows=() plan_events=()
@@ -152,8 +157,11 @@ parse_arguments() {
 	fi
 	# A job that exists on one architecture only, asked for on the other, is a
 	# mistake to report, not an empty run to call a pass.
-	if [ "$selected_arch" = "arm64" ] && { [ "$selected_job" = "lint" ] || [ "$selected_job" = "valgrind" ]; }; then
+	if [ "$selected_arch" = "arm64" ] && { [ "$selected_job" = "lint" ] || [ "$selected_job" = "source-archive" ]; }; then
 		die "JOB=${selected_job} runs on x64 only (CI's ubuntu-latest runner); ARCH=arm64 selects nothing"
+	fi
+	if [ "$selected_arch" = "x64" ] && [ "$selected_job" = "valgrind" ]; then
+		die "JOB=valgrind runs on arm64 only (CI's ubuntu-24.04-arm runner); ARCH=x64 selects nothing"
 	fi
 	if [ -n "$pie_reference" ] && [ -n "$selected_job" ] && [ "$selected_job" != "pie" ]; then
 		die "--pie-ref only applies to JOB=pie"
@@ -250,11 +258,49 @@ ensure_image() {
 # given a token (see build_act_arguments).
 write_workflow_without_needs() {
 	local source_file="$1" target_file="$2"
+	local label="${LABEL_KEY}=${run_identifier}"
+	# A sanitized php-src build records absolute paths (its Makefile names every
+	# source file), so a cache made in another checkout fails here with "No rule
+	# to make target". act's cache is shared by every checkout of this machine,
+	# so the cache key gets a hash of this checkout's path. GitHub's workspace
+	# path never changes, so there the key stays as written.
+	local checkout_scope
+	checkout_scope="$(printf '%s' "$PWD" | shasum -a 256 | cut -c1-12)"
 	grep -v -E '^    needs: ' "$source_file" |
-		awk '{ print } /^    uses: \.\/\.github\/workflows\/pie-install\.yml$/ { print "    secrets: inherit" }' >"$target_file" || true
+		awk -v label="$label" -v scope="$checkout_scope" '
+			/^          key: php-src-/ {
+				sub(/key: php-src-/, "key: php-src-checkout" scope "-")
+				print
+				next
+			}
+			/^    container: [^{[:space:]]/ {
+				image = $0
+				sub(/^    container: /, "", image)
+				gsub(/\047/, "", image)
+				print "    container: { image: \047" image "\047, options: \047--label " label "\047 }"
+				next
+			}
+			{ print }
+			/^    uses: \.\/\.github\/workflows\/pie-install\.yml$/ { print "    secrets: inherit" }' >"$target_file" || true
 	if grep -q -E '^    needs:' "$target_file"; then
 		echo "ci-local: a job-level 'needs:' is left in the copy of ${source_file} (block-list form?):" >&2
 		grep -n -E '^    needs:' "$target_file" >&2
+		exit 1
+	fi
+	# The sanitized php-src cache is scoped to this checkout (see above); a key in a
+	# form that cannot be rewritten would share one with every other checkout.
+	if grep -q -E '^          key: php-src-' "$source_file" && ! grep -q -F "key: php-src-checkout${checkout_scope}-" "$target_file"; then
+		echo "ci-local: the php-src cache key in ${source_file} is in a form this script cannot scope to this checkout" >&2
+		exit 1
+	fi
+	# act ignores --container-options for a job that has its own container, so the
+	# run's label is put on it here; a form that cannot be rewritten would leave
+	# that job's container unlabelled and so unrecorded and never cleaned up.
+	local unlabelled
+	unlabelled="$(grep -E '^    container:' "$target_file" | grep -v -F -e "options: '--label ${label}'" || true)"
+	if [ -n "$unlabelled" ]; then
+		echo "ci-local: a job-level 'container:' in ${source_file} is in a form this script cannot label:" >&2
+		grep -n -E '^    container:' "$target_file" >&2
 		exit 1
 	fi
 }
@@ -302,8 +348,8 @@ build_plan() {
 			fi
 			runner="$(runner_label_for_arch "$arch")"
 			case "${job}:${arch}" in
-			lint:arm64 | valgrind:arm64)
-				skipped_notes+=("${job} on arm64: CI has no arm64 ${job} job")
+			lint:arm64 | source-archive:arm64 | valgrind:x64)
+				skipped_notes+=("${job} on ${arch}: CI has no ${arch} ${job} job")
 				;;
 			lint:x64) add_plan_item lint lint x64 lint.yml push "" no "" ;;
 			build:*) add_plan_item "build ${arch}" build "$arch" ci.yml push build yes "os:${runner}${php_filters}" ;;
@@ -318,7 +364,10 @@ build_plan() {
 				fi
 				add_plan_item "sanitizers ${arch}" sanitizers "$arch" ci.yml push sanitize-linux yes "arch:${arch} ${sanitizer_filters}${php_filters}"
 				;;
-			valgrind:x64) add_plan_item "valgrind x64" valgrind x64 ci.yml push best-effort yes "${php_filters# }" ;;
+			valgrind:arm64) add_plan_item "valgrind arm64" valgrind arm64 ci.yml push best-effort yes "${php_filters# }" ;;
+			# Builds the source archive and loads it; the archive has no tests, so
+			# the job is judged on its result and not on a test count.
+			source-archive:x64) add_plan_item "source-archive x64" source-archive x64 ci.yml push source-archive no "${php_filters# }" ;;
 			esac
 		done
 	done
@@ -458,6 +507,22 @@ prepare_pie_event() {
 	}' >"$pie_event_file"
 }
 
+# Sets archive_checkout to a fresh clone of HEAD. The source-archive job runs
+# `git archive HEAD`, and act copies the working directory into the job's
+# container as it is: in a linked worktree that is a `.git` file pointing at a
+# repository the container does not have. A clone is what a CI checkout is
+# anyway: the committed state, nothing from the working tree.
+prepare_archive_checkout() {
+	[ -z "$archive_checkout" ] || return 0
+	archive_checkout="${scratch_directory}/archive-checkout"
+	git clone --quiet --no-checkout . "$archive_checkout" >/dev/null 2>&1 || die "cannot clone this repository for the source-archive job"
+	git -C "$archive_checkout" checkout --quiet --detach "$(git rev-parse HEAD)" >/dev/null 2>&1 || die "cannot check out HEAD in the clone for the source-archive job"
+	echo "ci-local: source-archive builds the archive of commit $(git rev-parse --short=12 HEAD), not of the working tree"
+	if [ -n "$(git status --porcelain)" ]; then
+		echo "ci-local: WARNING: the working tree has uncommitted changes; source-archive does not see them (commit them to test them)" >&2
+	fi
+}
+
 # Fills act_arguments for plan item $1; $2 is "dry" or "run".
 build_act_arguments() {
 	local index="$1" mode="$2" filter
@@ -469,7 +534,9 @@ build_act_arguments() {
 		--container-architecture "$(platform_for_arch "${plan_arches[$index]}")"
 		-P "ubuntu-latest=$(image_for_arch x64)"
 		-P "ubuntu-24.04-arm=$(image_for_arch arm64)"
-		--container-options "--label ${LABEL_KEY}=${run_identifier}"
+		# run-tests.php asks nproc for its worker count, and nproc honours
+		# OMP_NUM_THREADS. A CPU set would pin both concurrent jobs to the same cores.
+		--container-options "--label ${LABEL_KEY}=${run_identifier} --env OMP_NUM_THREADS=${TEST_WORKERS}"
 		# act otherwise mounts the Docker socket into every job, which hands code
 		# in it control of this machine's Docker. No job here needs it.
 		--container-daemon-socket -
@@ -482,6 +549,9 @@ build_act_arguments() {
 	done
 	if [ "${plan_jobs[$index]}" = "pie" ]; then
 		act_arguments+=(-e "$pie_event_file")
+	fi
+	if [ "${plan_jobs[$index]}" = "source-archive" ]; then
+		act_arguments+=(--directory "$archive_checkout")
 	fi
 	if [ "$mode" = "run" ] && [ "${plan_jobs[$index]}" = "pie" ]; then
 		# A secret file in the private scratch directory: the token is on no
@@ -503,9 +573,14 @@ build_act_arguments() {
 # `make test` steps that will run.
 expected_from_dry_run() {
 	jq -nR '[inputs | fromjson? | select(type == "object")] as $lines
+		| ([$lines[] | select((.msg // "") | test("Run Set up job")) | .job | sub("\\s+$"; "")] | unique) as $numbered_names
+		| ($numbered_names | map(sub("-[0-9]+$"; "")) | unique) as $names
 		| {
-			jobs: ([$lines[] | select((.msg // "") | test("Run Set up job")) | .job | sub("\\s+$"; "")] | unique),
-			tests: ([$lines[] | select((.msg // "") | test("^⭐ Run Main .*make test")) | {job: (.job | sub("\\s+$"; "")), step: .step}]
+			jobs: $names,
+			# Dropping the number must not make two planned jobs one: their results
+			# would be counted once, and one of them could be missing unnoticed.
+			merged_jobs: (($numbered_names | length) - ($names | length)),
+			tests: ([$lines[] | select((.msg // "") | test("^⭐ Run Main .*make test")) | {job: (.job | sub("\\s+$"; "") | sub("-[0-9]+$"; "")), step: .step}]
 				| group_by(.job) | map({key: .[0].job, value: (map(.step) | unique)}) | from_entries)
 		}' <"$1"
 }
@@ -549,18 +624,36 @@ show_progress() {
 # $upload_steps (the workflows' artifact upload step names) come from outside.
 # shellcheck disable=SC2016 # a jq program: its $variables are jq's, not the shell's
 JOB_VERDICT_FILTER='
-def trimmed: sub("\\s+$"; "");
+# act numbers a matrix job by its position in a map it iterates in a random
+# order, so the same leg is "...-1" in the dry run and "...-3" in the real run.
+# The rest of the name names the leg, so the number is dropped.
+def trimmed: sub("\\s+$"; "") | sub("-[0-9]+$"; "");
 def plain: gsub("\u001b\\[[0-9;]*[A-Za-z]"; "");
 [inputs | fromjson? | select(type == "object" and (.job // "") != "")]
 | group_by(.job | trimmed)
+| . as $groups
+| ([$groups[] | select(any(.[]; .stepResult == "failure")) | .[0].jobID] | unique) as $job_ids_with_failed_steps
+| $groups
 | map(
 	. as $lines
 	| def count_after($step; $label): ([$lines[]
 		| select(.step == $step and ((.msg // "") | plain | test($label + "\\s*:\\s*[0-9]+")))
 		| (.msg | plain | capture($label + "\\s*:\\s*(?<count>[0-9]+)").count | tonumber)] | max // 0);
 	($lines[0].job | trimmed) as $job
-	| ([$lines[] | select(.jobResult != null) | .jobResult] | last) as $job_result
+	| ([$lines[] | select(.jobResult != null) | .jobResult] | last) as $reported_result
 	| ([$lines[] | select(.stepResult == "failure") | .step] | unique) as $failed_steps
+	# act keeps an error record per job, but a matrix job that finishes after a
+	# sibling of the same matrix failed inherits the failure as its RESULT, so it
+	# is reported "failure" although none of its steps failed. That counts as
+	# passed only if the job is a matrix job, a sibling with the same job id really
+	# had a failed step, and act removed the container of this job: act does that only
+	# for a job with no error of its own (ci-local never passes --rm), so a job
+	# whose own error was never logged as a failed step is still a failure.
+	| (($failed_steps | length) == 0 and $reported_result == "failure"
+		and (($lines[0].matrix // {}) | length) > 0
+		and (($lines[0].jobID // "") as $job_id | $job_ids_with_failed_steps | index($job_id) != null)
+		and any($lines[]; (.msg // "") | startswith("Cleaning up container for job"))) as $inherited_failure
+	| (if $inherited_failure then "success" else $reported_result end) as $job_result
 	| ($failed_steps | map(select(. as $step | $upload_steps | index($step) | not))) as $fatal_steps
 	| (($failed_steps | length) > 0 and ($fatal_steps | length) == 0 and $job_result == "failure") as $upload_failure_only
 	| ([$lines[] | select((.stepResult == "success" or .stepResult == "failure") and ((.step // "") | test("make test"))) | .step] | unique) as $ran_steps
@@ -587,8 +680,9 @@ def plain: gsub("\u001b\\[[0-9;]*[A-Za-z]"; "");
 		tests: $tests,
 		verdict: (if $reason == "" then "pass" else "fail" end),
 		reason: $reason,
-		explains_failure: (($failed_steps | length) > 0 or $job_result == "failure"),
-		warnings: ([(if $upload_failure_only then "artifact upload failed (no artifact store locally): " + ($failed_steps | join(", ")) else empty end),
+		explains_failure: (($failed_steps | length) > 0 or $reported_result == "failure"),
+		warnings: ([(if $inherited_failure then "act reported the job failed although every step succeeded: it finished after another job of its matrix had failed, and a later matrix job inherits that result from act" else empty end),
+			(if $upload_failure_only then "artifact upload failed (no artifact store locally): " + ($failed_steps | join(", ")) else empty end),
 			(if $reason == "" then ($tests[] | select(.failed > 0) | "\(.step): \(.failed) test(s) FAILED, but the job passes: valgrind output mismatches are warnings, as on GitHub") else empty end)])
 	}
 )'
@@ -598,7 +692,7 @@ write_job_log() {
 	local raw_file="$1" job_name="$2" slug log_file
 	slug="$(printf '%s' "$job_name" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g')"
 	log_file="${logs_directory}/${slug}.log"
-	jq -rR --arg job "$job_name" 'fromjson? | select(type == "object" and ((.job // "") | sub("\\s+$"; "")) == $job)
+	jq -rR --arg job "$job_name" 'fromjson? | select(type == "object" and ((.job // "") | sub("\\s+$"; "") | sub("-[0-9]+$"; "")) == $job)
 		| (.msg // "") | gsub("\u001b\\[[0-9;]*[A-Za-z]"; "")' <"$raw_file" >"$log_file"
 	failed_log_notes+=("${job_name}: ${log_file}")
 }
@@ -612,7 +706,8 @@ collect_failed_test_output() {
 	while read -r identifier name; do
 		[ -n "$identifier" ] || continue
 		output_file="${logs_directory}/failed-test-diffs-${name}.txt"
-		docker exec "$identifier" sh -c 'cd "$1" 2>/dev/null && find tests -name "*.diff" -type f | while read -r file; do echo "=== $file"; head -c 20000 "$file"; done' sh "$PWD" >"$output_file" 2>/dev/null || true
+		# The sanitizer jobs check this repository out into luaext/, beside php-src.
+		docker exec "$identifier" sh -c 'cd "$1" 2>/dev/null && find tests luaext/tests \( -name "*.diff" -o -name "*.mem" \) -type f | while read -r file; do echo "=== $file"; head -c 20000 "$file"; done' sh "$PWD" >"$output_file" 2>/dev/null || true
 		if [ -s "$output_file" ]; then
 			failed_log_notes+=("diffs of the tests that failed in container ${name}: ${output_file}")
 		else
@@ -639,6 +734,9 @@ prepare_plan_item() {
 		pie_description_for_item[index]="$pie_description"
 	fi
 
+	if [ "${plan_jobs[$index]}" = "source-archive" ]; then
+		prepare_archive_checkout
+	fi
 	build_act_arguments "$index" dry
 	run_child /dev/null "$dry_output" "$dry_errors" act "${act_arguments[@]}"
 	if [ "$child_status" -ne 0 ]; then
@@ -650,7 +748,11 @@ prepare_plan_item() {
 		return 0
 	fi
 	plan_expected[index]="$(expected_from_dry_run "$dry_output")"
-	if [ "$(jq '.jobs | length' <<<"${plan_expected[$index]}")" -eq 0 ]; then
+	if [ "$(jq '.merged_jobs' <<<"${plan_expected[$index]}")" -ne 0 ]; then
+		result_lines+=("FAIL  ${label}: two planned jobs have the same name once act's job number is dropped, so their results cannot be told apart")
+		failure_count=$((failure_count + 1))
+		plan_skip[index]="no jobs"
+	elif [ "$(jq '.jobs | length' <<<"${plan_expected[$index]}")" -eq 0 ]; then
 		result_lines+=("FAIL  ${label}: act selected no jobs, so nothing would have run")
 		failure_count=$((failure_count + 1))
 		plan_skip[index]="no jobs"
@@ -686,6 +788,8 @@ run_plan_item() {
 	build_act_arguments "$index" run
 	started="$(date +%s)"
 	progress_shown=0
+	# Created here: the background shell opens it later, and show_progress reads it at once.
+	: >"$raw_file"
 	act "${act_arguments[@]}" >"$raw_file" 2>"$error_file" &
 	child_process_identifier=$!
 	while kill -0 "$child_process_identifier" 2>/dev/null; do
@@ -788,8 +892,8 @@ print_summary() {
 	echo "     - Windows"
 	echo "     - the x64 TSan sanitizer leg (it cannot start under Docker Desktop's x86 emulation)"
 	echo "     - the ci-required gate, merge-queue and fork-PR conditions"
-	echo "     - GitHub's own runner: this is act's Ubuntu 24.04 image (GitHub's ubuntu-latest is 26.04: GCC 15,"
-	echo "       valgrind 3.26; here GCC 13, valgrind 3.22); x64 jobs run emulated, arm64 natively"
+	echo "     - GitHub's own runner: this is act's Ubuntu 24.04 image (GitHub's ubuntu-latest is 26.04 with"
+	echo "       GCC 15; here GCC 13); x64 jobs run emulated, arm64 natively"
 	print_list "Left out by your selection:" ${skipped_notes[@]+"${skipped_notes[@]}"}
 	echo
 	if [ "$failure_count" -eq 0 ]; then

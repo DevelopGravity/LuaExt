@@ -111,6 +111,13 @@ typedef struct {
 	uint32_t magic;
 	uint8_t kind; /* luaext_err_kind */
 	bool fatal;
+
+	/*
+	 * Whether the message was copied from a host exception that is not a
+	 * RuntimeError of this extension. Its text belongs to the host and a script
+	 * reads a generic one instead; the host reads the message as it was.
+	 */
+	bool host_text;
 	zend_string *message;
 
 	/*
@@ -126,6 +133,71 @@ typedef struct {
 	 */
 	size_t retained_bytes;
 } luaext_error_ud;
+
+/*
+ * Host resources a Lua userdata stands for, owned by the SANDBOX rather than by
+ * the userdata. A userdata's __gc is the only thing that releases what it holds,
+ * and a script with debugMutate can strip it from the metatable (or call it by
+ * hand, or replace the registry entry that names it), after which Lua frees the
+ * userdata without a word. So the resource lives in persistent memory on this
+ * list, the userdata holds only a box that names the entry, and whatever the
+ * finaliser never reached is released by luaext_owned_release_all() when the
+ * sandbox closes. `release` frees the payload and everything it owns; with
+ * `run_host_code` false (a bailout is unwinding) it must run no PHP code.
+ */
+typedef void (*luaext_owned_release_fn)(luaext_sandbox *sandbox, void *payload, bool run_host_code);
+
+typedef struct luaext_owned {
+	struct luaext_owned *next;
+	struct luaext_owned *previous;
+	void *payload;
+	luaext_owned_release_fn release;
+
+	/* What was billed to the sandbox's memory ledger when the entry was listed
+	 * (the entry, the payload and what it owns), given back exactly once when it
+	 * is released. */
+	size_t charged;
+} luaext_owned;
+
+/*
+ * What a file handle owns outside the Lua heap: its path, its buffer and what the
+ * buffer was charged. A ledger payload (see luaext_owned), so a handle whose
+ * metatable lost its __gc still gives these back when the sandbox closes. A
+ * handle that was released points at the sandbox's `vfs_dead_resources`, whose
+ * fields stay NULL and zero, which is what a released handle always read as.
+ */
+typedef struct {
+	zend_string *path; /* canonical, owned */
+
+	/* Whole-file contents for a buffered handle, NULL for a ranged one. Owned. */
+	zend_string *buffer;
+
+	/*
+	 * What this handle actually charged against vfs_buffered_bytes and the
+	 * memory ledger -- tracked separately from the buffer's length because a
+	 * refused charge raises with the buffer already attached, and a release
+	 * that refunded the length would hand back bytes never taken.
+	 */
+	size_t buffer_charged;
+
+	luaext_owned *node;
+} luaext_vfs_resources;
+
+/*
+ * What such a userdata holds: its own magic, the entry, and the sandbox whose
+ * list owns the entry. `node` is NULL once the entry was released. A script can
+ * hand any finaliser any userdata, so the type, the size, the magic and the
+ * sandbox are proved before `node` is followed.
+ */
+typedef struct {
+	uint32_t magic;
+	luaext_owned *node;
+	luaext_sandbox *sandbox;
+} luaext_owned_box;
+
+_Static_assert(
+	offsetof(luaext_owned_box, magic) == 0,
+	"the magic is the first field, so the box types that share a size are told apart by it");
 
 #define LUAEXT_ERROR_MAGIC 0x4C584572u /* "LXEr" */
 
@@ -402,6 +474,22 @@ typedef struct {
 	size_t peak;
 	size_t gc_last_tune;
 
+	/* The ledger's size right after the last collection an error value forced
+	 * (luaext_alloc_under_pressure), so live data that stays above the pressure
+	 * line is not collected again for every error. */
+	size_t pressure_floor;
+
+	/* PHP's used bytes at the last collection host memory pressure asked for
+	 * (luaext_alloc_host_under_pressure), one floor for the callback window and one
+	 * for the outermost return, since what a call has dropped by its end was not
+	 * growth the window could see. Each follows used bytes down, so a host near its
+	 * limit is not made to collect again until it has grown by a step. */
+	size_t host_pressure_floor[2];
+
+	/* Bytes the ceiling is raised by while waiting finalisers run at the start of
+	 * a call (luaext_alloc_recovery_begin), and zero at every other time. */
+	size_t recovery_reserve;
+
 	/* Growth requests the allocator has refused, ever. Lets a caller tell a
 	 * budget refusal from a failure that never reached the allocator by
 	 * comparing the count around the call. */
@@ -451,6 +539,10 @@ typedef struct {
 	size_t chunk;
 	bool truncated;
 
+	/* Whether the last refused buffer growth was PHP's memory_limit (true) or
+	 * the sandbox's own budget, so the error names the limit that said no. */
+	bool refused_by_host;
+
 	/*
 	 * Which stream the bytes currently buffered came from. A write on the other
 	 * channel flushes first, so one chunk handed to the host never mixes the
@@ -481,7 +573,8 @@ typedef struct {
 	} as;
 
 	/* Bytes charged against the sandbox budget for keeping this item alive.
-	 * Discharged by the drain, once the object is really released. */
+	 * Discharged by the drain (a callback window's or the outermost one), once the
+	 * object is really released. */
 	size_t charge;
 } luaext_defer_item;
 
@@ -494,6 +587,20 @@ typedef struct {
 /* -------------------------------------------------------------------------
  * Sandbox
  * ---------------------------------------------------------------------- */
+
+/*
+ * Where a sandbox is in its construction. Nothing from outside enters before it is
+ * complete (every public method and every handle goes through the guards in
+ * luaext_sandbox.h), so a constructor that fails has no call open to tear down.
+ */
+typedef enum {
+	/* Not constructed (zero-initialised): also what a constructor that failed before the
+	 * interpreter existed goes back to, so the object can be constructed again. */
+	LUAEXT_CONSTRUCTION_NEW = 0,
+	/* The constructor is running; host code it runs (an autoloader) is refused entry. */
+	LUAEXT_CONSTRUCTION_RUNNING,
+	LUAEXT_CONSTRUCTION_DONE,
+} luaext_construction_state;
 
 struct luaext_sandbox {
 	/*
@@ -518,6 +625,21 @@ struct luaext_sandbox {
 	int in_lua; /* nesting depth of calls into Lua */
 
 	/*
+	 * The Fiber (EG(active_fiber); NULL is the main program) that made the
+	 * innermost open entry into Lua, meaningful only while in_lua > 0. Only
+	 * that Fiber may enter again, because a callback that suspends leaves its
+	 * Lua and C frames open on its own stack, and a second Fiber working the
+	 * same lua_State on top of them would be unwound into out of order.
+	 *
+	 * An address that is compared and never dereferenced. An abandoned entry
+	 * (a bailout skips luaext_timers_leave_lua; exit() unwinds and does not) leaves it, with
+	 * in_lua, standing, and the Fiber it names may be freed by then; the stale
+	 * value can only match a new Fiber allocated at the same address, and
+	 * in_lua above zero already marks that state as abandoned.
+	 */
+	const void *lua_fiber;
+
+	/*
 	 * Finalisers are deferred (the collector itself keeps running, vendored
 	 * patch 0015) whenever in_lua is zero, whenever a host callback has paused
 	 * the clocks, and whenever any host frame is open (in_php or in_host_service
@@ -525,6 +647,21 @@ struct luaext_sandbox {
 	 * the limits can stop it and in the outermost window, whose latch it sets.
 	 */
 	bool gc_parked;
+	/* Set when luaext_finalizers_deferred refuses a queued finaliser because
+	 * gc_parked. A callback's result push clears it just before its protected
+	 * call, reads it just after (nothing that runs script code lies between,
+	 * so no other frame can touch it) and clears it again. */
+	bool finalizers_refused;
+	/* The collector was refused a queued finaliser (luaext_finalizers_deferred
+	 * answered yes) or was mid-cycle when the window came, so the next callback
+	 * return that is allowed to run them tries again. Set by every refusal,
+	 * cleared when the queue has been run (or left on purpose). */
+	bool finalizers_awaiting_window;
+	/* The same refusal, noted for the finalisers of the extension's own that may run
+	 * inside a host frame (luaext_finalizers_run_host_only): set with the flag above,
+	 * cleared when they have been run, so the question is asked once per refusal and
+	 * not at every callback return. */
+	bool host_finalizers_awaiting;
 	int in_php; /* nesting depth of callbacks out to PHP */
 
 	/* Depth of FileSystem and module-resolver calls: host frames that are not
@@ -629,6 +766,7 @@ struct luaext_sandbox {
 	/* Nesting depth of require() calls in flight, for maxRequireDepth. */
 	uint32_t require_depth;
 
+	luaext_construction_state construction;
 	bool allow_pause;
 	bool closed;
 	bool panicked;
@@ -646,22 +784,40 @@ struct luaext_sandbox {
 
 	/*
 	 * Registrations unregister() retired while proxies still dispatch through
-	 * them: their metatables' closures reference the records through light
-	 * userdata, so a record lives until its last proxy dies. The class table's
-	 * own closures hold only the revoked anchor and refuse by themselves.
-	 * Only luaext_proxy_find() forgets a retired class.
+	 * them: their metatables' closures reference the records through a
+	 * registration number, so a record lives until its last proxy dies. The
+	 * class table's own closures hold a number that stopped resolving at
+	 * retirement and refuse by themselves. Only luaext_proxy_find() forgets a
+	 * retired class.
 	 */
 	luaext_proxy_class *proxy_retired;
 
 	/*
+	 * Registration number -> record, for the numbers dispatch closures
+	 * capture (see luaext_proxy.h). Persistent, created on the first number
+	 * and destroyed with the records, after the Lua state is closed and
+	 * nothing can call in. `proxy_next_number` only rises and is never reset,
+	 * so a number is never reused.
+	 */
+	HashTable *proxy_registrations;
+	uint64_t proxy_next_number;
+
+	/*
 	 * Every live proxy's payload, so get_gc can show the collector the PHP
-	 * objects the interpreter holds and stats() can report the count.
-	 * pemalloc'd: entries are removed by __gc, which also runs from
-	 * lua_close() during the request-shutdown sweep.
+	 * objects the interpreter holds and stats() can report the count. The
+	 * list OWNS each payload (pemalloc'd, outside the Lua heap): an entry is
+	 * removed and freed by __gc or a strip, and what neither reached is freed
+	 * at close, so no entry can outlive its memory.
 	 */
 	luaext_proxy_ud **proxy_gc_items;
 	size_t proxy_gc_count;
 	size_t proxy_gc_cap;
+
+	/* Entries of the ledger above; every one is released at close. */
+	luaext_owned *owned_head;
+
+	/* What every released file handle points at; never written. */
+	luaext_vfs_resources vfs_dead_resources;
 
 	/*
 	 * Global names claimed by register* calls, so no registration can ever

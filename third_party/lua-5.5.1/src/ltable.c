@@ -116,7 +116,38 @@ typedef union {
 #define hashboolean(t,p)	hashpow2(t, p)
 
 
+#if LUAEXT_LUA_HOOKS
+/*
+** luaext: where a table puts a key that is an object (a table, function,
+** userdata, thread or light C function) does not follow the object's address,
+** and so neither does the order 'next' walks. The address is xored with a
+** process-wide secret the script cannot know and put through the 64-bit
+** finalizer of MurmurHash3 ('fmix64', public domain), which carries every bit of
+** its input into every bit of its output; a second secret is xored onto the
+** result, and 32 bits of that go to 'hashmod'. The finalizer is public, so the
+** second secret is what keeps a script that reads those 32 bits for a key from
+** testing guesses of the address offline: it sees the finalizer's output only
+** under an unknown mask. A multiplication or an xor alone would keep the
+** distance between two keys, and the distances between the interpreter's own
+** functions are public. The secrets are per process, not per state, because
+** 'mainposition' has no state to ask; they are written once, before any state
+** exists.
+*/
+l_sinline unsigned int luaext_hashaddress (uint64_t address) {
+  uint64_t h = address ^ luaext_address_secret.before;
+  h ^= h >> 33;
+  h *= UINT64_C(0xff51afd7ed558ccd);
+  h ^= h >> 33;
+  h *= UINT64_C(0xc4ceb9fe1a85ec53);
+  h ^= h >> 33;
+  h ^= luaext_address_secret.after;
+  return cast_uint(h >> 32);
+}
+
+#define hashpointer(t,p)	hashmod(t, luaext_hashaddress((uint64_t)(L_P2I)(p)))
+#else
 #define hashpointer(t,p)	hashmod(t, point2uint(p))
+#endif
 
 
 #define dummynode		(&dummynode_)

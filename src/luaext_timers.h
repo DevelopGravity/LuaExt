@@ -34,7 +34,9 @@
 #ifndef LUAEXT_TIMERS_H
 #define LUAEXT_TIMERS_H
 
+#include "luaext_defer.h"
 #include "luaext_types.h"
+#include "luaext_watchdog.h"
 
 #include <zend_exceptions.h>
 
@@ -134,6 +136,9 @@ typedef struct {
 	uint8_t was_paused;
 	uint8_t prev_allow_pause;
 	bool gc_was_parked;
+
+	/* sandbox->lua_fiber as this entry found it; compared, never dereferenced. */
+	const void *outer_fiber;
 } luaext_watch_frame;
 
 /*
@@ -171,6 +176,81 @@ bool luaext_timers_pause(luaext_sandbox *sandbox, uint8_t mask);
 void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask);
 
 /*
+ * One reading of the CPU and wall clocks, for the two moments of a crossing:
+ * the script leaving Lua, and the host handing control back. The pause, the start
+ * of the span and the way out share the first; the end of the span, the reopen
+ * and the budget check share the second. A reading may be passed only to the
+ * operations of the boundary it was taken at, and only when nothing runs between
+ * the reading and its use that could run host PHP, convert a value, collect, or
+ * run Lua. Anywhere else a fresh one is taken, which is what the variants without
+ * a reading do. See luaext_watchdog.h.
+ */
+void luaext_timers_read_clocks(const luaext_sandbox *sandbox, luaext_watch_reading *reading);
+
+/*
+ * The readings of a crossing, taken only where somebody uses them, since a CPU
+ * read is a system call and a crossing inside another crossing that is billed
+ * has nothing to time and nothing to pause.
+ *
+ * way_out() is for before the pause and the start of the span: it reads when
+ * the span is the outermost one (`*depth` is still zero) or when `mask` will
+ * really pause. way_back() is for after the host code, when the end of the span
+ * and the reopen share one reading: it reads when the span is the outermost one
+ * or something is paused, which it looks at now, since the host code can change
+ * it. Both fill `storage` and return it, or return NULL when no reading is
+ * wanted; every consumer takes NULL as "take your own if you need one".
+ */
+struct luaext_host_span;
+
+const luaext_watch_reading *luaext_timers_way_out(const luaext_sandbox *sandbox,
+												  const uint32_t *depth, uint8_t mask,
+												  luaext_watch_reading *storage);
+const luaext_watch_reading *luaext_timers_way_back(const luaext_sandbox *sandbox,
+												   const struct luaext_host_span *span,
+												   luaext_watch_reading *storage);
+
+/* pause() and resume() at a reading, or a NULL one for them to take their own. */
+bool luaext_timers_pause_at(luaext_sandbox *sandbox, uint8_t mask,
+							const luaext_watch_reading *reading);
+void luaext_timers_resume_at(luaext_sandbox *sandbox, uint8_t mask,
+							 const luaext_watch_reading *reading);
+
+/*
+ * One crossing from Lua into host PHP that the extension brackets itself: a
+ * file system method, a module resolver, an output callback, and the releases
+ * and instantiations below that can run a destructor or an autoloader.
+ *
+ * The host code in between may call pauseTimers() and may call resumeTimers(),
+ * and neither is allowed to change what the caller of the crossing sees once it
+ * returns. begin() records which timers were paused on the way in and pauses
+ * the ones asked for (0 pauses none); end() puts the pause state back exactly
+ * as begin() found it -- it resumes whatever the host left paused and re-pauses
+ * whatever an outer frame had paused and the host resumed -- then lets the
+ * watchdog notice a fork. Crossings nest, and each level restores its own entry
+ * state, so an inner level never resumes what an outer one paused.
+ *
+ * end() must run on every way out of the crossing that does not bail out: a
+ * normal return, a PHP exception, a refused result. A zend_bailout skips it, and
+ * then nothing restores the timers: the request is ending, and the next arm of
+ * the slot clears the pause.
+ */
+typedef struct {
+	uint8_t paused_on_entry;
+} luaext_host_crossing;
+
+void luaext_timers_crossing_begin(luaext_sandbox *sandbox, uint8_t timers_to_pause,
+								  luaext_host_crossing *crossing);
+void luaext_timers_crossing_end(luaext_sandbox *sandbox, const luaext_host_crossing *crossing);
+
+/* The same with the reading of the way out (begin) or the way back (end), which
+ * the caller's span shares. A NULL reading is the variants above. */
+void luaext_timers_crossing_begin_at(luaext_sandbox *sandbox, uint8_t timers_to_pause,
+									 luaext_host_crossing *crossing,
+									 const luaext_watch_reading *reading);
+void luaext_timers_crossing_end_at(luaext_sandbox *sandbox, const luaext_host_crossing *crossing,
+								   const luaext_watch_reading *reading);
+
+/*
  * Releases a zval the host handed back (a callback's, FileSystem's or resolver's
  * result) while still counting as a host frame. Dropping the last reference runs
  * host PHP -- a destructor -- which can re-enter the sandbox; with no frame open
@@ -180,9 +260,26 @@ void luaext_timers_resume(luaext_sandbox *sandbox, uint8_t mask);
  */
 static inline void luaext_host_zval_release(luaext_sandbox *sandbox, zval *value)
 {
+	luaext_host_crossing crossing;
+	const zend_op *held_opline = NULL;
+	zend_object *held = NULL;
+
+	/* With an exception pending the chain goes on into the script, so a fatal one a
+	 * destructor throws is ranked above a catchable one (luaext_exception_put_back).
+	 * Asked inline: nothing is pending on almost every release. */
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		held = luaext_exception_hold_aside(sandbox, &held_opline);
+	}
+
+	luaext_timers_crossing_begin(sandbox, 0, &crossing);
 	sandbox->in_host_service++;
 	zval_ptr_dtor(value);
 	sandbox->in_host_service--;
+	luaext_timers_crossing_end(sandbox, &crossing);
+
+	if (UNEXPECTED(held != NULL)) {
+		luaext_exception_put_back(sandbox, held, held_opline, false);
+	}
 }
 
 /*
@@ -201,9 +298,13 @@ static inline void luaext_host_exception_clear(luaext_sandbox *sandbox)
 		return;
 	}
 
+	luaext_host_crossing crossing;
+
+	luaext_timers_crossing_begin(sandbox, 0, &crossing);
 	sandbox->in_host_service++;
 	zend_clear_exception();
 	sandbox->in_host_service--;
+	luaext_timers_crossing_end(sandbox, &crossing);
 }
 
 /*
@@ -214,25 +315,31 @@ static inline void luaext_host_exception_clear(luaext_sandbox *sandbox)
  * with no frame open the outer script's finalisers would run in its window
  * (luaext_finalizers_deferred). A NULL sandbox is a no-op. Neither half can
  * longjmp, and a zend_bailout between them strands the count, which only ever
- * defers finalisers further.
+ * defers finalisers further. The crossing carries the pause state across the
+ * pair, so a pauseTimers() in that host code does not outlive it.
  */
-static inline void luaext_host_frame_enter(luaext_sandbox *sandbox)
+static inline void luaext_host_frame_enter(luaext_sandbox *sandbox, luaext_host_crossing *crossing)
 {
+	crossing->paused_on_entry = 0;
+
 	if (sandbox != NULL) {
+		luaext_timers_crossing_begin(sandbox, 0, crossing);
 		sandbox->in_host_service++;
 	}
 }
 
-static inline void luaext_host_frame_leave(luaext_sandbox *sandbox)
+static inline void luaext_host_frame_leave(luaext_sandbox *sandbox,
+										   const luaext_host_crossing *crossing)
 {
 	if (sandbox != NULL) {
 		sandbox->in_host_service--;
+		luaext_timers_crossing_end(sandbox, crossing);
 	}
 }
 
 /* A callback that paused and forgot to resume does not get to keep the pause.
  * Called as a PHP callback returns. */
-void luaext_timers_php_returned(luaext_sandbox *sandbox);
+void luaext_timers_php_returned(luaext_sandbox *sandbox, const luaext_watch_reading *reading);
 
 /* The light half of the above, for crossings that pair their own pause and
  * resume: re-arms the watchdog after a fork inside billed host time. */
@@ -262,9 +369,17 @@ typedef struct luaext_host_span {
 	bool outermost;
 } luaext_host_span;
 
-void luaext_timers_span_begin(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span);
+/*
+ * Both take the reading of their moment: begin the one the crossing's pause was
+ * made at (or a fresh one when nothing was paused), end the one the crossing's
+ * resume will be made at. The span then covers exactly what the pause and the
+ * reopen cover, which is what the billing and the stats are meant to agree on.
+ */
+void luaext_timers_span_begin(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span,
+							  const luaext_watch_reading *reading);
 void luaext_timers_span_end(luaext_sandbox *sandbox, uint32_t *depth, luaext_host_span *span,
-							uint64_t *wall_ns, uint64_t *cpu_ns);
+							const luaext_watch_reading *reading, uint64_t *wall_ns,
+							uint64_t *cpu_ns);
 
 /* -------------------------------------------------------------------------
  * Usage. Owner thread; safe at any time, including mid-call.
@@ -292,6 +407,21 @@ double luaext_timers_wall_seconds(const luaext_sandbox *sandbox);
  */
 void luaext_timers_request(luaext_sandbox *sandbox, luaext_irq_reason reason);
 
+/*
+ * Whether a finaliser of the script must wait where it is asked: the collector is
+ * parked around a callback's result push, a host frame or nested scope is open. The
+ * question luaext_finalizers_deferred() answers, with no effect, for the callback
+ * window.
+ */
+bool luaext_finalizers_would_defer(const luaext_sandbox *sandbox);
+
+/*
+ * Count a finaliser start and look after the watchdog, as the collector does when
+ * it is allowed one. Called by whoever runs the queue other than through the
+ * collector, immediately before it does, so luaext_pcall_internal sees every start.
+ */
+void luaext_finalizers_note_start(luaext_sandbox *sandbox);
+
 /* The always-armed count hook. Installed at construction, never removed. */
 void luaext_timers_hook(lua_State *L, lua_Debug *ar);
 
@@ -314,6 +444,13 @@ void luaext_timers_hook(lua_State *L, lua_Debug *ar);
  * gets past.
  */
 bool luaext_timers_throw_if_interrupted(luaext_sandbox *sandbox);
+
+/*
+ * Whether the sticky interrupt flag is already raised, by the watchdog thread,
+ * interrupt(), an output limit or a host abort, and not yet thrown. One relaxed
+ * load. luaext_timers_final_check() does not report it: it asks the clocks only.
+ */
+bool luaext_timers_interrupt_flagged(const luaext_sandbox *sandbox);
 
 /*
  * Sample the deadline once, raising the sticky flag if a budget is spent.

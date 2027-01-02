@@ -12,6 +12,7 @@
 #include "luaext_function.h"
 #include "luaext_sandbox.h"
 #include "luaext_seal.h"
+#include "luaext_secret.h"
 #include "luaext_timers.h"
 #include "luaext_types.h"
 
@@ -343,11 +344,16 @@ static PHP_MINIT_FUNCTION(luaext)
 {
 	REGISTER_INI_ENTRIES();
 
+	/* Before any state exists: every table of every state hashes with it. */
+	luaext_address_secret_startup();
+
 	luaext_register_classes();
 	luaext_register_exceptions();
 	luaext_sandbox_startup();
 	luaext_function_startup();
-	luaext_entry_gate_install();
+	if (luaext_entry_gate_install() == FAILURE) {
+		return FAILURE;
+	}
 
 #ifdef LUAEXT_DEBUG
 	/* A test probe, registered under no module so the extension's own function list
@@ -395,6 +401,8 @@ static PHP_RINIT_FUNCTION(luaext)
 #if defined(COMPILE_DL_LUAEXT) && defined(ZTS)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
+
+	LUAEXT_G(host_callbacks_open) = 0;
 
 	return SUCCESS;
 }

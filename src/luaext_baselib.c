@@ -21,6 +21,7 @@
 
 #include "luaext_openlibs.h"
 
+#include "luaext_alloc.h"
 #include "luaext_error.h"
 #include "luaext_output.h"
 
@@ -144,10 +145,12 @@ static int luaext_baselib_finish(lua_State *L, int status, lua_KContext base)
 	}
 
 	/*
-	 * LUA_ERRERR lands here, and belongs here. It can only arise from the
-	 * script's own message handler failing while handling a CATCHABLE error --
-	 * our trampoline never runs the handler for a fatal -- and upstream's
-	 * `false, "error in error handling"` is the right answer to that.
+	 * LUA_ERRERR lands here, and belongs here. It arises when the script's own
+	 * message handler fails, or is refused for want of C stack, while handling a
+	 * CATCHABLE error -- our trampoline never runs the handler for a fatal -- and
+	 * upstream's `false, "error in error handling"` is the right answer to both. (The
+	 * handler the host's own calls install is ours; when it is refused for want
+	 * of C stack, the host boundary reports a catchable RuntimeError.)
 	 */
 	lua_pushboolean(L, 0);
 	lua_pushvalue(L, -2);
@@ -304,8 +307,8 @@ static int luaext_baselib_print(lua_State *L)
 		break;
 
 	case LUAEXT_OUTPUT_REFUSED_MEMORY:
-		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-						   "The sandbox's memory budget cannot hold this output");
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true, "The output does not fit in %s",
+						   luaext_alloc_refusal_name(sandbox->out.refused_by_host));
 		break;
 	}
 
@@ -423,8 +426,8 @@ static int luaext_baselib_warn(lua_State *L)
 		break;
 
 	case LUAEXT_OUTPUT_REFUSED_MEMORY:
-		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-						   "The sandbox's memory budget cannot hold this output");
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true, "The output does not fit in %s",
+						   luaext_alloc_refusal_name(sandbox->out.refused_by_host));
 		break;
 	}
 
@@ -599,9 +602,9 @@ static int luaext_baselib_load_reader(lua_State *L)
  *   bytecode verifier and has never claimed one.
  *
  *   Source size. Sandbox::compile() enforces Limits::$maxSourceBytes and
- *   upstream's load does not, so granting compileAtRuntime currently opens a
- *   bypass of a limit that bounds memory; the lexer's per-token interrupt check
- *   bounds the time a parse can take.
+ *   upstream's load does not, so this gate applies the same limit to a string
+ *   chunk and, through the reader, to the total a reader function returns;
+ *   the lexer's per-token interrupt check bounds the time a parse can take.
  *
  *   Reader output, capped the same way -- see luaext_baselib_load_reader.
  */

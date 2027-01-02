@@ -21,6 +21,7 @@
 
 #include "luaext_iolib.h"
 
+#include "luaext_alloc.h"
 #include "luaext_error.h"
 #include "luaext_openlibs.h"
 #include "luaext_output.h"
@@ -83,10 +84,19 @@ static int luaext_iolib_write_values(lua_State *L, int first, bool is_stderr)
 			break;
 
 		case LUAEXT_OUTPUT_REFUSED_MEMORY:
-			luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-							   "The sandbox's memory budget cannot hold this output");
+			luaext_error_raise(L, LUAEXT_ERR_MEMORY, true, "The output does not fit in %s",
+							   luaext_alloc_refusal_name(sandbox->out.refused_by_host));
 			break;
 		}
+
+		/*
+		 * One argument can be one callback into the host, and a call may carry
+		 * thousands of them, so the limits are read between arguments. The frame
+		 * owns nothing here: the arguments are on the Lua stack, the bytes
+		 * already written are counted by the sink, and a raise only ends the
+		 * call early.
+		 */
+		LUAEXT_CHECK(L);
 	}
 
 	return 0;
@@ -271,7 +281,7 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 	}
 
 	if (!handle->ranged) {
-		size_t available = ZSTR_LEN(handle->buffer);
+		size_t available = ZSTR_LEN(handle->res->buffer);
 		size_t start = handle->offset > available ? available : (size_t)handle->offset;
 		size_t take = available - start;
 
@@ -279,7 +289,7 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 			take = (size_t)length;
 		}
 
-		lua_pushlstring(L, ZSTR_VAL(handle->buffer) + start, take);
+		lua_pushlstring(L, ZSTR_VAL(handle->res->buffer) + start, take);
 		handle->offset = start + take;
 
 		return (int)take;
@@ -308,7 +318,7 @@ static int luaext_iolib_read_bytes(lua_State *L, luaext_sandbox *sandbox, luaext
 			return -1;
 		}
 
-		ZVAL_STR(&args[0], handle->path);
+		ZVAL_STR(&args[0], handle->res->path);
 		ZVAL_LONG(&args[1], (zend_long)handle->offset);
 		/*
 		 * Clamped before it narrows. With maxFileBytes unlimited a "read it
@@ -409,9 +419,9 @@ static int luaext_iolib_read_line(lua_State *L, luaext_sandbox *sandbox, luaext_
 	*refusal = NULL;
 
 	if (!handle->ranged) {
-		size_t available = ZSTR_LEN(handle->buffer);
+		size_t available = ZSTR_LEN(handle->res->buffer);
 		size_t start = handle->offset > available ? available : (size_t)handle->offset;
-		const char *base = ZSTR_VAL(handle->buffer);
+		const char *base = ZSTR_VAL(handle->res->buffer);
 		const char *newline;
 		size_t take;
 
@@ -453,6 +463,15 @@ static int luaext_iolib_read_line(lua_State *L, luaext_sandbox *sandbox, luaext_
 		const char *newline;
 		size_t take;
 		bool last = false;
+
+		/*
+		 * Every pass is a crossing into the host, and a file with no newline
+		 * makes as many of them as it has pieces. The limits are read at the top
+		 * of the pass, where the frame holds only the line buffer: its box is a
+		 * Lua value the error unwinds with the stack, and the handle's offset is
+		 * already past the pieces taken, so what was read stays read.
+		 */
+		LUAEXT_CHECK(L);
 
 		if (luaext_iolib_read_bytes(L, sandbox, handle, LUAEXT_IOLIB_LINE_CHUNK, refusal) < 0) {
 			/* Hand the box back before leaving, rather than stranding it on the
@@ -637,6 +656,11 @@ static int luaext_iolib_file_read(lua_State *L)
 	luaL_checkstack(L, top, "luaext: too many read formats");
 
 	for (index = 2; index <= top; index++) {
+		/* One format is at least one crossing into the host. Nothing is owned
+		 * between formats: the results so far are on the Lua stack and the
+		 * handle's offset already covers them. */
+		LUAEXT_CHECK(L);
+
 		if (luaext_iolib_read_one(L, sandbox, handle, index, &refusal) < 0) {
 			return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);
 		}
@@ -671,6 +695,14 @@ static int luaext_iolib_file_write(lua_State *L)
 		uint64_t end;
 		zend_string *payload = NULL;
 		char range_reason[LUAEXT_VFS_RANGE_REASON_SIZE];
+
+		/*
+		 * Read before the payload is anchored, so the frame owns nothing: the
+		 * earlier arguments are written, counted against the quota and past the
+		 * handle's offset, and the raise leaves the file open for a later call
+		 * to write to or close.
+		 */
+		LUAEXT_CHECK(L);
 
 		/* Re-checked each pass: writeRange crosses into the host once per
 		 * argument, and a backend that re-enters the sandbox can close this
@@ -727,7 +759,7 @@ static int luaext_iolib_file_write(lua_State *L)
 		}
 
 		if (handle->append) {
-			handle->offset = handle->ranged ? handle->offset : ZSTR_LEN(handle->buffer);
+			handle->offset = handle->ranged ? handle->offset : ZSTR_LEN(handle->res->buffer);
 		}
 
 		/*
@@ -770,7 +802,7 @@ static int luaext_iolib_file_write(lua_State *L)
 			 */
 			was_ghost = handle->slot_charged;
 
-			ZVAL_STR(&args[0], handle->path);
+			ZVAL_STR(&args[0], handle->res->path);
 			ZVAL_LONG(&args[1], (zend_long)handle->offset);
 			ZVAL_STR(&args[2], payload);
 
@@ -796,17 +828,33 @@ static int luaext_iolib_file_write(lua_State *L)
 			 * Splice into the buffer. The write may land past the current end,
 			 * in which case the gap is zero-filled the way a real file's is.
 			 */
-			size_t old_len = ZSTR_LEN(handle->buffer);
+			size_t old_len = ZSTR_LEN(handle->res->buffer);
 			size_t start = (size_t)handle->offset;
 			size_t new_len = (size_t)end > old_len ? (size_t)end : old_len;
 			zend_string *grown;
 
 			if (new_len > old_len &&
-				!luaext_vfs_charge_buffer_public(L, sandbox, handle, new_len - old_len)) {
+				!luaext_vfs_charge_buffer_public(L, sandbox, handle, new_len - old_len,
+												 _ZSTR_STRUCT_SIZE(new_len))) {
 				return lua_error(L);
 			}
 
-			grown = zend_string_realloc(handle->buffer, new_len, 0);
+			/*
+			 * A buffer the host also holds (shared with the backend that
+			 * returned it, or interned) is copied by the realloc whatever the
+			 * length does, so a write that changes nothing in size still
+			 * allocates a whole new block. The growing case asked above, with
+			 * this same block as the demand.
+			 */
+			if (new_len <= old_len &&
+				(ZSTR_IS_INTERNED(handle->res->buffer) || GC_REFCOUNT(handle->res->buffer) > 1) &&
+				!luaext_alloc_host_headroom(_ZSTR_STRUCT_SIZE(new_len))) {
+				luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+								   "Copying %zu byte(s) of file data does not fit in %s", new_len,
+								   luaext_alloc_refusal_name(true));
+			}
+
+			grown = zend_string_realloc(handle->res->buffer, new_len, 0);
 
 			if (start > old_len) {
 				memset(ZSTR_VAL(grown) + old_len, 0, start - old_len);
@@ -815,7 +863,7 @@ static int luaext_iolib_file_write(lua_State *L)
 			memcpy(ZSTR_VAL(grown) + start, data, length);
 			ZSTR_VAL(grown)[new_len] = '\0';
 
-			handle->buffer = grown;
+			handle->res->buffer = grown;
 			handle->dirty = true;
 			handle->revision++;
 		}
@@ -851,7 +899,7 @@ static int luaext_iolib_file_seek(lua_State *L)
 				return luaext_iolib_refused(L, luaext_iolib_orphaned_refusal());
 			}
 
-			ZVAL_STR(&args[0], handle->path);
+			ZVAL_STR(&args[0], handle->res->path);
 
 			if (luaext_vfs_call(L, sandbox, "stat", 1, args, &result, &refusal) != LUAEXT_VFS_OK) {
 				return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);
@@ -870,7 +918,7 @@ static int luaext_iolib_file_seek(lua_State *L)
 
 			luaext_host_zval_release(sandbox, &result);
 		} else {
-			base = (int64_t)ZSTR_LEN(handle->buffer);
+			base = (int64_t)ZSTR_LEN(handle->res->buffer);
 		}
 	} else {
 		return luaL_argerror(L, 2, lua_pushfstring(L, "invalid option \"%s\"", whence));
@@ -943,7 +991,7 @@ static int luaext_iolib_file_flush(lua_State *L)
 		return luaext_iolib_refused(L, luaext_iolib_orphaned_refusal());
 	}
 
-	if (handle->dirty && handle->buffer != NULL) {
+	if (handle->dirty && handle->res->buffer != NULL) {
 		zval args[2];
 		zval result;
 		zend_string *refusal = NULL;
@@ -952,12 +1000,12 @@ static int luaext_iolib_file_flush(lua_State *L)
 		 * sent is remembered here and the handle is re-checked afterwards. The
 		 * call frame holds its own references to the path and buffer, which keeps
 		 * the borrowed strings valid while the handle is released underneath. */
-		size_t sent = ZSTR_LEN(handle->buffer);
+		size_t sent = ZSTR_LEN(handle->res->buffer);
 		uint32_t revision = handle->revision;
 		bool was_ghost = handle->slot_charged;
 
-		ZVAL_STR(&args[0], handle->path);
-		ZVAL_STR(&args[1], handle->buffer);
+		ZVAL_STR(&args[0], handle->res->path);
+		ZVAL_STR(&args[1], handle->res->buffer);
 
 		if (luaext_vfs_call(L, sandbox, "write", 2, args, &result, &refusal) != LUAEXT_VFS_OK) {
 			return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);
@@ -1040,7 +1088,7 @@ static int luaext_iolib_file_tostring(lua_State *L)
 	if (handle->closed) {
 		lua_pushliteral(L, "file (closed)");
 	} else {
-		lua_pushfstring(L, "file (%s)", ZSTR_VAL(handle->path));
+		lua_pushfstring(L, "file (%s)", ZSTR_VAL(handle->res->path));
 	}
 
 	return 1;
@@ -1158,7 +1206,15 @@ static int luaext_iolib_lines_iter(lua_State *L)
 	}
 
 	for (index = 1; index <= formats; index++) {
-		int got = luaext_iolib_read_one(L, sandbox, handle, index, &refusal);
+		int got;
+
+		/* Each format is a crossing, and one step may carry up to the format
+		 * maximum. The handle is only borrowed from the closure and is not
+		 * touched again after a raise; the file stays open, owned by the
+		 * handle table, for a later call to read or close. */
+		LUAEXT_CHECK(L);
+
+		got = luaext_iolib_read_one(L, sandbox, handle, index, &refusal);
 
 		if (got < 0) {
 			return refusal != NULL ? luaext_iolib_refused(L, refusal) : luaext_iolib_failed(L);

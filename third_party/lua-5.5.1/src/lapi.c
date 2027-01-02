@@ -692,8 +692,27 @@ static void getGlobalTable (lua_State *L, TValue *gt) {
   Table *registry = hvalue(&G(L)->l_registry);
   lu_byte tag = luaH_getint(registry, LUA_RIDX_GLOBALS, gt);
   (void)tag;  /* avoid not-used warnings when checks are off */
+#if LUAEXT_LUA_HOOKS
+  /* A host can let a script overwrite the slot, and 'luaH_getint' leaves 'gt'
+  ** unwritten when the slot is nil: whatever is not a table reads as nil, so
+  ** 'lua_getglobal' and 'lua_setglobal' raise an ordinary error and
+  ** 'lua_load' can tell. */
+  if (novariant(tag) != LUA_TTABLE)
+    setnilvalue(gt);
+#else
   api_check(L, novariant(tag) == LUA_TTABLE, "global table must exist");
+#endif
 }
+
+
+#if LUAEXT_LUA_HOOKS
+/* Pushes the message of a load refused for want of a globals table. Runs
+** protected, because making the string can fail like any allocation. */
+static void f_noglobals (lua_State *L, void *ud) {
+  UNUSED(ud);
+  luaO_pushfstring(L, "the globals slot holds no table, so no chunk can be loaded");
+}
+#endif
 
 
 LUA_API int lua_getglobal (lua_State *L, const char *name) {
@@ -1132,6 +1151,22 @@ LUA_API int lua_load (lua_State *L, lua_Reader reader, void *data,
       /* get global table from registry */
       TValue gt;
       getGlobalTable(L, &gt);
+#if LUAEXT_LUA_HOOKS
+      if (l_unlikely(!ttistable(&gt))) {
+        /* Nothing runs between this test and the copy below, so a script
+        ** (a reader, or a finaliser the parse started) cannot change the slot
+        ** in between. The function is dropped and a message takes its place,
+        ** as for a syntax error; the message is made under protection. */
+        L->top.p--;
+        status = luaD_rawrunprotected(L, f_noglobals, NULL);
+        if (status == LUA_OK)  /* the message is on the top */
+          status = LUA_ERRRUN;
+        else  /* refused allocation: the preallocated message instead */
+          luaD_seterrorobj(L, status, L->top.p);
+        lua_unlock(L);
+        return APIstatus(status);
+      }
+#endif
       /* set global table as 1st upvalue of 'f' (may be LUA_ENV) */
       setobj(L, f->upvals[0]->v.p, &gt);
       luaC_barrier(L, f->upvals[0], &gt);

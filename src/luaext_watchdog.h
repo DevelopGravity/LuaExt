@@ -138,6 +138,45 @@ void luaext_watchdog_pause(luaext_watch_slot *slot, uint8_t mask);
 bool luaext_watchdog_resume(luaext_watch_slot *slot, uint8_t mask);
 
 /*
+ * One reading of both clocks, for a boundary that does several things at one
+ * instant: close what the host leaves and time the crossing; or time the
+ * crossing's end, reopen, and ask whether the budget is spent. A thread CPU read
+ * is a system call, so the boundary reads once and shares it.
+ *
+ * `cpu_ok` is false when the CPU clock could not be read (or the slot has none);
+ * `cpu_ns` then means nothing and nothing may use it as a time. Everything a
+ * reading is handed to treats a failed one exactly as it treats a failed read of
+ * its own: a segment that cannot open is flagged, one that cannot close is not
+ * billed.
+ *
+ * A reading belongs to the thread and clock it was taken on. It may be passed
+ * only to the next boundary operation, with nothing between that can run host
+ * PHP, convert a value, collect, or run Lua. Anything else takes a fresh one.
+ */
+typedef struct luaext_watch_reading {
+	uint64_t cpu_ns;
+	uint64_t wall_ns;
+	bool cpu_ok;
+} luaext_watch_reading;
+
+/* Owner thread only. Lock-free: the clock handle is written only at acquire,
+ * release and in the fork child, all on this thread. A NULL slot gives a reading
+ * with a wall time and no CPU. */
+void luaext_watchdog_read(const luaext_watch_slot *slot, luaext_watch_reading *reading);
+
+/*
+ * pause() and resume() at a reading the caller already holds. With a NULL
+ * reading, pause_at() takes one if there is a segment to close, and resume_at()
+ * if the slot is armed. resume_at() also takes a fresh one when a fork happened
+ * since the slot last looked: the fork's child handler has recaptured the clock,
+ * so this is a second line of defence for a reading held across the callback.
+ */
+void luaext_watchdog_pause_at(luaext_watch_slot *slot, uint8_t mask,
+							  const luaext_watch_reading *reading);
+bool luaext_watchdog_resume_at(luaext_watch_slot *slot, uint8_t mask,
+							   const luaext_watch_reading *reading);
+
+/*
  * A host callback has returned with nothing paused. If a fork has happened since
  * this slot last looked, restart the watchdog thread if the process has none and
  * republish the slot's current deadline. Owner thread only. Costs one relaxed
@@ -159,15 +198,6 @@ uint8_t luaext_watchdog_pause_mask(const luaext_watch_slot *slot);
 
 uint64_t luaext_watchdog_cpu_ns(const luaext_watch_slot *slot);
 uint64_t luaext_watchdog_wall_ns(const luaext_watch_slot *slot);
-
-/*
- * Read the owning thread's CPU clock, from the owning thread, for the stats
- * that time host crossings. False when the platform cannot measure per-thread
- * CPU at all. Lock-free on purpose: the handle is written only at acquire and
- * release, both of which run on the owning thread with no crossing in flight,
- * and the watchdog side only ever reads it.
- */
-bool luaext_watchdog_read_own_cpu(const luaext_watch_slot *slot, uint64_t *ns);
 
 /*
  * Evaluate this slot from the owning thread and trip it if it is over budget.

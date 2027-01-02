@@ -32,6 +32,20 @@
  */
 lua_State *luaext_exec_state(const luaext_sandbox *sandbox);
 
+/*
+ * The start of every public entry that loads or calls (see the body for what it
+ * does and why it must come first), asked right after the entry's own guards
+ * (luaext_sandbox_check_usable). A true return means: the sandbox is open and usable
+ * by this fibre, nothing has been read from the interpreter or pushed to it yet, and
+ * the guards have been asked again after any host code the recovery ran. False comes
+ * with an exception pending (a destructor's, the closed-sandbox error, or the busy
+ * refusal when another fibre is inside a call); the entry must not touch the
+ * interpreter. The caller resolves the state and every reference to it only after a
+ * true return, and re-reads what a destructor could have released (a LuaFunction's
+ * handle).
+ */
+bool luaext_exec_recover_budget(luaext_sandbox *sandbox);
+
 bool luaext_exec_load(luaext_sandbox *sandbox, const char *code, size_t code_len,
 					  const char *chunk_name, bool allow_binary);
 

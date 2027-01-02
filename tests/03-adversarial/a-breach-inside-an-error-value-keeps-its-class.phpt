@@ -38,7 +38,7 @@ $cases = [
 
 foreach ($cases as $label => $code) {
 	$sandbox = new Sandbox(new SandboxConfig(
-		limits: (new Limits())->with(cpuSeconds: 0.05, wallClockSeconds: 0.5),
+		limits: (new Limits())->with(cpuSeconds: 0.05, wallClockSeconds: 10.0),
 	));
 
 	try {

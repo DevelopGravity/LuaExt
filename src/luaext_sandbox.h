@@ -23,9 +23,10 @@ void luaext_sandbox_startup(void);
  * Structural on purpose: the engine runs destructors of its own accord wherever a
  * refcount drops, so host code can re-enter at places no bracket names, and a
  * finaliser of the outer script that ran in such an entry would latch its fatal
- * where the host can catch it. Call after both classes are registered.
+ * where the host can catch it. Call after both classes are registered. Returns
+ * FAILURE if a method's handler could not be recorded, which fails startup.
  */
-void luaext_entry_gate_install(void);
+zend_result luaext_entry_gate_install(void);
 void luaext_entry_gate_shutdown(void);
 
 #ifdef LUAEXT_DEBUG
@@ -40,6 +41,21 @@ extern const zend_function_entry luaext_debug_functions[];
 void luaext_sandbox_close(luaext_sandbox *sandbox);
 
 /*
+ * The close of a sandbox whose constructor failed: the exception the constructor threw is
+ * pending and stays what the host receives, so what the close throws is chained beneath it
+ * by the plain rules of the last drain, not above it.
+ */
+void luaext_sandbox_close_keeping_pending(luaext_sandbox *sandbox);
+
+/*
+ * Whether a call into Lua is open in any sandbox of this thread: `sandbox` (which may
+ * already have left the live list because it is being closed) or any on the list. A call
+ * suspended in a Fiber counts, as it stays open. Where an exception goes while one is
+ * open is decided by what a script's pcall may catch, not by plain PHP's order.
+ */
+bool luaext_sandbox_any_call_open(const luaext_sandbox *sandbox);
+
+/*
  * The guard every method that touches the interpreter starts with: refuse a
  * closed sandbox, and refuse one belonging to another thread.
  *
@@ -50,8 +66,24 @@ void luaext_sandbox_close(luaext_sandbox *sandbox);
  * Returns false with the matching exception thrown. Shared with the LuaFunction
  * handle, which reaches the same interpreter through the sandbox it references
  * and so needs exactly the same two answers.
+ *
+ * It also refuses, with a ConfigurationError, an entry from a Fiber other than
+ * the one that made the innermost open call (see luaext_sandbox.lua_fiber).
+ * Use luaext_sandbox_check_reachable() for a method that reads only host-side
+ * fields and so may run from any Fiber.
  */
 bool luaext_sandbox_check_usable(const luaext_sandbox *sandbox);
+
+/* The thread and open guards of luaext_sandbox_check_usable(), without the
+ * Fiber rule. For methods that read host-side fields, or only a balanced,
+ * non-allocating, PHP-free view of the state (stats()). */
+bool luaext_sandbox_check_reachable(const luaext_sandbox *sandbox);
+
+/* The guards of luaext_sandbox_check_usable() for the constructor's own registration
+ * code, which runs while the sandbox is still being constructed: the same checks, but a
+ * sandbox in the middle of its construction passes. Nothing from outside can reach such
+ * code, because every public entry refuses until construction is complete. */
+bool luaext_sandbox_check_building(const luaext_sandbox *sandbox);
 
 /*
  * The registration namespace. Every register* call — registerLibrary(),

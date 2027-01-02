@@ -1,5 +1,5 @@
 --TEST--
-A degraded host exception's destructors run inside the raise without leaving an exception pending or pinning memory
+A degraded host exception's destructors run inside the raise: a fatal exception one of them throws ends the call, and nothing stays pending or pins memory
 --EXTENSIONS--
 luaext
 --INI--
@@ -17,8 +17,9 @@ use DevelopGravity\LuaExt\SandboxConfig;
 
 // A message larger than the whole budget forces the degrade path, which drops
 // the exception object. A destructor that throws -- on the exception itself,
-// on its previous chain, or on an object held in a property -- must not leave
-// an exception pending: the next host call would be skipped.
+// on its previous chain, or on an object held in a property -- ends the call
+// with its exception when that is a fatal one, and the script does not go on.
+// The next call works: nothing stays pending.
 
 final class Noisy extends RuntimeError
 {
@@ -119,18 +120,15 @@ var_dump((memory_get_peak_usage() - $before) < 48 * 1024 * 1024);
 --EXPECT--
 == self
 destructor
-ok ran
-int(7)
+LogicException: from destructor
 int(1)
 == previous
 previous destructor
-ok ran
-int(7)
+LogicException: from previous destructor
 int(1)
 == property
 held destructor
-ok ran
-int(7)
+LogicException: from held destructor
 int(1)
 int(10)
 bool(true)

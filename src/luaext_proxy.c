@@ -14,8 +14,10 @@
 
 #include "luaext_proxy.h"
 
+#include "luaext_alloc.h"
 #include "luaext_defer.h"
 #include "luaext_error.h"
+#include "luaext_openlibs.h"
 #include "luaext_exec.h"
 #include "luaext_phpcall.h"
 #include "luaext_sandbox.h"
@@ -63,13 +65,16 @@ static const struct {
  * ---------------------------------------------------------------------- */
 
 /* The two halves of pushing a proxy; defined beside luaext_proxy_try_push. */
-static luaext_proxy_ud *luaext_proxy_push_shell(luaext_sandbox *sandbox, lua_State *L,
-												luaext_proxy_class *cls);
-static void luaext_proxy_bind(luaext_sandbox *sandbox, luaext_proxy_ud *slot,
+static luaext_proxy_box *luaext_proxy_push_shell(luaext_sandbox *sandbox, lua_State *L,
+												 luaext_proxy_class *cls);
+static bool luaext_proxy_bind(luaext_sandbox *sandbox, luaext_proxy_box *box,
 							  luaext_proxy_class *cls, zend_object *object);
 
 /* Retired-record reclamation and record teardown; defined further down. */
 static void luaext_proxy_discard(luaext_sandbox *sandbox, lua_State *L, luaext_proxy_class *record);
+static void luaext_proxy_pin(luaext_proxy_class *record);
+static void luaext_proxy_unpin(luaext_sandbox *sandbox, lua_State *L, luaext_proxy_class *record);
+static void luaext_proxy_reserve_stack(lua_State *L);
 static void luaext_proxy_class_free(luaext_proxy_class *record);
 
 /* A persistent copy of a (possibly request-allocated) string. */
@@ -383,31 +388,49 @@ static bool luaext_proxy_collect_allowlist(luaext_proxy_class *record, zend_clas
  * ---------------------------------------------------------------------- */
 
 /*
- * Hand a live payload back: cut the magic, delist it, defer the PHP
- * reference, settle the class record's reclamation accounting. The two
- * moments a proxy stops being one of ours share this — the __gc finaliser,
- * and debug.setmetatable detaching the metatable that finaliser rides on.
- * Safe inside a collector: the release is deferred, the rest is pure C work.
+ * The marker a charged shell's box holds until it is bound. Only its address
+ * matters; nothing ever reads it, so it can never pass for a payload.
  */
-static void luaext_proxy_settle(luaext_sandbox *sandbox, lua_State *L, luaext_proxy_ud *slot)
+static luaext_proxy_ud luaext_proxy_unbound_shell;
+
+/*
+ * Hand a live payload back: cut the magic, delist it, defer the PHP
+ * reference, settle the class record's reclamation accounting, and free the
+ * payload with its charge. The two moments a proxy stops being one of ours
+ * share this — the __gc finaliser, and debug.setmetatable detaching the
+ * metatable that finaliser rides on.
+ *
+ * The box is emptied FIRST, so a second call through the same box (the
+ * finaliser invoked by hand, then by the collector) finds nothing to do, and
+ * the payload is freed here and nowhere else: its list entry goes with it.
+ * Safe inside a collector: the release is deferred, the rest is pure C work.
+ *
+ * Ownership: frees the box's payload; the object reference moves to the defer
+ * queue. `box` must hold a bound payload.
+ */
+static void luaext_proxy_settle(luaext_sandbox *sandbox, lua_State *L, luaext_proxy_box *box)
 {
+	luaext_proxy_ud *payload = box->payload;
+	luaext_proxy_class *cls;
 	zval carrier;
 
-	/* A settled proxy is no longer one of ours, even if it is resurrected. */
-	slot->magic = 0;
+	box->payload = NULL;
+
+	/* A settled payload is no longer one of ours. */
+	payload->magic = 0;
 
 	/* Swap-remove from the live list, keeping the moved entry's index true. */
-	if (sandbox != NULL && slot->gc_index < sandbox->proxy_gc_count &&
-		sandbox->proxy_gc_items[slot->gc_index] == slot) {
+	if (sandbox != NULL && payload->gc_index < sandbox->proxy_gc_count &&
+		sandbox->proxy_gc_items[payload->gc_index] == payload) {
 		size_t last = --sandbox->proxy_gc_count;
 
-		sandbox->proxy_gc_items[slot->gc_index] = sandbox->proxy_gc_items[last];
-		sandbox->proxy_gc_items[slot->gc_index]->gc_index = slot->gc_index;
+		sandbox->proxy_gc_items[payload->gc_index] = sandbox->proxy_gc_items[last];
+		sandbox->proxy_gc_items[payload->gc_index]->gc_index = payload->gc_index;
 	}
 
-	if (slot->object != NULL) {
-		ZVAL_OBJ(&carrier, slot->object);
-		slot->object = NULL;
+	if (payload->object != NULL) {
+		ZVAL_OBJ(&carrier, payload->object);
+		payload->object = NULL;
 
 		if (sandbox != NULL) {
 			luaext_defer_zval(sandbox, &carrier);
@@ -418,21 +441,66 @@ static void luaext_proxy_settle(luaext_sandbox *sandbox, lua_State *L, luaext_pr
 		}
 	}
 
+	cls = payload->cls;
+
+	/* Freed before the record can be: nothing below reads it. */
+	pefree(payload, 1);
+
+	if (sandbox != NULL) {
+		luaext_alloc_discharge(sandbox, sizeof(luaext_proxy_ud));
+	}
+
 	/* The last proxy of a retired class takes the record with it; both the
 	 * scrub and the free are pure C work, safe inside a finaliser. */
-	if (slot->cls != NULL) {
-		luaext_proxy_class *cls = slot->cls;
-
-		slot->cls = NULL;
-
+	if (cls != NULL) {
 		if (cls->live_proxies > 0) {
 			cls->live_proxies--;
 		}
 
-		if (cls->retired && cls->live_proxies == 0 && sandbox != NULL) {
+		if (cls->retired && cls->live_proxies == 0 && cls->pins == 0 && sandbox != NULL) {
 			luaext_proxy_discard(sandbox, L, cls);
 		}
 	}
+}
+
+/*
+ * The box at `index` once it is provably one of ours: a userdata of exactly a
+ * box's size that wears a proxy metatable. Reads nothing out of the box. NULL
+ * for anything else. The metatable is the real proof — a box is one pointer,
+ * a common size, and under debugMutate a script can stamp a proxy metatable
+ * onto another userdata — so no caller follows `payload` before this answers.
+ * Never raises.
+ */
+static luaext_proxy_box *luaext_proxy_box_at(lua_State *L, int index)
+{
+	bool ours;
+
+	index = lua_absindex(L, index);
+
+	if (lua_type(L, index) != LUA_TUSERDATA) {
+		return NULL;
+	}
+
+	if (lua_rawlen(L, index) != sizeof(luaext_proxy_box) ||
+		((const luaext_proxy_box *)lua_touserdata(L, index))->magic != LUAEXT_PROXY_BOX_MAGIC) {
+		return NULL;
+	}
+
+	if (!lua_getmetatable(L, index)) {
+		return NULL;
+	}
+
+	if (lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_proxymts) != LUA_TTABLE) {
+		lua_pop(L, 2);
+		return NULL;
+	}
+
+	lua_pushvalue(L, -2);
+	lua_rawget(L, -2);
+	ours = lua_type(L, -1) == LUA_TLIGHTUSERDATA;
+	lua_pop(L, 3);
+
+	return ours ? (luaext_proxy_box *)lua_touserdata(L, index) : NULL;
 }
 
 /*
@@ -440,21 +508,49 @@ static void luaext_proxy_settle(luaext_sandbox *sandbox, lua_State *L, luaext_pr
  * handed to the defer queue rather than released here — releasing could run
  * an arbitrary __destruct against the very state being swept. See
  * luaext_defer.h; the timing of the release is all that is given up.
+ *
+ * Reachable by hand under debugMutate, with any value and any number of
+ * times: size and metatable are checked before the box is followed, and a box
+ * already settled holds NULL.
  */
-static int luaext_proxy_release(lua_State *L)
+int luaext_proxy_release(lua_State *L)
 {
-	luaext_proxy_ud *slot = (luaext_proxy_ud *)lua_touserdata(L, 1);
+	luaext_proxy_box *box;
 
-	/* Size before magic, as in luaext_proxy_test(): a __gc fires through
-	 * whatever metatable the value wears at collection time, so a light
-	 * userdata (rawlen 0) or a smaller foreign userdata must never be read
-	 * past its end to reach the magic word. */
-	if (slot == NULL || lua_rawlen(L, 1) != sizeof(luaext_proxy_ud) ||
-		slot->magic != LUAEXT_PROXY_MAGIC) {
+	if (lua_type(L, 1) != LUA_TUSERDATA || lua_rawlen(L, 1) != sizeof(luaext_proxy_box)) {
 		return 0;
 	}
 
-	luaext_proxy_settle(LUAEXT_SB(L), L, slot);
+	box = (luaext_proxy_box *)lua_touserdata(L, 1);
+
+	/* Nothing is followed before the box's own magic: another userdata of the
+	 * same size may be handed here by hand. */
+	if (box->magic != LUAEXT_PROXY_BOX_MAGIC || box->sandbox != LUAEXT_SB(L)) {
+		return 0;
+	}
+
+	/* A shell that was never bound gives its charge back. The marker is
+	 * compared by address, never followed, and needs no metatable proof: the
+	 * metatable a discarded class scrubbed may be the very one it wears. */
+	if (box->payload == &luaext_proxy_unbound_shell) {
+		luaext_sandbox *sandbox = LUAEXT_SB(L);
+
+		box->payload = NULL;
+
+		if (sandbox != NULL) {
+			luaext_alloc_discharge(sandbox, sizeof(luaext_proxy_ud));
+		}
+
+		return 0;
+	}
+
+	/* The same proof luaext_proxy_test() demands, so a payload is only
+	 * settled where it would also have been used. */
+	if (luaext_proxy_test(LUAEXT_SB(L), L, 1) == NULL) {
+		return 0;
+	}
+
+	luaext_proxy_settle(LUAEXT_SB(L), L, box);
 
 	return 0;
 }
@@ -485,7 +581,70 @@ static zend_function *luaext_proxy_resolve_method(zend_object *object,
 }
 
 /*
- * Instance dispatch. Upvalues: (1) the class record, (2) the vetted
+ * The registration numbers. A number is drawn from the sandbox's counter,
+ * which only rises, and entered in the sandbox's table with its record;
+ * withdrawing it removes the entry. Nothing here allocates Lua memory or
+ * raises: the table is persistent, and a persistent allocation that fails
+ * ends the process instead.
+ *
+ * Returns the new number, which is never 0 and never one handed out before.
+ */
+static uint64_t luaext_proxy_number_assign(luaext_sandbox *sandbox, luaext_proxy_class *record)
+{
+	uint64_t number = ++sandbox->proxy_next_number;
+
+	if (sandbox->proxy_registrations == NULL) {
+		sandbox->proxy_registrations = (HashTable *)pemalloc(sizeof(HashTable), 1);
+		zend_hash_init(sandbox->proxy_registrations, 8, NULL, NULL, 1);
+	}
+
+	zend_hash_index_add_new_ptr(sandbox->proxy_registrations, (zend_ulong)number, record);
+
+	return number;
+}
+
+/* Withdraw the number in `*number` and clear it. A no-op for 0. */
+static void luaext_proxy_number_withdraw(luaext_sandbox *sandbox, uint64_t *number)
+{
+	if (*number != 0 && sandbox->proxy_registrations != NULL) {
+		zend_hash_index_del(sandbox->proxy_registrations, (zend_ulong)*number);
+	}
+
+	*number = 0;
+}
+
+/*
+ * The record behind the registration number in the running closure's upvalue
+ * `upvalue`, or NULL when the upvalue is anything but a positive integer or
+ * no number of that value is registered any more. The upvalue is the
+ * closure's own and a script cannot replace it; the type check is kept
+ * because the value is used as a key, and a refusal here is the same
+ * "withdrawn" error a retired class gives. The record is valid until the
+ * closure next calls anything that can run Lua or PHP: a caller reads what it
+ * needs first, or pins the record.
+ */
+static luaext_proxy_class *luaext_proxy_resolve(lua_State *L, int upvalue)
+{
+	const luaext_sandbox *sandbox = LUAEXT_SB(L);
+	lua_Integer number;
+
+	if (lua_type(L, lua_upvalueindex(upvalue)) != LUA_TNUMBER ||
+		!lua_isinteger(L, lua_upvalueindex(upvalue))) {
+		return NULL;
+	}
+
+	number = lua_tointeger(L, lua_upvalueindex(upvalue));
+
+	if (number <= 0 || sandbox == NULL || sandbox->proxy_registrations == NULL) {
+		return NULL;
+	}
+
+	return (luaext_proxy_class *)zend_hash_index_find_ptr(sandbox->proxy_registrations,
+														  (zend_ulong)number);
+}
+
+/*
+ * Instance dispatch. Upvalues: (1) the dispatch registration number, (2) the vetted
  * zend_function, (3) the Lua-visible name. Colon convention: the first
  * argument must be a proxy of this exact class — subclass instances already
  * wrapped as their nearest registered ancestor, so one identity check covers
@@ -495,23 +654,18 @@ static zend_function *luaext_proxy_resolve_method(zend_object *object,
  */
 static int luaext_proxy_method_call(lua_State *L)
 {
-	const luaext_proxy_anchor *anchor =
-		(const luaext_proxy_anchor *)lua_touserdata(L, lua_upvalueindex(1));
+	luaext_proxy_class *cls = luaext_proxy_resolve(L, 1);
 	zend_function *method = (zend_function *)lua_touserdata(L, lua_upvalueindex(2));
 	const char *name = lua_tostring(L, lua_upvalueindex(3));
-	luaext_proxy_class *cls;
 	luaext_proxy_ud *self = luaext_proxy_test(LUAEXT_SB(L), L, 1);
 	luaext_phpcall_target target = {0};
 
-	/* Before any read of the record: a saved `obj.method` can outlive the
-	 * registration, and once the record is reclaimed a pointer comparison
-	 * would judge against freed — and possibly reused — memory. */
-	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
+	/* A saved `obj.method` can outlive the registration: its number stops
+	 * resolving once the record is discarded. */
+	if (cls == NULL) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
 						   "'%s' cannot run: its registration was withdrawn", name);
 	}
-
-	cls = anchor->cls;
 
 	if (self == NULL || self->cls != cls) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
@@ -529,28 +683,24 @@ static int luaext_proxy_method_call(lua_State *L)
 }
 
 /*
- * Static dispatch. Upvalues: (1) the class-table anchor, (2) the vetted
+ * Static dispatch. Upvalues: (1) the class registration number, (2) the vetted
  * zend_function, (3) the Lua-visible name, (4) the class table itself — the
  * colon guard: `money:zero()` desugars to `money.zero(money)`, so a first
  * argument that IS the table is that mistake, named with its fix.
  */
 static int luaext_proxy_static_call(lua_State *L)
 {
-	const luaext_proxy_anchor *anchor =
-		(const luaext_proxy_anchor *)lua_touserdata(L, lua_upvalueindex(1));
+	luaext_proxy_class *cls = luaext_proxy_resolve(L, 1);
 	zend_function *method = (zend_function *)lua_touserdata(L, lua_upvalueindex(2));
 	const char *name = lua_tostring(L, lua_upvalueindex(3));
-	luaext_proxy_class *cls;
 	luaext_phpcall_target target = {0};
 
-	/* Before any read of the record: retirement revoked the anchor, and the
-	 * record a stale alias would name may already be reclaimed. */
-	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
+	/* Retirement withdrew the class number, so a stale alias of the table
+	 * refuses here. */
+	if (cls == NULL) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
 						   "'%s' cannot run: its registration was withdrawn", name);
 	}
-
-	cls = anchor->cls;
 
 	if (lua_gettop(L) >= 1 && lua_rawequal(L, 1, lua_upvalueindex(4))) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
@@ -570,7 +720,7 @@ static int luaext_proxy_static_call(lua_State *L)
 
 /*
  * The exposed constructor, published as `.new` (or its override). Upvalues:
- * (1) the class-table anchor, (2) the printable "Class.new" name.
+ * (1) the class registration number, (2) the printable "Class.new" name.
  *
  * The proxy is pushed BEFORE the constructor runs, deliberately: from that
  * moment the new object is Lua-owned, so this frame owns nothing across the
@@ -582,25 +732,21 @@ static int luaext_proxy_static_call(lua_State *L)
  */
 static int luaext_proxy_new_call(lua_State *L)
 {
-	const luaext_proxy_anchor *anchor =
-		(const luaext_proxy_anchor *)lua_touserdata(L, lua_upvalueindex(1));
+	luaext_proxy_class *cls = luaext_proxy_resolve(L, 1);
 	const char *name = lua_tostring(L, lua_upvalueindex(2));
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
-	luaext_proxy_class *cls;
 	luaext_phpcall_target target = {0};
-	luaext_proxy_ud *slot;
+	luaext_proxy_box *box;
 	zend_object *object;
 	zval instance;
 	zend_result init_status;
+	luaext_host_crossing instantiation_crossing;
 
-	/* Before any read of the record: retirement revoked the anchor, and the
-	 * record a stale alias would name may already be reclaimed. */
-	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
+	/* Retirement withdrew the class number, so a stale alias refuses here. */
+	if (cls == NULL) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
 						   "%s cannot run: its registration was withdrawn", name);
 	}
-
-	cls = anchor->cls;
 
 	/* The colon guard statics carry, for the same desugaring: `money:new(x)`
 	 * is `money.new(money, x)`, and without the check the table crossed as a
@@ -627,23 +773,28 @@ static int luaext_proxy_new_call(lua_State *L)
 	 * cannot longjmp, a FAILURE leaves the zval undef — and the two are
 	 * married by the binding half, which cannot raise at all.
 	 */
-	slot = luaext_proxy_push_shell(sandbox, L, cls);
+	luaext_proxy_reserve_stack(L);
+	luaext_proxy_pin(cls);
+	box = luaext_proxy_push_shell(sandbox, L, cls);
 
-	luaext_host_frame_enter(sandbox);
+	luaext_host_frame_enter(sandbox, &instantiation_crossing);
 	init_status = object_init_ex(&instance, cls->ce);
-	luaext_host_frame_leave(sandbox);
+	luaext_host_frame_leave(sandbox, &instantiation_crossing);
 
 	if (init_status == FAILURE) {
-		/* The blank shell is collected as any garbage; zero magic no-ops its
-		 * finaliser. Nothing is owned. */
+		/* The shell is collected as any garbage and its finaliser gives the
+		 * charge back. Nothing is owned but the pin. */
+		luaext_proxy_unpin(sandbox, L, cls);
 		luaext_error_raise_from_exception(L);
 	}
 
 	if (EG(exception) != NULL) {
 		/* Init SUCCEEDED, so the zval holds a fresh object this raise would
-		 * strand; the defer queue carries it to the next boundary drain. */
+		 * strand; the defer queue carries it to the next callback window or the
+		 * outermost drain. */
 		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
+		luaext_proxy_unpin(sandbox, L, cls);
 		luaext_error_raise_from_exception(L);
 	}
 
@@ -652,17 +803,16 @@ static int luaext_proxy_new_call(lua_State *L)
 	 * first instantiation runs zend_update_class_constants(), whose constant
 	 * and default-property ASTs can name a class constant and reach the
 	 * autoloader. That PHP may re-enter this sandbox and unregister() the very
-	 * class being constructed — which retires the record and, with no live
-	 * proxy pinning it (the shell above deliberately pins nothing), frees it
-	 * outright. So nothing read before the call may be trusted after it: the
-	 * anchor is re-tested and `cls` re-read from it, exactly as at entry.
-	 *
-	 * Reading the anchor is always sound — it is this closure's own upvalue,
-	 * so it outlives the record; retirement only clears its magic.
+	 * class being constructed — which retires the record. The pin taken
+	 * before the shell keeps the record's memory valid across that, but the
+	 * class itself is withdrawn, so the number is resolved again exactly as at
+	 * entry and the build abandoned if it no longer answers (or answers with
+	 * another record, which a number never does: it is not reused).
 	 */
-	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
+	if (luaext_proxy_resolve(L, 1) != cls) {
 		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
+		luaext_proxy_unpin(sandbox, L, cls);
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
 						   "%s cannot run: its registration was withdrawn", name);
 	}
@@ -673,13 +823,26 @@ static int luaext_proxy_new_call(lua_State *L)
 		 * other abandoned instantiation so no destructor runs on it. */
 		zend_object_store_ctor_failed(Z_OBJ(instance));
 		luaext_defer_zval(sandbox, &instance);
+		luaext_proxy_unpin(sandbox, L, cls);
 		luaext_error_raise(L, LUAEXT_ERR_ABORT, true, "%s cannot run: its sandbox is gone", name);
 	}
 
-	cls = anchor->cls;
-
+	/* The pin kept `cls` valid through the call above, so the re-resolution
+	 * is the only question left: whether the class may still be used. The
+	 * shell can have been given up meanwhile (see luaext_proxy_bind). */
 	object = Z_OBJ(instance);
-	luaext_proxy_bind(sandbox, slot, cls, object);
+
+	if (!luaext_proxy_bind(sandbox, box, cls, object)) {
+		zend_object_store_ctor_failed(object);
+		luaext_defer_zval(sandbox, &instance);
+		luaext_proxy_unpin(sandbox, L, cls);
+		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
+						   "%s cannot run: its proxy was finalised while it was being built", name);
+	}
+
+	/* The proxy now holds the record; the build is over. Unpinning cannot
+	 * free it, so `cls` stays readable below. */
+	luaext_proxy_unpin(sandbox, L, cls);
 
 	/* Lua owns it now; the local reference goes before anything can raise. The drop
 	 * registers a collector root, and a full root buffer runs destructors here. */
@@ -727,8 +890,9 @@ static const char *luaext_proxy_operand_name(luaext_sandbox *sandbox, lua_State 
  * Keeps BOTH operands anchored on the stack: removing the left proxy's only
  * anchor would let a mid-call GC finalise it while its zend_object is in use
  * as the receiver — survivable only because the defer queue holds the
- * reference until a drain that cannot run while in_lua > 0, and that is
- * nothing to lean on. The right operand converts from a pushed copy instead;
+ * reference until a drain, and the callback window that drains it runs after
+ * the dispatch has finished with the receiver, which is nothing to lean on.
+ * The right operand converts from a pushed copy instead;
  * slots 1-2 stay put.
  */
 static int luaext_proxy_call_binary(lua_State *L, luaext_proxy_ud *left, zend_function *method,
@@ -750,7 +914,7 @@ static int luaext_proxy_call_binary(lua_State *L, luaext_proxy_ud *left, zend_fu
 }
 
 /*
- * Binary operator dispatch. Upvalues: (1) the dispatch anchor, (2) the slot.
+ * Binary operator dispatch. Upvalues: (1) the dispatch number, (2) the slot.
  *
  * Both operands must be proxies of the same registered class — one identity
  * check, since subclasses already wrapped as their nearest registered
@@ -760,21 +924,17 @@ static int luaext_proxy_call_binary(lua_State *L, luaext_proxy_ud *left, zend_fu
  */
 static int luaext_proxy_binop(lua_State *L)
 {
-	const luaext_proxy_anchor *anchor =
-		(const luaext_proxy_anchor *)lua_touserdata(L, lua_upvalueindex(1));
+	luaext_proxy_class *cls = luaext_proxy_resolve(L, 1);
 	int slot = (int)lua_tointeger(L, lua_upvalueindex(2));
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
-	luaext_proxy_class *cls;
 	luaext_proxy_ud *left = luaext_proxy_test(sandbox, L, 1);
 	luaext_proxy_ud *right = luaext_proxy_test(sandbox, L, 2);
 
-	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
+	if (cls == NULL) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
 						   "'%s' cannot run: its registration was withdrawn",
 						   luaext_proxy_ops[slot].symbol);
 	}
-
-	cls = anchor->cls;
 
 	if (left == NULL || right == NULL || left->cls != cls || right->cls != cls) {
 		const char *first = luaext_proxy_operand_name(sandbox, L, 1);
@@ -797,22 +957,18 @@ static int luaext_proxy_binop(lua_State *L)
 	return luaext_proxy_call_binary(L, left, cls->op_methods[slot], luaext_proxy_ops[slot].symbol);
 }
 
-/* Unary minus. Upvalue: the dispatch anchor. Lua passes the operand twice. */
+/* Unary minus. Upvalue: the dispatch number. Lua passes the operand twice. */
 static int luaext_proxy_unop(lua_State *L)
 {
-	const luaext_proxy_anchor *anchor =
-		(const luaext_proxy_anchor *)lua_touserdata(L, lua_upvalueindex(1));
+	luaext_proxy_class *cls = luaext_proxy_resolve(L, 1);
 	luaext_sandbox *sandbox = LUAEXT_SB(L);
-	luaext_proxy_class *cls;
 	luaext_proxy_ud *self = luaext_proxy_test(sandbox, L, 1);
 	luaext_phpcall_target target = {0};
 
-	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
+	if (cls == NULL) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
 						   "'-' cannot run: its registration was withdrawn");
 	}
-
-	cls = anchor->cls;
 
 	if (self == NULL || self->cls != cls) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false, "cannot apply unary '-' to %s",
@@ -873,27 +1029,22 @@ static int luaext_proxy_eq(lua_State *L)
 
 /*
  * The __tostring metamethod, present only when __toString() was marked.
- * Upvalues: (1) the dispatch anchor, (2) the class's Lua name — the refusal
- * messages read the STRING and the anchor, never the record: a forged value
- * (or a saved alias) can reach this closure after its record was reclaimed,
- * and the anchor's magic is what proves the record is still there to
- * dereference.
+ * Upvalues: (1) the dispatch number, (2) the class's Lua name — the refusal
+ * messages read the STRING, never the record: a forged value (or a saved
+ * alias) can reach this closure after its record was reclaimed, and the
+ * number resolving is what proves the record is still there to dereference.
  */
 static int luaext_proxy_tostring(lua_State *L)
 {
-	const luaext_proxy_anchor *anchor =
-		(const luaext_proxy_anchor *)lua_touserdata(L, lua_upvalueindex(1));
-	luaext_proxy_class *cls;
+	luaext_proxy_class *cls = luaext_proxy_resolve(L, 1);
 	luaext_proxy_ud *self = luaext_proxy_test(LUAEXT_SB(L), L, 1);
 	luaext_phpcall_target target = {0};
 
-	if (anchor->magic != LUAEXT_PROXY_ANCHOR_MAGIC) {
+	if (cls == NULL) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
 						   "'%s' cannot run: its registration was withdrawn",
 						   lua_tostring(L, lua_upvalueindex(2)));
 	}
-
-	cls = anchor->cls;
 
 	if (self == NULL || self->cls != cls) {
 		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
@@ -920,12 +1071,12 @@ static int luaext_proxy_tostring(lua_State *L)
 /*
  * The allocating half of planting a class table, run under lua_pcall: every
  * step can raise on a memory error, and the caller is a PHP method body where
- * a raise has nothing to unwind to. Argument 1: the class record.
+ * a raise has nothing to unwind to. Argument 1: the class record, whose
+ * class_number the caller assigned before the call and withdraws if it fails.
  */
 static int luaext_proxy_plant_table(lua_State *L)
 {
 	luaext_proxy_class *cls = (luaext_proxy_class *)lua_touserdata(L, 1);
-	luaext_proxy_anchor *anchor;
 	zend_string *name;
 	zend_function *method;
 
@@ -935,22 +1086,9 @@ static int luaext_proxy_plant_table(lua_State *L)
 
 	lua_createtable(L, 0, (int)zend_hash_num_elements(cls->static_methods) + 1);
 
-	/*
-	 * The validity token every dispatch closure captures instead of the record
-	 * pointer, so a stale alias refuses instead of reaching reclaimed memory.
-	 * Committed to the record immediately: a raise below leaves the caller to
-	 * revoke it alongside freeing the record it guards.
-	 */
-	anchor = (luaext_proxy_anchor *)lua_newuserdatauv(L, sizeof(*anchor), 0);
-	anchor->magic = LUAEXT_PROXY_ANCHOR_MAGIC;
-	anchor->cls = cls;
-	lua_pushvalue(L, 2);
-	cls->anchor_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-	cls->anchor = anchor;
-
 	ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(cls->static_methods, name, method)
 	{
-		lua_pushvalue(L, 2); /* the anchor */
+		lua_pushinteger(L, (lua_Integer)cls->class_number);
 		lua_pushlightuserdata(L, method);
 		lua_pushlstring(L, ZSTR_VAL(name), ZSTR_LEN(name));
 		lua_pushvalue(L, 1); /* the table itself, for the colon guard */
@@ -960,18 +1098,16 @@ static int luaext_proxy_plant_table(lua_State *L)
 	ZEND_HASH_FOREACH_END();
 
 	if (cls->constructor != NULL) {
-		lua_pushvalue(L, 2); /* the anchor */
+		lua_pushinteger(L, (lua_Integer)cls->class_number);
 		lua_pushfstring(L, "%s.%s", ZSTR_VAL(cls->lua_name), ZSTR_VAL(cls->constructor_lua_name));
 		lua_pushvalue(L, 1); /* the table itself, for the colon guard */
 		lua_pushcclosure(L, luaext_proxy_new_call, 3);
 		lua_setfield(L, 1, ZSTR_VAL(cls->constructor_lua_name));
 	}
 
-	lua_pop(L, 1); /* the anchor; the pin and the closures hold it now */
-
 	/* Raw, like every host-side write into the globals table: a script-
 	 * installed _G metamethod must not run unmetered inside a host call. */
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 	lua_pushlstring(L, ZSTR_VAL(cls->lua_name), ZSTR_LEN(cls->lua_name));
 	lua_pushvalue(L, 1);
 	lua_rawset(L, 2);
@@ -992,45 +1128,6 @@ static void luaext_proxy_mts_map(lua_State *L)
 	lua_rawsetp(L, LUA_REGISTRYINDEX, &luaext_key_proxymts);
 }
 
-/*
- * The instance-dispatch validity token, created the first time the class's
- * metatable is built. Same shape as the class-table anchor, different
- * lifetime: retirement leaves it valid — proxies a script already holds keep
- * dispatching through the retired record — and reclamation revokes it, so a
- * saved `obj.method` refuses instead of reaching freed memory. Runs only
- * inside the metatable builder, where a memory raise already unwinds safely.
- */
-static void luaext_proxy_dispatch_anchor_ensure(lua_State *L, luaext_proxy_class *cls)
-{
-	luaext_proxy_anchor *anchor;
-
-	if (cls->dispatch_anchor != NULL) {
-		return;
-	}
-
-	anchor = (luaext_proxy_anchor *)lua_newuserdatauv(L, sizeof(*anchor), 0);
-	anchor->magic = LUAEXT_PROXY_ANCHOR_MAGIC;
-	anchor->cls = cls;
-	cls->dispatch_anchor_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-	cls->dispatch_anchor = anchor;
-}
-
-/* Revoke it: mirrors luaext_proxy_anchor_drop below, and like it neither
- * step allocates, so it is safe from the finaliser-driven reclamation
- * paths. A no-op for a record whose metatable was never built. */
-static void luaext_proxy_dispatch_anchor_drop(lua_State *L, luaext_proxy_class *record)
-{
-	if (record->dispatch_anchor != NULL) {
-		record->dispatch_anchor->magic = 0;
-		record->dispatch_anchor = NULL;
-	}
-
-	if (record->dispatch_anchor_ref != LUA_NOREF) {
-		luaL_unref(L, LUA_REGISTRYINDEX, record->dispatch_anchor_ref);
-		record->dispatch_anchor_ref = LUA_NOREF;
-	}
-}
-
 /* Push `cls`'s metatable, building and interning it on first use. */
 static void luaext_proxy_push_metatable(lua_State *L, luaext_proxy_class *cls)
 {
@@ -1040,9 +1137,13 @@ static void luaext_proxy_push_metatable(lua_State *L, luaext_proxy_class *cls)
 
 	lua_pop(L, 1);
 
-	/* The token every dispatch closure below captures as its first upvalue,
-	 * pushed by registry number so each builder can reach it. */
-	luaext_proxy_dispatch_anchor_ensure(L, cls);
+	/* The number every dispatch closure below captures as its first upvalue.
+	 * Drawn once per record and kept: a rebuilt metatable (the registry entry
+	 * was deleted) captures the same number, which is withdrawn only when the
+	 * record is discarded. Nothing here can raise. */
+	if (cls->dispatch_number == 0) {
+		cls->dispatch_number = luaext_proxy_number_assign(LUAEXT_SB(L), cls);
+	}
 
 	lua_createtable(L, 0, 4);
 
@@ -1068,7 +1169,7 @@ static void luaext_proxy_push_metatable(lua_State *L, luaext_proxy_class *cls)
 
 		ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(cls->instance_methods, method_name, method)
 		{
-			lua_rawgeti(L, LUA_REGISTRYINDEX, cls->dispatch_anchor_ref);
+			lua_pushinteger(L, (lua_Integer)cls->dispatch_number);
 			lua_pushlightuserdata(L, method);
 			lua_pushlstring(L, ZSTR_VAL(method_name), ZSTR_LEN(method_name));
 			lua_pushcclosure(L, luaext_proxy_method_call, 3);
@@ -1080,7 +1181,7 @@ static void luaext_proxy_push_metatable(lua_State *L, luaext_proxy_class *cls)
 	}
 
 	if (cls->to_string != NULL) {
-		lua_rawgeti(L, LUA_REGISTRYINDEX, cls->dispatch_anchor_ref);
+		lua_pushinteger(L, (lua_Integer)cls->dispatch_number);
 		lua_pushlstring(L, ZSTR_VAL(cls->lua_name), ZSTR_LEN(cls->lua_name));
 		lua_pushcclosure(L, luaext_proxy_tostring, 2);
 		lua_setfield(L, -2, "__tostring");
@@ -1095,7 +1196,7 @@ static void luaext_proxy_push_metatable(lua_State *L, luaext_proxy_class *cls)
 				continue;
 			}
 
-			lua_rawgeti(L, LUA_REGISTRYINDEX, cls->dispatch_anchor_ref);
+			lua_pushinteger(L, (lua_Integer)cls->dispatch_number);
 
 			if (slot == LUAEXT_PROXY_OP_UNM) {
 				lua_pushcclosure(L, luaext_proxy_unop, 1);
@@ -1127,12 +1228,12 @@ static void luaext_proxy_push_metatable(lua_State *L, luaext_proxy_class *cls)
 }
 
 /*
- * The allocating half of pushing a proxy: a blank, magic-less shell wearing
- * `cls`'s metatable. EVERY step that can raise lives here, and the shell owns
- * nothing — a raise leaves a userdata whose zeroed magic makes the finaliser
- * a no-op. The split exists for .new, which must run all raising allocation
- * BEFORE it creates the PHP object whose sole reference would otherwise be
- * stranded by the longjmp.
+ * The allocating half of pushing a proxy: a shell wearing `cls`'s
+ * metatable. EVERY step that can raise lives here, and the shell owns
+ * nothing but a charge — a raise leaves a userdata whose NULL payload makes
+ * the finaliser a no-op, and the charge is taken last. The split exists for
+ * .new, which must run all raising allocation BEFORE it creates the PHP object
+ * whose sole reference would otherwise be stranded by the longjmp.
  *
  * The GC list is deliberately NOT grown here. A reservation this half made
  * would be a promise the caller cannot keep: .new runs object_init_ex()
@@ -1141,73 +1242,87 @@ static void luaext_proxy_push_metatable(lua_State *L, luaext_proxy_class *cls)
  * leave the outer bind writing one past the end. The binding half grows the
  * list itself, against the count it is about to consume.
  */
-static luaext_proxy_ud *luaext_proxy_push_shell(luaext_sandbox *sandbox, lua_State *L,
-												luaext_proxy_class *cls)
+static luaext_proxy_box *luaext_proxy_push_shell(luaext_sandbox *sandbox, lua_State *L,
+												 luaext_proxy_class *cls)
 {
-	luaext_proxy_ud *slot;
+	luaext_proxy_box *box;
 
-	/* Reserved here, with the code that consumes it: a first push builds the
-	 * metatable, whose __index table and per-method upvalues need more room
-	 * than the conversion layer's per-level reservation was sized for. Both
-	 * call sites run under a protected frame, so raising is the refusal. */
-	luaL_checkstack(L, 8, "luaext: no stack to push a proxy");
-
-	slot = (luaext_proxy_ud *)lua_newuserdatauv(L, sizeof(*slot), 0);
-
-	memset(slot, 0, sizeof(*slot));
+	/* The caller reserved stack (luaext_proxy_reserve_stack) before pinning
+	 * the record: that raise is catchable, so it must precede the pin. */
+	box = (luaext_proxy_box *)lua_newuserdatauv(L, sizeof(*box), 0);
+	box->magic = LUAEXT_PROXY_BOX_MAGIC;
+	box->payload = NULL;
+	box->sandbox = sandbox;
 
 	luaext_proxy_push_metatable(L, cls);
 	lua_setmetatable(L, -2);
 
-	return slot;
+	/* The payload's bytes are the sandbox's memory as much as the box is, and
+	 * the charge is taken here, where a refusal can still raise. Last, so a
+	 * raise leaves a box with a NULL payload (nothing to give back) rather
+	 * than one holding a charge no finaliser would return. From the marker
+	 * on, the box is a shell: its finaliser owes the charge back until bind()
+	 * takes it over. */
+	if (!luaext_alloc_charge(sandbox, sizeof(luaext_proxy_ud))) {
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+						   "A %s proxy does not fit in the sandbox's memory budget",
+						   ZSTR_VAL(cls->ce->name));
+	}
+
+	box->payload = &luaext_proxy_unbound_shell;
+
+	return box;
 }
 
-/* The binding half: no step in here can raise. */
-static void luaext_proxy_bind(luaext_sandbox *sandbox, luaext_proxy_ud *slot,
+/*
+ * The binding half: no step in here can raise. Allocates the payload with a
+ * persistent allocation (which ends the process rather than raising on true
+ * exhaustion) and lists it; the shell's charge now stands for it.
+ *
+ * Returns false, binding nothing, when the shell is no longer the one pushed:
+ * host PHP ran between the halves (an autoloader inside object_init_ex) and a
+ * script may, through the debug library, have reached the shell's box and
+ * called its finaliser by hand. The caller treats that as an abandoned build.
+ *
+ * Ownership: on success the list owns the payload and the object reference
+ * taken here; `box` keeps only the pointer.
+ */
+static bool luaext_proxy_bind(luaext_sandbox *sandbox, luaext_proxy_box *box,
 							  luaext_proxy_class *cls, zend_object *object)
 {
+	luaext_proxy_ud *payload;
+
+	if (box->payload != &luaext_proxy_unbound_shell) {
+		return false;
+	}
+
+	payload = (luaext_proxy_ud *)pemalloc(sizeof(*payload), 1);
+
 	if (sandbox->proxy_gc_count == sandbox->proxy_gc_cap) {
 		size_t cap = sandbox->proxy_gc_cap == 0 ? 8 : sandbox->proxy_gc_cap * 2;
 
 		/* pemalloc never raises: on true OOM it ends the process rather than
 		 * longjmping, so growing here keeps this half raise-free. Grown
-		 * against the count consumed two lines below, so no window between
-		 * the test and the write can widen the gap. */
+		 * against the count consumed below, so no window between the test
+		 * and the write can widen the gap. */
 		sandbox->proxy_gc_items = (luaext_proxy_ud **)perealloc(
 			sandbox->proxy_gc_items, cap * sizeof(*sandbox->proxy_gc_items), 1);
 		sandbox->proxy_gc_cap = cap;
 	}
 
-	slot->object = object;
+	payload->magic = 0;
+	payload->object = object;
 	GC_ADDREF(object);
-	slot->cls = cls;
+	payload->cls = cls;
 	cls->live_proxies++;
-	slot->gc_index = sandbox->proxy_gc_count;
-	sandbox->proxy_gc_items[sandbox->proxy_gc_count++] = slot;
+	payload->gc_index = sandbox->proxy_gc_count;
+	sandbox->proxy_gc_items[sandbox->proxy_gc_count++] = payload;
 
 	/* Last: only a fully-listed, reference-holding payload is a live proxy. */
-	slot->magic = LUAEXT_PROXY_MAGIC;
-}
+	payload->magic = LUAEXT_PROXY_MAGIC;
+	box->payload = payload;
 
-/*
- * Revoke a record's class-table anchor: clear the magic so every dispatch
- * closure that captured it refuses from this instant, and drop the registry
- * pin so the payload dies with the last closure. After this the record's
- * lifetime is independent of who still aliases the table, which is what
- * makes freeing it sound. Neither step allocates (luaL_unref only writes),
- * so it is safe wherever reclamation runs. A no-op for a table-less record.
- */
-static void luaext_proxy_anchor_drop(lua_State *L, luaext_proxy_class *record)
-{
-	if (record->anchor != NULL) {
-		record->anchor->magic = 0;
-		record->anchor = NULL;
-	}
-
-	if (record->anchor_ref != LUA_NOREF) {
-		luaL_unref(L, LUA_REGISTRYINDEX, record->anchor_ref);
-		record->anchor_ref = LUA_NOREF;
-	}
+	return true;
 }
 
 /*
@@ -1246,8 +1361,8 @@ static void luaext_proxy_discard(luaext_sandbox *sandbox, lua_State *L, luaext_p
 	luaext_proxy_class **link = &sandbox->proxy_retired;
 
 	/* First: from here the record is memory, and a saved dispatch closure
-	 * must refuse rather than read it. */
-	luaext_proxy_dispatch_anchor_drop(L, record);
+	 * must refuse rather than find it. */
+	luaext_proxy_number_withdraw(sandbox, &record->dispatch_number);
 
 	while (*link != NULL) {
 		if (*link == record) {
@@ -1262,77 +1377,148 @@ static void luaext_proxy_discard(luaext_sandbox *sandbox, lua_State *L, luaext_p
 	luaext_proxy_class_free(record);
 }
 
+/*
+ * Reserve the stack a push needs. A first push builds the metatable, whose
+ * __index table and per-method upvalues need more room than the conversion
+ * layer's per-level reservation was sized for. Both call sites run under a
+ * protected frame, so raising is the refusal. This raise is one a script can
+ * catch and repeat, so it runs BEFORE the record is pinned.
+ *
+ * Nothing a script can catch may be raised between luaext_proxy_pin() and
+ * luaext_proxy_unpin(): each attempt that did would leave a pin, and a pin
+ * keeps a retired record (outside the Lua budget) until the sandbox closes.
+ * What runs in that window, and what each step can raise:
+ *   - luaext_proxy_push_shell(): lua_newuserdatauv, the metatable build
+ *     (lua_createtable, lua_pushcclosure, lua_setfield, lua_rawset, plus the
+ *     record's number, which is drawn from a persistent table and cannot
+ *     raise) and lua_setmetatable allocate Lua memory, so each can raise a
+ *     memory error. The extension turns every memory error into its fatal,
+ *     which pcall does not catch. An allocation can also run a collector step,
+ *     and so a finaliser: its ordinary error becomes a warning, but an
+ *     interrupt or a latched fatal is rethrown (GCTM does so when either is
+ *     set, so a CPU or wall limit counts), which is uncatchable as well.
+ *     luaext_alloc_charge() refusing raises the memory fatal itself.
+ *   - object_init_ex() (new_call only) raises nothing: a PHP exception is
+ *     left pending and the caller unpins before it rethrows it, and a PHP
+ *     fatal or exit() is a bailout that ends the request.
+ *   - luaext_host_frame_enter()/leave(), the registration lookup, the
+ *     re-check against `retired`, luaext_proxy_bind() and every defer call
+ *     allocate only persistent memory and raise nothing.
+ * The uncatchable raises leave the pin set and the record alive until
+ * luaext_proxy_shutdown(), which frees both chains and is safe. Every other
+ * refusal (a withdrawn registration, a finalised shell, a pending exception)
+ * unpins first and raises after.
+ */
+static void luaext_proxy_reserve_stack(lua_State *L)
+{
+	luaL_checkstack(L, 8, "luaext: no stack to push a proxy");
+}
+
+/* Hold `record` against reclamation while a proxy is built from it. */
+static void luaext_proxy_pin(luaext_proxy_class *record)
+{
+	record->pins++;
+}
+
+/*
+ * Drop a pin. A retired record nothing else holds is freed here, so the
+ * caller must not read it afterwards unless a live proxy still holds it. Pure C
+ * work, safe wherever a pin was taken.
+ */
+static void luaext_proxy_unpin(luaext_sandbox *sandbox, lua_State *L, luaext_proxy_class *record)
+{
+	if (record->pins > 0) {
+		record->pins--;
+	}
+
+	if (record->retired && record->pins == 0 && record->live_proxies == 0) {
+		luaext_proxy_discard(sandbox, L, record);
+	}
+}
+
 bool luaext_proxy_try_push(luaext_sandbox *sandbox, lua_State *L, zend_object *object)
 {
 	luaext_proxy_class *cls = luaext_proxy_find(sandbox, object->ce);
+	luaext_proxy_box *box;
 
 	if (cls == NULL) {
 		return false;
 	}
 
-	luaext_proxy_bind(sandbox, luaext_proxy_push_shell(sandbox, L, cls), cls, object);
+	/*
+	 * Defence in depth, not exercised by any test: both callers of this
+	 * function run with the collector's finalisers parked (a callback's result
+	 * is pushed under luaext_timers_gc_park, and the host-to-Lua argument push
+	 * runs outside a window or inside a host frame, where
+	 * luaext_finalizers_deferred answers yes), and no host PHP runs between the
+	 * halves, so nothing can unregister the class here today. The pin and the
+	 * `retired` check below keep that true if either guard is ever relaxed.
+	 */
+	luaext_proxy_reserve_stack(L);
+	luaext_proxy_pin(cls);
+	box = luaext_proxy_push_shell(sandbox, L, cls);
+
+	/* The build allocated, so a finaliser may have unregistered the class. A
+	 * retired record must not gain a proxy: refuse; the shell is garbage
+	 * whose finaliser gives its charge back. */
+	if (cls->retired) {
+		zend_string *class_name = object->ce->name;
+
+		luaext_proxy_unpin(sandbox, L, cls);
+		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
+						   "a %s cannot cross into Lua: its registration was withdrawn",
+						   ZSTR_VAL(class_name));
+	}
+
+	/* Nothing runs between the halves here, so the shell is the one pushed. */
+	if (!luaext_proxy_bind(sandbox, box, cls, object)) {
+		zend_string *class_name = object->ce->name;
+
+		luaext_proxy_unpin(sandbox, L, cls);
+		luaext_error_raise(L, LUAEXT_ERR_RUNTIME, false,
+						   "a %s cannot cross into Lua: its proxy was finalised while it was being "
+						   "built",
+						   ZSTR_VAL(class_name));
+	}
+
+	luaext_proxy_unpin(sandbox, L, cls);
 
 	return true;
 }
 
 luaext_proxy_ud *luaext_proxy_test(luaext_sandbox *sandbox, lua_State *L, int index)
 {
-	luaext_proxy_ud *slot;
-	bool ours;
+	const luaext_proxy_box *box = luaext_proxy_box_at(L, index);
+	luaext_proxy_ud *payload;
 
 	(void)sandbox;
 
-	index = lua_absindex(L, index);
-
-	/*
-	 * The four gates, in order, each making the next read sound. The first
-	 * two exist because metamethods and dispatch closures receive arbitrary
-	 * values — under debugMutate a script can stamp a genuine proxy metatable
-	 * onto a plain table or a foreign userdata, and nothing may be read out
-	 * of the payload until the value is provably one of ours.
-	 */
-	if (lua_type(L, index) != LUA_TUSERDATA) {
+	/* Gates 1-3 (type, size, metatable) have answered; only now is the box's
+	 * first word followed, and then not blindly. */
+	if (box == NULL) {
 		return NULL;
 	}
 
-	if (lua_rawlen(L, index) != sizeof(luaext_proxy_ud)) {
+	payload = box->payload;
+
+	if (payload == NULL || payload == &luaext_proxy_unbound_shell ||
+		payload->magic != LUAEXT_PROXY_MAGIC || payload->object == NULL) {
 		return NULL;
 	}
 
-	if (!lua_getmetatable(L, index)) {
-		return NULL;
-	}
-
-	if (lua_rawgetp(L, LUA_REGISTRYINDEX, &luaext_key_proxymts) != LUA_TTABLE) {
-		lua_pop(L, 2);
-		return NULL;
-	}
-
-	lua_pushvalue(L, -2);
-	lua_rawget(L, -2);
-	ours = lua_type(L, -1) == LUA_TLIGHTUSERDATA;
-	lua_pop(L, 3);
-
-	if (!ours) {
-		return NULL;
-	}
-
-	slot = (luaext_proxy_ud *)lua_touserdata(L, index);
-
-	if (slot == NULL || slot->magic != LUAEXT_PROXY_MAGIC || slot->object == NULL) {
-		return NULL;
-	}
-
-	return slot;
+	return payload;
 }
 
 void luaext_proxy_strip(luaext_sandbox *sandbox, lua_State *L, int index)
 {
-	luaext_proxy_ud *slot = luaext_proxy_test(sandbox, L, index);
+	luaext_proxy_box *box;
 
-	if (slot != NULL) {
-		luaext_proxy_settle(sandbox, L, slot);
+	if (luaext_proxy_test(sandbox, L, index) == NULL) {
+		return;
 	}
+
+	box = (luaext_proxy_box *)lua_touserdata(L, index);
+	luaext_proxy_settle(sandbox, L, box);
 }
 
 void luaext_proxy_add_gc(const luaext_sandbox *sandbox, zend_get_gc_buffer *buffer)
@@ -1602,7 +1788,7 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 	 * ran the autoloader and evaluating #[LuaClass] instantiated its carrier —
 	 * both arbitrary PHP that may have closed this very sandbox.
 	 */
-	if (!luaext_sandbox_check_usable(sandbox)) {
+	if (!luaext_sandbox_check_building(sandbox)) {
 		return false;
 	}
 
@@ -1654,8 +1840,6 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 	record = pecalloc(1, sizeof(*record), 1);
 	record->ce = ce;
 	record->lua_name = resolved_name;
-	record->anchor_ref = LUA_NOREF;
-	record->dispatch_anchor_ref = LUA_NOREF;
 	record->instance_methods = pemalloc(sizeof(HashTable), 1);
 	zend_hash_init(record->instance_methods, 8, NULL, NULL, 1);
 	record->static_methods = pemalloc(sizeof(HashTable), 1);
@@ -1718,7 +1902,7 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 	 * step AND the link-and-claim tail below, because an instance-only class
 	 * plants no table and would otherwise claim a name on a dead sandbox.
 	 */
-	if (collected && !luaext_sandbox_check_usable(sandbox)) {
+	if (collected && !luaext_sandbox_check_building(sandbox)) {
 		collected = false;
 	}
 
@@ -1748,19 +1932,23 @@ static bool luaext_proxy_register_with(luaext_sandbox *sandbox, zend_class_entry
 			return false;
 		}
 
+		/* Committed before the build so the closures can capture it; a
+		 * refusal below withdraws it with the record it names. */
+		record->class_number = luaext_proxy_number_assign(sandbox, record);
+
 		lua_pushcfunction(L, luaext_proxy_plant_table);
 		lua_pushlightuserdata(L, record);
 		luaext_fatal_scope_enter(sandbox, &latch_scope);
 		const void *armed = luaext_internal_arm(sandbox, record);
-		status = lua_pcall(L, 1, 0, 0);
+		status = luaext_pcall_host(sandbox, L, 1, 0, 0);
 		luaext_internal_disarm(sandbox, armed);
 
 		if (status != LUA_OK) {
 			luaext_error_throw_from_lua(sandbox, L, status);
 			luaext_fatal_scope_leave(sandbox, &latch_scope);
-			/* The half-built table is garbage, but the anchor was committed
-			 * and pinned the moment it existed; revoke it with the record. */
-			luaext_proxy_anchor_drop(L, record);
+			/* The half-built table is garbage, but its closures hold the
+			 * number: withdraw it with the record they name. */
+			luaext_proxy_number_withdraw(sandbox, &record->class_number);
 			luaext_proxy_class_free(record);
 			return false;
 		}
@@ -1936,15 +2124,15 @@ void luaext_proxy_retire_name(luaext_sandbox *sandbox, lua_State *L, const zend_
 
 			/* First, so a stale class-table alias refuses from this instant
 			 * and the record's fate stops depending on who still holds one. */
-			luaext_proxy_anchor_drop(L, record);
+			luaext_proxy_number_withdraw(sandbox, &record->class_number);
 
-			if (record->live_proxies == 0) {
+			if (record->live_proxies == 0 && record->pins == 0) {
 				/* Nothing dispatches through it: gone now, metatable and
 				 * all, so swap loops cannot accumulate dead records. The
-				 * dispatch token goes too — a saved `obj.method` outliving
-				 * every proxy must refuse, not read the freed record. */
+				 * dispatch number goes too — a saved `obj.method` outliving
+				 * every proxy must refuse, not find the freed record. */
 				record->next = NULL;
-				luaext_proxy_dispatch_anchor_drop(L, record);
+				luaext_proxy_number_withdraw(sandbox, &record->dispatch_number);
 				luaext_proxy_scrub_metatable(L, record);
 				luaext_proxy_class_free(record);
 				return;
@@ -1953,7 +2141,8 @@ void luaext_proxy_retire_name(luaext_sandbox *sandbox, lua_State *L, const zend_
 			/* Retired, not freed: the metatable's closures still reference
 			 * this record through light userdata, and proxies a script
 			 * already holds keep dispatching through them. The last such
-			 * proxy's finaliser reclaims it. */
+			 * proxy's finaliser reclaims it. A record only a build pins
+			 * waits here too, and the build's unpin reclaims it. */
 			record->next = sandbox->proxy_retired;
 			sandbox->proxy_retired = record;
 			return;
@@ -1963,25 +2152,45 @@ void luaext_proxy_retire_name(luaext_sandbox *sandbox, lua_State *L, const zend_
 	}
 }
 
-void luaext_proxy_release_abandoned(luaext_sandbox *sandbox)
+/*
+ * Delist and free every payload still listed. With `run_destructors` each
+ * object is then released directly (no collector can run in a state that will
+ * never execute again, so the defer queue has nothing to protect); without it
+ * the objects are left to the request's own memory, which is the only thing
+ * safe once a bailout is propagating.
+ *
+ * The entry is popped, discharged and freed BEFORE its object is released: a
+ * destructor may exit (a bailout lands in the close path, which frees what is
+ * left through luaext_proxy_shutdown), throw, or close the sandbox, and none
+ * of those can meet this entry again.
+ */
+static void luaext_proxy_free_listed(luaext_sandbox *sandbox, bool run_destructors)
 {
 	while (sandbox->proxy_gc_count > 0) {
-		luaext_proxy_ud *slot = sandbox->proxy_gc_items[--sandbox->proxy_gc_count];
-		zval carrier;
+		luaext_proxy_ud *payload = sandbox->proxy_gc_items[--sandbox->proxy_gc_count];
+		zend_object *object = payload->object;
 
-		if (slot->magic != LUAEXT_PROXY_MAGIC || slot->object == NULL) {
-			continue;
+		payload->magic = 0;
+		payload->object = NULL;
+		payload->cls = NULL;
+		pefree(payload, 1);
+		luaext_alloc_discharge(sandbox, sizeof(luaext_proxy_ud));
+
+		if (run_destructors && object != NULL) {
+			zval carrier;
+
+			/* Queued, one by one, so each destructor's exception meets the rest under the rule
+			 * for the order, whatever the state of the collector (the close's last drain
+			 * releases them). */
+			ZVAL_OBJ(&carrier, object);
+			luaext_defer_zval(sandbox, &carrier);
 		}
-
-		slot->magic = 0;
-		ZVAL_OBJ(&carrier, slot->object);
-		slot->object = NULL;
-
-		/* Direct, not deferred: the defer queue exists to move releases out
-		 * of a running collector, and no collector can run in a state that
-		 * will never execute again. */
-		zval_ptr_dtor(&carrier);
 	}
+}
+
+void luaext_proxy_release_abandoned(luaext_sandbox *sandbox)
+{
+	luaext_proxy_free_listed(sandbox, true);
 }
 
 static void luaext_proxy_free_chain(luaext_proxy_class *record)
@@ -1996,14 +2205,24 @@ static void luaext_proxy_free_chain(luaext_proxy_class *record)
 
 void luaext_proxy_shutdown(luaext_sandbox *sandbox)
 {
+	/* Whatever a finaliser never reached: no host code, see the header. */
+	luaext_proxy_free_listed(sandbox, false);
+
 	luaext_proxy_free_chain(sandbox->proxy_classes);
 	sandbox->proxy_classes = NULL;
 
 	luaext_proxy_free_chain(sandbox->proxy_retired);
 	sandbox->proxy_retired = NULL;
 
-	/* lua_close() finalised every proxy, so the list is empty by now; the
-	 * storage is what remains. */
+	/* With the records: the table only points at them, and by now the state
+	 * is closed or abandoned, so no closure can resolve a number again. */
+	if (sandbox->proxy_registrations != NULL) {
+		zend_hash_destroy(sandbox->proxy_registrations);
+		pefree(sandbox->proxy_registrations, 1);
+		sandbox->proxy_registrations = NULL;
+	}
+
+	/* The list is empty now; the storage is what remains. */
 	if (sandbox->proxy_gc_items != NULL) {
 		pefree(sandbox->proxy_gc_items, 1);
 		sandbox->proxy_gc_items = NULL;

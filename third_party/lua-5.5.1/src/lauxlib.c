@@ -473,7 +473,17 @@ LUALIB_API lua_Integer luaL_optinteger (lua_State *L, int arg,
 typedef struct UBox {
   void *box;
   size_t bsize;
+#if LUAEXT_LUA_HOOKS
+  size_t magic;  /* LUAEXT_UBOX_MAGIC in every box 'newbox' made */
+#endif
 } UBox;
+
+#if LUAEXT_LUA_HOOKS
+/* Not an address (non-canonical on 64-bit) and larger than any byte count a
+** sandbox can bill, so no other userdata of the same size can hold it in the
+** last word unless it is a box. */
+#define LUAEXT_UBOX_MAGIC ((size_t)0xB0B05A5A4C555842ULL)
+#endif
 
 
 /* Resize the buffer used by a box. Optimize for the common case of
@@ -501,6 +511,18 @@ static void *resizebox (lua_State *L, int idx, size_t newsize) {
 
 
 static int boxgc (lua_State *L) {
+#if LUAEXT_LUA_HOOKS
+  /* The metatable is reachable through the registry, and a script that can
+  ** reach it can stamp it on, or call this with, any other userdata, which
+  ** 'resizebox' would then free through whatever its first words say. Only a
+  ** full userdata that 'newbox' made is a box. */
+  UBox *candidate;
+  if (lua_type(L, 1) != LUA_TUSERDATA || lua_rawlen(L, 1) != sizeof(UBox))
+    return 0;
+  candidate = (UBox *)lua_touserdata(L, 1);
+  if (candidate->magic != LUAEXT_UBOX_MAGIC)
+    return 0;
+#endif
   resizebox(L, 1, 0);
   return 0;
 }
@@ -518,11 +540,27 @@ static const luaL_Reg boxmt[] = {  /* box metamethods */
 */
 static void getBoxMT (lua_State *L) {
   const char *BOXMT = "_UBOX*"; /* key for the metatable */
+#if LUAEXT_LUA_HOOKS
+  /* A script that can reach the registry can leave anything under this key,
+  ** and 'lua_setmetatable' casts what it is given, so only a table counts as
+  ** the metatable; anything else is replaced by a new one. Read and written
+  ** raw, so a metatable on the registry cannot supply the value either. */
+  lua_pushstring(L, BOXMT);
+  if (lua_rawget(L, LUA_REGISTRYINDEX) != LUA_TTABLE) {
+#else
   if (luaL_getmetatable(L, BOXMT) == LUA_TNIL) {  /* MT not created yet? */
+#endif
     luaL_newlibtable(L, boxmt);  /* create it */
     luaL_setfuncs(L, boxmt, 0);  /* initialize it */
     lua_copy(L, -1, -2);  /* change stack from nil,MT to MT,MT */
+#if LUAEXT_LUA_HOOKS
+    lua_pushstring(L, BOXMT);
+    lua_pushvalue(L, -2);
+    lua_rawset(L, LUA_REGISTRYINDEX);  /* store MT in the registry */
+    lua_pop(L, 1);
+#else
     lua_setfield(L, LUA_REGISTRYINDEX, BOXMT);  /* store MT in the registry */
+#endif
   }
 }
 
@@ -531,6 +569,9 @@ static void newbox (lua_State *L) {
   UBox *box = (UBox *)lua_newuserdatauv(L, sizeof(UBox), 0);
   box->box = NULL;
   box->bsize = 0;
+#if LUAEXT_LUA_HOOKS
+  box->magic = LUAEXT_UBOX_MAGIC;  /* before the metatable is attached */
+#endif
   getBoxMT(L);
   lua_setmetatable(L, -2);
 }

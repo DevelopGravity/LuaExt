@@ -23,13 +23,14 @@
  *   setupvalue lets it swap one host function's callable into another's
  *   closure. math.random's RanState upvalue is covered by the same refusal.
  *
- *   getinfo and getlocal are blind to a C frame, and are implemented here rather
+ *   getinfo, getlocal and setlocal are blind to a C frame, and are implemented here rather
  *   than delegated (see "Keeping C frames out of the debug library's answers").
  *   The extension runs light-C trampolines under lua_pcall, some of which take
  *   internal pointers as arguments; a function value or a stack slot read off
  *   such a frame is something the script could not otherwise name. So for a
- *   level that is a C function getinfo leaves `func` nil and getlocal answers
- *   nothing, on every thread. This is a rule about every C frame, not a list of
+ *   level that is a C function getinfo leaves `func` nil, getlocal answers
+ *   nothing and setlocal writes nothing (answering nil, as for a slot that does
+ *   not exist), on every thread. This is a rule about every C frame, not a list of
  *   trampolines, so one added later is covered. A C function named by value
  *   (getinfo(print, "f")) is unaffected: the script already holds it. Level 0
  *   is the running getinfo itself, so its `func` is nil as well. The
@@ -420,6 +421,49 @@ static int luaext_debuglib_getlocal(lua_State *L)
 }
 
 /*
+ * debug.setlocal, as upstream's db_setlocal, except that a C frame has no
+ * locals a script may write: its slots are the function's own arguments and
+ * temporaries (a proxy shell the constructor is still building, a string box
+ * the VFS is filling), and clearing one would free memory the C function is
+ * about to use. It answers as upstream does for a slot that does not exist,
+ * nil, and leaves the value alone. Works on another thread's stack and on
+ * every level, since the frame is judged, not the level number.
+ */
+static int luaext_debuglib_setlocal(lua_State *L)
+{
+	int arg;
+	lua_State *subject = luaext_debuglib_subject(L, &arg);
+	lua_Debug frame;
+	const char *name;
+	lua_Integer level = luaL_checkinteger(L, arg + 1);
+	int local_index = (int)luaL_checkinteger(L, arg + 2);
+
+	if (!luaext_debuglib_get_level(subject, level, &frame)) {
+		return luaL_argerror(L, arg + 1, "level out of range");
+	}
+
+	luaL_checkany(L, arg + 3);
+	lua_settop(L, arg + 3);
+	luaext_debuglib_check_stack(L, subject, 1);
+
+	if (luaext_debuglib_frame_is_c(subject, &frame)) {
+		lua_pushnil(L);
+		return 1;
+	}
+
+	lua_xmove(L, subject, 1);
+	name = lua_setlocal(subject, &frame, local_index);
+
+	if (name == NULL) {
+		lua_pop(subject, 1); /* the value, when lua_setlocal did not take it */
+	}
+
+	lua_pushstring(L, name);
+
+	return 1;
+}
+
+/*
  * Replace the member with `replacement`. Only for a member whose capability was
  * granted: a withheld member is a gate stub in the table already, and must stay
  * one.
@@ -548,6 +592,10 @@ bool luaext_debuglib_install(lua_State *L, luaext_sandbox *sandbox)
 	if ((sandbox->policy.caps & LUAEXT_CAP_DEBUG_INTROSPECT) != 0) {
 		luaext_debuglib_replace_member(L, selected, "getinfo", luaext_debuglib_getinfo);
 		luaext_debuglib_replace_member(L, selected, "getlocal", luaext_debuglib_getlocal);
+	}
+
+	if ((sandbox->policy.caps & LUAEXT_CAP_DEBUG_MUTATE) != 0) {
+		luaext_debuglib_replace_member(L, selected, "setlocal", luaext_debuglib_setlocal);
 	}
 
 	lua_setglobal(L, LUA_DBLIBNAME); /* pops the selected table */

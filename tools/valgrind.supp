@@ -1,21 +1,53 @@
 # Valgrind suppressions for luaext's best-effort CI leg
 # (.github/workflows/ci.yml, job "best-effort" / "valgrind").
 #
-# Empty because the valgrind leg has needed no suppression against the
-# current code. If a real false positive appears (PHP's own persistent
-# allocations, OS-level one-time initialization, intentional leaks in Zend
-# startup), add it here with a comment explaining why the finding is
-# expected and safe, not just what it is. Never add a suppression to make
-# a genuine leak in luaext's own code disappear.
+# Everything here is in PHP's own opcache, found by running tests/12-configurations
+# with opcache's JIT or file cache under memcheck (run-tests.php -m forces
+# USE_ZEND_ALLOC=0, which is what exposes it). The same reports appear from `php`
+# alone with those settings, with luaext not loaded, so none of them is ours. Each
+# entry names the one PHP function that reads the uninitialised bytes as its top
+# frame, so a report whose top frame is anywhere else, luaext's included, is still
+# an error. Leak reports are not suppressed at all. Add an entry only for a PHP
+# or OS frame, with the reason, and never to make a finding in luaext's code
+# disappear.
 #
 # Format reference: https://valgrind.org/docs/manual/manual-core.html#manual-core.suppress
 #
-# Example shape (commented out — nothing suppressed yet):
-#
-# {
-#   example_suppression_name
-#   Memcheck:Leak
-#   match-leak-kinds: reachable
-#   ...
-#   fun:example_function_name
-# }
+# The frames are matched by function name, which needs a PHP binary that keeps its
+# symbols (setup-php's `debug: true` installs them).
+
+# The JIT's IR scheduler tests a sparse set it has not initialised. Hit while the
+# JIT compiles its stubs at startup and again for every function it compiles.
+{
+   php-opcache-jit-ir-sparse-set-condition
+   Memcheck:Cond
+   fun:ir_sparse_set_in
+   ...
+   fun:ir_gcm
+}
+{
+   php-opcache-jit-ir-sparse-set-address
+   Memcheck:Value8
+   fun:ir_sparse_set_in
+   ...
+   fun:ir_gcm
+}
+
+# opcache's file cache writes a script's header with padding bytes it never set.
+# The frames between the system call and opcache's function differ by libc
+# (newer glibc adds __syscall_cancel frames), so they are skipped; the entry
+# still needs opcache's own function below the call, which luaext is never under.
+{
+   php-opcache-file-cache-write-header
+   Memcheck:Param
+   writev(vector[0])
+   ...
+   fun:zend_file_cache_script_write
+}
+{
+   php-opcache-file-cache-write-data
+   Memcheck:Param
+   writev(vector[1])
+   ...
+   fun:zend_file_cache_script_write
+}

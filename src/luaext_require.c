@@ -2,6 +2,7 @@
  * luaext — require(). See luaext_require.h for the six steps and why.
  */
 
+#include "luaext_defer.h"
 #include "luaext_require.h"
 
 #include "luaext_error.h"
@@ -59,12 +60,14 @@ void luaext_require_shutdown(luaext_sandbox *sandbox)
 		return;
 	}
 
+	/* Queued, not released: the resolver may be the last reference to a host object, and its
+	 * destructor runs in the last drain (see luaext_output_shutdown). */
 	if (Z_TYPE(sandbox->module_resolver_zv) == IS_OBJECT) {
-		zval_ptr_dtor(&sandbox->module_resolver_zv);
+		luaext_defer_zval(sandbox, &sandbox->module_resolver_zv);
 	}
 
 	if (Z_TYPE(sandbox->module_paths_zv) == IS_ARRAY) {
-		zval_ptr_dtor(&sandbox->module_paths_zv);
+		luaext_defer_zval(sandbox, &sandbox->module_paths_zv);
 	}
 
 	ZVAL_UNDEF(&sandbox->module_resolver_zv);
@@ -215,7 +218,7 @@ static bool luaext_require_load(lua_State *L, luaext_sandbox *sandbox, const cha
 		 * as-is (a CpuLimitError a script cannot catch), never be wrapped into a
 		 * catchable module error.
 		 */
-		if (luaext_error_is_fatal(L, -1)) {
+		if (luaext_error_is_fatal(L, -1) || luaext_fatal_pending(L)) {
 			lua_error(L);
 		}
 
@@ -304,6 +307,17 @@ static int luaext_require_search_vfs(lua_State *L, luaext_sandbox *sandbox, cons
 		if (Z_TYPE_P(entry) != IS_STRING) {
 			continue;
 		}
+
+		/*
+		 * The host decides how many patterns there are, and every one that
+		 * names an existing path costs up to two crossings. The limits are read
+		 * at the top of each pass, where this frame owns nothing: the previous
+		 * pass dropped its path box, no scratch string exists yet, the module
+		 * name is a borrowed pointer into a Lua string the caller keeps on the
+		 * stack, and no no-raise bracket is armed. The pattern array is only
+		 * walked, never locked, so a raise leaves it as it was.
+		 */
+		LUAEXT_CHECK(L);
 
 		/* The box that will hold the path goes up BEFORE any scratch memory
 		 * exists: reserving can raise, and so can a refused charge below, and
@@ -541,14 +555,21 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 	/* A resolver is a host crossing like any other, so Limits::$billHostTime
 	 * covers it; the VFS pattern, since no callback boundary follows here. */
 	{
-		uint8_t paused = 0;
+		luaext_host_crossing crossing;
 		luaext_host_span host_span;
+		luaext_watch_reading way_out_storage;
+		luaext_watch_reading way_back_storage;
+		const luaext_watch_reading *way_out;
+		const luaext_watch_reading *way_back;
+		uint8_t pause_mask;
 
-		if (!sandbox->policy.limits.bill_host_time) {
-			paused = luaext_timers_pause(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL)
-						 ? (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL)
-						 : (uint8_t)0;
-		}
+		/* One reading of the way out serves the pause and the start of the span. */
+		pause_mask = sandbox->policy.limits.bill_host_time
+						 ? (uint8_t)0
+						 : (uint8_t)(LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL);
+		way_out =
+			luaext_timers_way_out(sandbox, &sandbox->php_span_depth, pause_mask, &way_out_storage);
+		luaext_timers_crossing_begin_at(sandbox, pause_mask, &crossing, way_out);
 
 		/*
 		 * Counted with the same breath that times it. The stub documents
@@ -558,21 +579,20 @@ static int luaext_require_ask_resolver(lua_State *L, luaext_sandbox *sandbox, co
 		 */
 		sandbox->php_calls_out++;
 
-		luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span);
+		luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span, way_out);
 
 		/* A host frame: finalisers wait until it has returned (luaext_finalizers_deferred). */
 		sandbox->in_host_service++;
 		zend_call_known_instance_method(fn, Z_OBJ(sandbox->module_resolver_zv), &result, 2, args);
 		sandbox->in_host_service--;
 
-		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
+		/* The way back: the end of the span and the reopen share one reading. */
+		way_back = luaext_timers_way_back(sandbox, &host_span, &way_back_storage);
+		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span, way_back,
 							   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);
 
-		if (paused != 0) {
-			luaext_timers_resume(sandbox, paused);
-		}
-
-		luaext_timers_host_returned(sandbox);
+		/* Whatever the resolver left paused reopens, whether it returned or threw. */
+		luaext_timers_crossing_end_at(sandbox, &crossing, way_back);
 	}
 
 	luaext_host_zval_release(sandbox, &args[0]);
@@ -918,14 +938,19 @@ static int luaext_require_call(lua_State *L)
  * preloadModule
  * ---------------------------------------------------------------------- */
 
-/* Arguments: the loader, the module name, then the arming token. Runs under the protected call
- * below, so a memory error building the table unwinds there. */
+/* Arguments: the loader, the module name and its length as light userdata (the name
+ * is pushed here, not by the caller: a string push allocates), then the arming token.
+ * Runs under the protected call below, so a memory error building the table or the name
+ * unwinds there. */
 static int luaext_require_preload_store(lua_State *L)
 {
-	LUAEXT_INTERNAL_ONLY(L, 3);
+	const char *name = (const char *)lua_touserdata(L, 2);
+	size_t name_len = (size_t)lua_touserdata(L, 3);
+
+	LUAEXT_INTERNAL_ONLY(L, 4);
 
 	luaext_require_push_table(L, &luaext_key_preload);
-	lua_pushvalue(L, 2); /* name */
+	lua_pushlstring(L, name, name_len);
 	lua_pushvalue(L, 1); /* loader */
 	lua_rawset(L, -3);
 
@@ -966,22 +991,38 @@ bool luaext_require_preload(lua_State *L, luaext_sandbox *sandbox, const char *n
 	 */
 	lua_pushcfunction(L, luaext_require_preload_store);
 	lua_insert(L, -2); /* [store, loader] */
-	lua_pushlstring(L, name, name_len);
+	lua_pushlightuserdata(L, (void *)name);
+	lua_pushlightuserdata(L, (void *)name_len);
 	lua_pushlightuserdata(L, sandbox);
 
+	luaext_fatal_scope store_scope;
+
+	luaext_fatal_scope_enter(sandbox, &store_scope);
 	const void *armed = luaext_internal_arm(sandbox, sandbox);
-	int store_status = luaext_pcall_internal(sandbox, L, 3, 0);
+	int store_status = luaext_pcall_internal(sandbox, L, 4, 0);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (store_status != LUA_OK) {
-		const char *message = lua_tostring(L, -1);
+		const char *message;
+		char described[256];
 
+		snprintf(described, sizeof(described), "Cannot preload \"%s\"", name);
+
+		if (luaext_error_throw_unless_memory(sandbox, L, store_status, described)) {
+			luaext_fatal_scope_leave(sandbox, &store_scope);
+			return false;
+		}
+
+		message = lua_tostring(L, -1);
 		zend_throw_exception_ex(luaext_ce_memory_limit_error, 0, "Cannot preload \"%s\": %s", name,
 								message != NULL ? message : "the interpreter ran out of memory");
 		lua_pop(L, 1);
+		luaext_fatal_scope_leave(sandbox, &store_scope);
 
 		return false;
 	}
+
+	luaext_fatal_scope_leave(sandbox, &store_scope);
 
 	return true;
 }

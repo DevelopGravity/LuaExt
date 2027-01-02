@@ -82,6 +82,13 @@ void luaext_error_init(luaext_sandbox *sandbox);
 bool luaext_error_is_ready(const luaext_sandbox *sandbox);
 
 /*
+ * The __gc of an error value, exposed for luaext_finalizer_is_host_only() to
+ * compare by address. Never call it: the collector does, and a script under
+ * debugMutate can by hand with any value, which it proves its own before use.
+ */
+int luaext_error_gc(lua_State *L);
+
+/*
  * Push a luaext_error_ud describing `kind` and raise it with lua_error().
  * Does not return.
  *
@@ -108,7 +115,9 @@ ZEND_COLD ZEND_NORETURN void luaext_error_raise_from_exception(lua_State *L);
 /*
  * Whether the value at `index` is one of our error userdata, and if so whether
  * it is fatal. Never allocates and never raises, so it is safe to call from an
- * error handler.
+ * error handler. Decided by the box and its payload on the sandbox's ledger, which a
+ * script cannot write, and not by the metatable, which a debugMutate script can remove
+ * or replace at any moment.
  */
 bool luaext_error_is_ours(lua_State *L, int index);
 bool luaext_error_is_fatal(lua_State *L, int index);
@@ -136,6 +145,20 @@ void luaext_error_strip(luaext_sandbox *sandbox, lua_State *L, int index);
 void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int status);
 
 /*
+ * The failure of one of the extension's own protected calls, classed by its status
+ * (those calls are made on the host's behalf, mostly to allocate, and the allocator is
+ * not the only thing that can refuse them: too little C stack does too). Returns false
+ * and throws nothing for LUA_ERRMEM, which the caller words in its own way; anything
+ * else is thrown and true is returned: a breach latched on the sandbox keeps its class,
+ * and the rest is a catchable RuntimeError that carries Lua's message after `what`
+ * ("Cannot preload "x""). The error value on top of the stack is popped when it was
+ * handled. Call it inside a luaext_fatal_scope of the failed call: a latch it finds is
+ * delivered and cleared, and must be this operation's, not an outer call's.
+ */
+bool luaext_error_throw_unless_memory(luaext_sandbox *sandbox, lua_State *L, int status,
+									  const char *what);
+
+/*
  * The fatal latch: the first fatal breach of a call, recorded when it is raised
  * so that Lua's own unwind replacing or dropping the error value cannot make a
  * breach look like anything else. See luaext_fatal_latch.
@@ -154,6 +177,19 @@ void luaext_error_throw_from_lua(luaext_sandbox *sandbox, lua_State *L, int stat
  * breach and is otherwise unused.
  */
 bool luaext_fatal_throw_latched(luaext_sandbox *sandbox, lua_State *L, int status);
+
+/*
+ * Raise a fatal of the latched kind from a boundary that must not carry on.
+ * Precondition: luaext_fatal_pending(L). Does not return.
+ *
+ * For a Lua call that came back normally while the call it belongs to carries a
+ * latched breach, because a <close> handler ended the unwind that was delivering
+ * it (by yielding, or by closing the coroutine). The latch is the truth and the
+ * first one stays the one the host sees, retained exception included: a fresh
+ * fatal raised here finds the latch taken and leaves it alone. Takes and returns
+ * no ownership; the caller drops whatever values it was about to hand on first.
+ */
+ZEND_COLD ZEND_NORETURN void luaext_fatal_reraise(lua_State *L);
 
 /* Release the latch's message and any retained exception, and reset it. */
 void luaext_fatal_clear(luaext_sandbox *sandbox);
@@ -185,6 +221,16 @@ void luaext_fatal_scope_leave(luaext_sandbox *sandbox, luaext_fatal_scope *scope
  */
 int luaext_pcall_internal(luaext_sandbox *sandbox, lua_State *L, int argument_count,
 						  int result_count);
+
+/*
+ * lua_pcall for a host-side helper whose Lua half may raise on purpose (a
+ * refusal that becomes a PHP exception). A no-raise bracket held by an outer
+ * frame (a callback that re-entered the sandbox) is not at risk from a raise
+ * that unwinds only as far as this call, so its depth is set aside exactly as
+ * luaext_exec_pcall does, and restored.
+ */
+int luaext_pcall_host(luaext_sandbox *sandbox, lua_State *L, int argument_count, int result_count,
+					  int handler_index);
 
 /*
  * Give the exception currently in flight the chunk name and line a compile
@@ -222,5 +268,34 @@ int luaext_error_traceback_handler(lua_State *L);
  * matching LuaThrowable::getLuaTrace(), or null when there is none.
  */
 void luaext_error_trace_to_zval(lua_State *L, int index, zval *out);
+
+/*
+ * Settles a protected call that failed while this frame held a host exception it
+ * had set aside (the callback window, luaext_phpcall.c): Lua's error is on top of
+ * the stack and this frame owns one reference to `exception`, which is consumed.
+ * Never returns. Lua's own error is the one that reaches the script and the host
+ * (a breach is latched and delivered as its own class); the host exception is
+ * released exactly once, never on top of what is pending, and is not chained
+ * beneath the breach. With `fatal` it is latched instead, as for a failed push.
+ * The order of the cases is documented where it is defined.
+ */
+ZEND_NORETURN void luaext_error_raise_after_failed_push(lua_State *L, luaext_sandbox *sandbox,
+														zend_object *exception, bool fatal);
+
+/*
+ * Whether what is pending ends the call and must not be cleared: the exit sentinel
+ * or a fatal exception (anything but a RuntimeError).
+ */
+bool luaext_error_pending_is_final(void);
+
+/*
+ * Clears what is pending and a script may catch, running its destructors as host
+ * code and clearing what they leave behind, up to the bound used everywhere an
+ * exception is dropped. A final exception (luaext_error_pending_is_final) is never
+ * cleared, and is looked for again before every clear, since the destructor of the
+ * one just cleared can leave one behind. Returns true when what is pending afterwards
+ * is final; false with an exception still pending means the bound was reached.
+ */
+bool luaext_error_drain_pending(luaext_sandbox *sandbox);
 
 #endif /* LUAEXT_ERROR_H */

@@ -28,6 +28,8 @@
 #include "luaext_convert.h"
 #include "luaext_defer.h"
 #include "luaext_error.h"
+#include "luaext_openlibs.h"
+#include "luaext_sandbox.h"
 #include "luaext_clock.h"
 #include "luaext_exec.h"
 #include "luaext_timers.h"
@@ -87,49 +89,87 @@ typedef struct {
 } luaext_phpcall_ud;
 
 /*
- * Release what the storage owns outside the Lua heap.
- *
- * Runs from the collector and from lua_close(). Releasing the fcc can drop the
- * last reference to the bound object and therefore run a PHP destructor; see
- * the note on re-entrancy in luaext_phpcall_metatable().
+ * What the closure's userdata holds: a box naming an entry on the sandbox's
+ * ledger (luaext_owned in luaext_types.h), whose payload is the storage above.
+ * The storage lives in persistent memory the sandbox owns, so a script that
+ * strips the metatable's __gc cannot make it outlive the sandbox: whatever the
+ * finaliser never reached is released at close.
  */
-static int luaext_phpcall_release(lua_State *L)
-{
-	luaext_phpcall_ud *slot = (luaext_phpcall_ud *)lua_touserdata(L, 1);
+#define LUAEXT_PHPCALL_BOX_MAGIC 0x4C584362u /* "LXCb" */
 
-	/* Size before magic, as everywhere else a finaliser reads a payload: the
-	 * metatable a value wears at collection time is not proof of its shape,
-	 * and a light userdata (rawlen 0) or a smaller foreign one must never be
-	 * read past its end. */
-	if (slot == NULL || lua_rawlen(L, 1) != sizeof(luaext_phpcall_ud) ||
-		slot->magic != LUAEXT_PHPCALL_MAGIC) {
-		return 0;
+/*
+ * The storage behind the box at `index` (a stack index or an upvalue index), or
+ * NULL for anything else. A finaliser can be handed any value under
+ * debugMutate, so the type, the size, the box magic and the owning sandbox are
+ * proved before the entry is followed, and the storage's own magic before it is
+ * read.
+ */
+static luaext_phpcall_ud *luaext_phpcall_storage(lua_State *L, int index)
+{
+	const luaext_owned_box *box;
+	luaext_phpcall_ud *slot;
+
+	if (lua_type(L, index) != LUA_TUSERDATA || lua_rawlen(L, index) != sizeof(luaext_owned_box)) {
+		return NULL;
 	}
 
-	/* A finalised closure is no longer one of ours, even if it is resurrected. */
+	box = (const luaext_owned_box *)lua_touserdata(L, index);
+
+	if (box == NULL || box->magic != LUAEXT_PHPCALL_BOX_MAGIC || box->sandbox == NULL ||
+		box->sandbox != LUAEXT_SB(L) || box->node == NULL) {
+		return NULL;
+	}
+
+	slot = (luaext_phpcall_ud *)box->node->payload;
+
+	if (slot == NULL || slot->magic != LUAEXT_PHPCALL_MAGIC) {
+		return NULL;
+	}
+
+	return slot;
+}
+
+/*
+ * The ledger's release for the storage: what it owns, then the storage.
+ *
+ * Releasing the fcc can drop the last reference to the bound object and
+ * therefore run a PHP destructor; see the note on re-entrancy in
+ * luaext_phpcall_metatable().
+ */
+static void luaext_phpcall_release_entry(luaext_sandbox *sandbox, void *payload, bool run_host_code)
+{
+	luaext_phpcall_ud *slot = (luaext_phpcall_ud *)payload;
+
+	/* A released storage is no longer one of ours. */
 	slot->magic = 0;
 
-	if (ZEND_FCC_INITIALIZED(slot->fcc)) {
+	if (run_host_code && ZEND_FCC_INITIALIZED(slot->fcc)) {
 		/*
-		 * Handed to the deferred queue rather than released here. Releasing can
-		 * drop the last reference to the bound object and run its __destruct,
-		 * which is arbitrary host code, and this frame is inside the collector
-		 * of the state that code is free to call back into. See luaext_defer.h.
-		 * With no sandbox left to drain a queue, release directly and accept
-		 * the narrow window -- leaking the reference would be worse.
+		 * Handed to the deferred queue, not released here: a destructor is arbitrary host
+		 * code and this frame may be inside the collector (see luaext_defer.h). Drained at
+		 * the next window or the outermost return. With no host code allowed, a bailout is
+		 * unwinding and the references are request memory.
 		 */
-		luaext_sandbox *sandbox = LUAEXT_SB(L);
-
-		if (sandbox != NULL) {
-			luaext_defer_fcc(sandbox, &slot->fcc);
-		} else {
-			zend_fcc_dtor(&slot->fcc);
-		}
+		luaext_defer_fcc(sandbox, &slot->fcc);
 	}
 
 	if (slot->name != NULL) {
 		zend_string_release(slot->name);
 		slot->name = NULL;
+	}
+
+	pefree(slot, 1);
+}
+
+/* __gc: release the entry once, whoever asks first. See luaext_finalizer_is_host_only(). */
+int luaext_phpcall_release(lua_State *L)
+{
+	if (luaext_phpcall_storage(L, 1) != NULL) {
+		luaext_owned_box *box = (luaext_owned_box *)lua_touserdata(L, 1);
+		luaext_owned *node = box->node;
+
+		box->node = NULL;
+		luaext_owned_release(LUAEXT_SB(L), node, true);
 	}
 
 	return 0;
@@ -201,7 +241,7 @@ static int luaext_phpcall_push_result(lua_State *L)
 
 	LUAEXT_INTERNAL_ONLY(L, 2);
 	lua_settop(L, 0);
-	luaext_convert_push_zval(sandbox, L, result);
+	luaext_convert_push_zval_for_script(sandbox, L, result);
 
 	return 1;
 }
@@ -224,6 +264,7 @@ typedef enum {
 	LUAEXT_PHPCALL_ARGS_OK,
 	LUAEXT_PHPCALL_ARGS_MISMATCH,  /* message formatted; raise after cleanup */
 	LUAEXT_PHPCALL_ARGS_EXCEPTION, /* defensive: exception already pending; never produced here */
+	LUAEXT_PHPCALL_ARGS_NO_MEMORY, /* PHP's memory_limit cannot take the dispatch; raise after cleanup */
 } luaext_phpcall_args_verdict;
 
 /*
@@ -441,6 +482,49 @@ static const char *luaext_phpcall_arg_name(const zend_function *fn, const zend_a
 }
 
 /*
+ * Whether `function` declares no signature at all, so that the engine hands every
+ * argument on to something that takes any number: the trampoline of a __call or
+ * __callStatic method, and the closure PHP builds from one (Closure::fromCallable()
+ * leaves it an internal function with no argument information, neither variadic nor
+ * typed, where the first-class callable syntax keeps a variadic one). An extension
+ * function registered without argument information has the same shape, and
+ * accepting every argument is right for it too.
+ *
+ * A user function with no parameters does not match: its arg_info is empty too, but
+ * it declares that it takes none and owes exact arity. Only an internal function
+ * can have no arg_info and still be callable with arguments.
+ */
+static bool luaext_phpcall_forwards_all_arguments(const zend_function *function)
+{
+	if ((function->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) != 0) {
+		return true;
+	}
+
+	return function->type == ZEND_INTERNAL_FUNCTION && function->common.arg_info == NULL;
+}
+
+/*
+ * The function whose signature a call is held to. Almost always the one the engine will
+ * call; `[$closure, '__invoke']` is the exception: PHP builds a trampoline for it (flagged
+ * like a __call trampoline, with no signature of its own) that forwards to the closure, so
+ * the closure's own function is what declares the parameters.
+ */
+static const zend_function *luaext_phpcall_signature_function(const luaext_phpcall_target *target)
+{
+	const zend_function *function =
+		target->fcc != NULL ? target->fcc->function_handler : target->fn;
+
+	if (target->fcc != NULL && target->fcc->object != NULL &&
+		target->fcc->object->ce == zend_ce_closure &&
+		(function->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) != 0 &&
+		function->common.scope == zend_ce_closure) {
+		return zend_get_closure_method_def(target->fcc->object);
+	}
+
+	return function;
+}
+
+/*
  * Arity and per-argument types for the call about to be made. On MISMATCH the
  * refusal is formatted into `message` and raised by the caller once the frame
  * owns nothing; nothing here raises. Pure C: no user PHP runs, and the
@@ -451,7 +535,7 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 															 const char *label, char *message,
 															 size_t message_size)
 {
-	const zend_function *fn = target->fcc != NULL ? target->fcc->function_handler : target->fn;
+	const zend_function *fn = luaext_phpcall_signature_function(target);
 	uint32_t required = fn->common.required_num_args;
 	uint32_t declared = fn->common.num_args;
 	bool variadic = (fn->common.fn_flags & ZEND_ACC_VARIADIC) != 0;
@@ -463,12 +547,11 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 		return LUAEXT_PHPCALL_ARGS_MISMATCH;
 	}
 
-	/* Only a __call trampoline is excused from everything below: the engine
-	 * builds it without a signature, so the floor above is all there is to
-	 * hold the call to. An empty arg_info alone cannot identify it -- a
-	 * callee declaring no parameters and no return type leaves arg_info
-	 * empty too, and that one still owes exact arity. */
-	if ((fn->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) != 0) {
+	/* A function with no signature is excused from everything below: the floor
+	 * above is all there is to hold the call to. Types, by-reference parameters
+	 * and named arguments need a declared parameter to apply to, and the
+	 * boundary passes none by name. */
+	if (luaext_phpcall_forwards_all_arguments(fn)) {
 		return LUAEXT_PHPCALL_ARGS_OK;
 	}
 
@@ -534,6 +617,357 @@ static luaext_phpcall_args_verdict luaext_phpcall_check_args(const luaext_phpcal
 }
 
 /*
+ * What the engine allocates to make the call itself, beyond the argument array
+ * the boundary already holds: the VM stack frame the arguments are copied into
+ * (which also holds the callee's variables and temporaries), and, for a
+ * variadic callee or one that forwards every argument, the packed array the surplus
+ * arguments are collected into, rounded up to a power of two with a minimum of
+ * eight slots. All of it is ZendMM memory sized by how many arguments the script
+ * passed, and an emalloc past memory_limit ends the process instead of failing.
+ */
+static size_t luaext_phpcall_dispatch_demand(const luaext_phpcall_target *target, uint32_t argc)
+{
+	zend_function *fn = target->fcc != NULL ? target->fcc->function_handler : target->fn;
+	size_t demand = (size_t)zend_vm_calc_used_stack(argc, fn);
+	const zend_function *signature = luaext_phpcall_signature_function(target);
+
+	if ((signature->common.fn_flags & ZEND_ACC_VARIADIC) != 0 ||
+		luaext_phpcall_forwards_all_arguments(signature)) {
+		size_t slots = 8;
+
+		while (slots < argc) {
+			slots *= 2;
+		}
+
+		/* The slots plus the hash header; the engine's own page-size rounding
+		 * of a frame is covered by the headroom's chunk of reserve. */
+		demand += slots * sizeof(zval) + 64;
+	}
+
+	return demand;
+}
+
+/*
+ * Raises the memory error for a host call the memory limits cannot take. Does
+ * not return. `host_refused` says whether PHP's memory_limit refused it rather
+ * than the sandbox's own budget. A call without arguments has none to count,
+ * so its message does not mention them.
+ */
+static ZEND_NORETURN void luaext_phpcall_raise_refused(lua_State *L, const char *label, int argc,
+													   bool host_refused)
+{
+	if (argc > 0) {
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+						   "The host callback %s was refused: its %d argument(s) do not fit in %s",
+						   label, argc, luaext_alloc_refusal_name(host_refused));
+	}
+
+	luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+					   "The host callback %s was refused: the call does not fit in %s", label,
+					   luaext_alloc_refusal_name(host_refused));
+}
+
+/* What the window asks of the collector, handed to the protected call by pointer. */
+typedef struct {
+	luaext_sandbox *sandbox;
+	/* Run only the finalisers of the extension's own that touch no script value. */
+	bool host_only;
+	bool lua_short;
+	bool host_short;
+	/* Out: a full collection was made. */
+	bool collected;
+} luaext_phpcall_window_request;
+
+/*
+ * The collector's part of the window. Can raise: a finaliser stopped by a flagged
+ * interrupt or a latched fatal throws out of the collection (GCTM).
+ */
+static void luaext_phpcall_window_collect(lua_State *L, luaext_phpcall_window_request *request)
+{
+	luaext_sandbox *sandbox = request->sandbox;
+
+	if (request->host_only) {
+		if (!sandbox->fatal.set) {
+			luaext_finalizers_run_host_only(L, sandbox);
+		}
+
+		return;
+	}
+
+	if ((request->lua_short || request->host_short) && lua_gc(L, LUA_GCISRUNNING) == 1) {
+		/*
+		 * Near a limit the window collects in full instead of waiting for the collector's
+		 * pacing, so the next callback starts with the room back; a collector the script
+		 * stopped is left alone. The floors are set before the collection so that one that
+		 * queues nothing, ends in an exception or latches a fatal never leaves the next
+		 * callback to collect again at once.
+		 */
+		luaext_alloc_host_pressure_collected(sandbox, LUAEXT_HOST_PRESSURE_WINDOW);
+
+		if (request->lua_short) {
+			luaext_alloc_pressure_collected(sandbox);
+		}
+
+		(void)lua_gc(L, LUA_GCCOLLECT);
+		request->collected = true;
+		sandbox->finalizers_awaiting_window = false;
+		sandbox->host_finalizers_awaiting = false;
+	} else if (sandbox->finalizers_awaiting_window) {
+		/*
+		 * The collector declined finalisers it had queued, and the note outlives
+		 * the frame that was refused. The queue is run here without the collector,
+		 * so the start is counted here. The call itself declines while the
+		 * collector is mid-cycle, and the note then stays for the next window.
+		 */
+		luaext_finalizers_note_start(sandbox);
+		sandbox->finalizers_awaiting_window = luaext_gc_call_pending_finalizers(L) == 0;
+		/* The whole queue was asked, the host-only ones included: one answer for both. */
+		sandbox->host_finalizers_awaiting = sandbox->finalizers_awaiting_window;
+	}
+}
+
+/* The body of the protected call below: argument 1 is a luaext_phpcall_window_request. */
+static int luaext_phpcall_window_collect_protected(lua_State *L)
+{
+	LUAEXT_INTERNAL_ONLY(L, 1);
+	luaext_phpcall_window_collect(L, (luaext_phpcall_window_request *)lua_touserdata(L, 1));
+
+	return 0;
+}
+
+/*
+ * Runs the collector's part. With a host exception held aside (`held`, owned by the
+ * caller until this returns) the part runs in a protected call: what it raises would
+ * otherwise unwind past the caller's frame, the only owner of `held`, and keep the
+ * exception alive until the request ends, outside every budget. Settled as for a failed
+ * push of an error value (luaext_error_raise_after_failed_push, which does not return):
+ * Lua's error is what the script and host receive, and `held` is released once. A stack
+ * that cannot take the frame skips the collection and false is returned.
+ */
+static bool luaext_phpcall_window_run(lua_State *L, luaext_phpcall_window_request *request,
+									  zend_object *held)
+{
+	luaext_sandbox *sandbox = request->sandbox;
+	const void *armed;
+	int status;
+
+	if (held == NULL) {
+		luaext_phpcall_window_collect(L, request);
+
+		return true;
+	}
+
+	if (!lua_checkstack(L, 3)) {
+		return false;
+	}
+
+	lua_pushcfunction(L, luaext_phpcall_window_collect_protected);
+	lua_pushlightuserdata(L, request);
+	armed = luaext_internal_arm(sandbox, request);
+	status = lua_pcall(L, 1, 0, 0);
+	luaext_internal_disarm(sandbox, armed);
+
+	if (status != LUA_OK) {
+		luaext_error_raise_after_failed_push(L, sandbox, held, false);
+	}
+
+	return true;
+}
+
+/*
+ * Puts the failed callback's exception back after the collector's part of the window.
+ * What a finaliser left pending that a script could catch is dropped first, up to the
+ * usual bound, as when the same finaliser runs while the error value is built: chained
+ * beneath the callback's exception its destructors would run again on its release and
+ * could replace an exit(). A fatal exception or an exit left pending is never dropped:
+ * it stays pending and ends the call, and the callback's own (always catchable here)
+ * goes to the deferred queue, released once. Returns false then, and the window ends
+ * with the queue left to the outermost drain.
+ */
+static bool luaext_phpcall_window_restore(luaext_sandbox *sandbox, zend_object *held,
+										  const zend_op *held_opline)
+{
+	zval holder;
+
+	if (held == NULL) {
+		return true;
+	}
+
+	if (EG(exception) != NULL) {
+		(void)luaext_error_drain_pending(sandbox);
+	}
+
+	if (EG(exception) != NULL) {
+		ZVAL_OBJ(&holder, held);
+		luaext_defer_zval(sandbox, &holder);
+
+		return false;
+	}
+
+	luaext_exception_put_back(sandbox, held, held_opline, true);
+
+	return true;
+}
+
+/*
+ * The callback window: the end of a host callback when no other host frame is open.
+ * Called as the last act of the invoke, where this frame owns nothing, so it may raise.
+ *
+ * Releases the PHP objects the script dropped (finalised and handed to the deferred
+ * queue), so a loop over host objects frees them as it goes. What a destructor throws
+ * is raised here under the ordinary rule (a RuntimeError the script may catch, anything
+ * else ends the call) and so reported as the failure of the callback that was returning,
+ * though it succeeded. The objects wait for the outermost drain or a later window when:
+ *   - a fatal is latched: the call is ending and the outermost drain delivers;
+ *   - a finaliser of the script is running (lua_gc answers -1): what is raised there
+ *     would be dropped as a warning;
+ *   - a coroutine sweep is running, which delivers nothing to a script;
+ *   - luaext_finalizers_would_defer() answers yes (a host frame, a nested scope or a
+ *     parked collector), so a destructor's nested call cannot latch its fatal on a
+ *     call the host may catch.
+ *
+ * The same window runs the finalisers the collector had to leave (every refusal is
+ * noted in finalizers_awaiting_window) and collects in full first when the Lua ledger
+ * or PHP's memory is short. The question it asks has no effect of its own: a finaliser
+ * start is counted just before it runs a queue the collector did not.
+ *
+ * A callback that failed opens the window too (a loop of failing calls makes the same
+ * garbage): its exception is held aside while finalisers and destructors run, and put
+ * back through luaext_defer_drain_nested's rules. The caller raises what is pending. A
+ * callback whose exception ends the call leaves the queue to the outermost drain.
+ *
+ * Nothing here or above reads an object that can be in the queue: the receiver and the
+ * callable are used only before the engine call, and a frame that still uses one has
+ * a host frame open, which closes the window.
+ */
+static void luaext_phpcall_window(lua_State *L, luaext_sandbox *sandbox, bool callback_failed)
+{
+	luaext_phpcall_window_request request;
+	bool queued = sandbox->deferred.count != 0;
+	const zend_op *held_opline = NULL;
+	zend_object *held = NULL;
+
+	request.sandbox = sandbox;
+	request.host_only = false;
+	request.lua_short = luaext_alloc_under_pressure(sandbox);
+	request.host_short = luaext_alloc_host_under_pressure(sandbox, LUAEXT_HOST_PRESSURE_WINDOW);
+	request.collected = false;
+
+	/* The common case: nothing queued, nothing waiting, no memory pressure. */
+	if (!queued && !sandbox->finalizers_awaiting_window && !sandbox->host_finalizers_awaiting &&
+		!request.lua_short && !request.host_short) {
+		return;
+	}
+
+	if (callback_failed) {
+		const zend_object *failure = EG(exception);
+
+		/* The call ends with this exception, or the host ends the request. */
+		if (failure == NULL || zend_is_unwind_exit(failure) || zend_is_graceful_exit(failure) ||
+			!instanceof_function(failure->ce, luaext_ce_runtime_error)) {
+			return;
+		}
+
+		held = luaext_exception_hold_aside(sandbox, &held_opline);
+
+		if (held == NULL) {
+			return;
+		}
+	}
+
+	/*
+	 * Another host frame is open (a callback that called into Lua, which called this
+	 * one): nothing of the script's may run and no object is released here, since the
+	 * frames above may still use theirs. The finalisers of the extension's own that
+	 * touch no script value may, and the ledger is brought down by them if it is short.
+	 */
+	if (luaext_finalizers_would_defer(sandbox)) {
+		request.host_only = true;
+		(void)luaext_phpcall_window_run(L, &request, held);
+		luaext_phpcall_window_restore(sandbox, held, held_opline);
+
+		return;
+	}
+
+	/*
+	 * A flagged interrupt (a limit, interrupt(), a host abort) is delivered as the
+	 * callback returns into Lua, and no finaliser may start after it.
+	 */
+	if (sandbox->fatal.set || sandbox->co_sweeping || luaext_timers_interrupt_flagged(sandbox) ||
+		lua_gc(L, LUA_GCCOUNT) == -1) {
+		luaext_phpcall_window_restore(sandbox, held, held_opline);
+
+		return;
+	}
+
+	if (!luaext_phpcall_window_run(L, &request, held)) {
+		luaext_phpcall_window_restore(sandbox, held, held_opline);
+
+		return;
+	}
+
+	if (!luaext_phpcall_window_restore(sandbox, held, held_opline)) {
+		return;
+	}
+
+	/* A finaliser that latched a fatal ends the call; the outermost drain delivers. */
+	if (sandbox->fatal.set) {
+		return;
+	}
+
+	/*
+	 * Nothing is queued, but a finaliser the window ran can still have left an
+	 * exception pending: it is raised as the failure of this callback, as below,
+	 * and not carried back into Lua as if the callback had succeeded.
+	 */
+	if (sandbox->deferred.count == 0) {
+		if (!callback_failed && EG(exception) != NULL) {
+			sandbox->failed_call_argument_bytes = 0;
+			luaext_error_raise_from_exception(L);
+		}
+
+		return;
+	}
+
+	if (callback_failed) {
+		luaext_defer_drain_nested(sandbox);
+	} else {
+		luaext_defer_drain_in_call(sandbox);
+	}
+
+	if (request.collected) {
+		luaext_alloc_host_pressure_collected(sandbox, LUAEXT_HOST_PRESSURE_WINDOW);
+	}
+
+	if (!callback_failed && EG(exception) != NULL) {
+		/* The raise consumes it; no arguments are pinned by an exception this late. */
+		sandbox->failed_call_argument_bytes = 0;
+		luaext_error_raise_from_exception(L);
+	}
+}
+
+/*
+ * Give back one reference this call took on an object it runs on. Always as a host
+ * frame, even when another reference exists: dropping a reference registers the
+ * object as a possible garbage cycle root (gc_check_possible_root), and with the
+ * root buffer full that runs PHP's cycle collector, whose destructors of unrelated
+ * objects can re-enter the sandbox. A destructor's exception stays pending and is
+ * raised by the caller as the failure of this callback, as for its arguments.
+ */
+static void luaext_phpcall_drop_held(luaext_sandbox *sandbox, zend_object **held)
+{
+	zval carrier;
+
+	if (*held == NULL) {
+		return;
+	}
+
+	ZVAL_OBJ(&carrier, *held);
+	*held = NULL;
+	luaext_host_zval_release(sandbox, &carrier);
+}
+
+/*
  * The boundary core every host call goes through — registered callables via
  * the closure below it, proxy dispatch (methods, statics, operators)
  * directly. Exactly one of target->fcc / target->fn is set.
@@ -557,10 +991,19 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	int status = LUA_OK;
 	bool converted = true;
 	bool arguments_gc_was_parked;
+	bool result_gc_was_parked;
+	bool result_push_refused_finalizers = false;
 	luaext_phpcall_args_verdict verdict = LUAEXT_PHPCALL_ARGS_OK;
 	char gate_message[384];
 	uint64_t call_started_ns = 0;
 	luaext_host_span host_span;
+	luaext_watch_reading way_out_storage;
+	luaext_watch_reading way_back_storage;
+	const luaext_watch_reading *way_out = NULL;
+	const luaext_watch_reading *way_back;
+	bool way_out_decided = false;
+	zend_object *held_object = NULL;
+	zend_object *held_closure = NULL;
 
 	/*
 	 * Everything up to the argument loop owns nothing, so it may raise freely.
@@ -615,14 +1058,23 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	if (argc > 0) {
 		params_bytes = (size_t)argc * sizeof(zval);
 
-		if (!luaext_alloc_charge(sandbox, params_bytes)) {
-			luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
-							   "The host callback %s was refused: its %d argument(s) do not fit in "
-							   "the sandbox's memory budget",
-							   label, argc);
+		/*
+		 * Asked for the whole call, not just the array: the engine copies the
+		 * arguments to a frame as large again and a variadic callee collects
+		 * them in one more. Asked again right before the dispatch, since
+		 * converting the arguments uses memory in between.
+		 */
+		bool host_refused = !luaext_alloc_host_headroom(
+			params_bytes + luaext_phpcall_dispatch_demand(target, (uint32_t)argc));
+
+		if (host_refused || !luaext_alloc_charge(sandbox, params_bytes)) {
+			luaext_phpcall_raise_refused(L, label, argc, host_refused);
 		}
 
 		params = (zval *)safe_emalloc((size_t)argc, sizeof(zval), 0);
+	} else if (!luaext_alloc_host_headroom(luaext_phpcall_dispatch_demand(target, 0))) {
+		/* No arguments to bill, but the engine still allocates the call's frame. */
+		luaext_phpcall_raise_refused(L, label, 0, true);
 	}
 
 	ZVAL_UNDEF(&result);
@@ -682,7 +1134,20 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		sandbox->in_php++;
 
 		if (!sandbox->policy.limits.bill_host_time) {
-			gate_paused = luaext_timers_pause(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL);
+			/*
+			 * The reading of the way out, taken here and not earlier: the arguments
+			 * were converted above, and that is the script's time up to this point.
+			 * It serves this pause and, below, the start of the span. What lies
+			 * between is the gate itself, the memory check and the reference
+			 * counting -- no Lua, no host PHP, no conversion. The pause closes the
+			 * segments at this reading, and the span starts at it too, so the
+			 * host-time stat includes the gate and nobody is billed for it.
+			 */
+			way_out = luaext_timers_way_out(sandbox, &sandbox->php_span_depth,
+											LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL, &way_out_storage);
+			way_out_decided = true;
+			gate_paused =
+				luaext_timers_pause_at(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL, way_out);
 		}
 
 		verdict = luaext_phpcall_check_args(target, params, (uint32_t)argc, label, gate_message,
@@ -698,6 +1163,17 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 */
 		if (verdict == LUAEXT_PHPCALL_ARGS_OK && EG(exception) != NULL) {
 			verdict = LUAEXT_PHPCALL_ARGS_EXCEPTION;
+		}
+
+		/*
+		 * The last look before the engine allocates the frame: converting the
+		 * arguments took memory the first check could not know about, and the
+		 * array is already held, so only the frame and the collected arguments
+		 * are asked for here.
+		 */
+		if (verdict == LUAEXT_PHPCALL_ARGS_OK &&
+			!luaext_alloc_host_headroom(luaext_phpcall_dispatch_demand(target, (uint32_t)argc))) {
+			verdict = LUAEXT_PHPCALL_ARGS_NO_MEMORY;
 		}
 
 		/*
@@ -719,6 +1195,7 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 */
 		sandbox->php_calls_out++;
 		sandbox->in_php++;
+		LUAEXT_G(host_callbacks_open)++;
 
 		/*
 		 * Limits::$billHostTime off means every crossing pauses both clocks,
@@ -728,14 +1205,41 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * callback that paused and forgot.
 		 */
 		if (!sandbox->policy.limits.bill_host_time) {
-			(void)luaext_timers_pause(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL);
+			(void)luaext_timers_pause_at(sandbox, LUAEXT_TIMER_CPU | LUAEXT_TIMER_WALL, way_out);
 		}
 
-		/* One monotonic read, so the boundary below knows whether this call ran
-		 * long enough to have plausibly crossed a deadline inside it. */
-		call_started_ns = luaext_clock_monotonic_ns();
+		/* With billHostTime on nothing was paused and no reading decided yet: this one
+		 * only starts the span, and only the outermost span has any use for it. */
+		if (!way_out_decided) {
+			way_out = luaext_timers_way_out(sandbox, &sandbox->php_span_depth, 0, &way_out_storage);
+		}
 
-		luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span);
+		/* A wall time in every case, so the boundary below knows whether this call
+		 * ran long enough to have plausibly crossed a deadline inside it. */
+		call_started_ns = way_out != NULL ? way_out->wall_ns : luaext_clock_monotonic_ns();
+
+		/*
+		 * This call's own references to what it runs on: the receiver, or the
+		 * callable's bound object and closure. What the pointers in `target` name
+		 * is kept alive by the script's proxy or closure storage, and a script that
+		 * hand-finalises that value while the callback runs (debugMutate) hands
+		 * the reference to the queue, which a nested call returning into this
+		 * callback now releases. The engine's own call keeps the closure, and the
+		 * object only from PHP 8.6 on, so both are held here. Released below, after
+		 * the call and before anything reads the result.
+		 */
+		held_object = target->fcc != NULL ? target->fcc->object : target->bound;
+		held_closure = target->fcc != NULL ? target->fcc->closure : NULL;
+
+		if (held_object != NULL) {
+			GC_ADDREF(held_object);
+		}
+
+		if (held_closure != NULL) {
+			GC_ADDREF(held_closure);
+		}
+
+		luaext_timers_span_begin(sandbox, &sandbox->php_span_depth, &host_span, way_out);
 
 		/*
 		 * zend_call_known_fcc() rather than zend_call_function(): it copies a
@@ -759,10 +1263,14 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 			}
 		}
 
-		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span,
+		/* The reading of the way back serves the end of the span and the reopen; the
+		 * two counters below are all that runs between them. */
+		way_back = luaext_timers_way_back(sandbox, &host_span, &way_back_storage);
+		luaext_timers_span_end(sandbox, &sandbox->php_span_depth, &host_span, way_back,
 							   &sandbox->php_time_wall_ns, &sandbox->php_time_cpu_ns);
 
 		sandbox->in_php--;
+		LUAEXT_G(host_callbacks_open)--;
 
 		/*
 		 * A callback that paused its own billing and forgot to resume does not
@@ -789,17 +1297,28 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 *
 		 * Nor is there anything else to recover. The watchdog slot is released
 		 * by luaext_timers_detach() during close, which runs before that guard.
-		 * A poisoned-sandbox flag would have nothing to protect: a bailout ends
-		 * the request, so there is no later call to refuse.
+		 * A poisoned-sandbox flag would have nothing to protect. A shutdown
+		 * function can still call into the sandbox after a bailout, and that
+		 * call is safe without one: it opens its own protected call above the
+		 * abandoned frames and never returns into them (the PHP stack that held
+		 * them is gone), and close() leaves the state unclosed while in_lua is
+		 * above zero, so nothing ever walks the abandoned frames. The state's
+		 * L->errorJmp still points into the dead stack until the next protected
+		 * call replaces it: that call chains its own handler in front, so an error
+		 * raised inside one is caught as usual, but a raise outside any would jump
+		 * into the dead frames instead of reaching the panic handler.
 		 *
 		 * Checked under a debug PHP with assertions on, across six bailout
-		 * shapes -- PHP's memory_limit and max_execution_time, each with an
+		 * shapes -- E_USER_ERROR and max_execution_time, each with an
 		 * open VFS handle, a suspended
 		 * coroutine, a nested Lua->PHP->Lua chain, and pending finalisers. All
 		 * end the request cleanly. exit() is a separate mechanism entirely and
-		 * is handled in luaext_error.c; it is not a bailout at all.
+		 * is handled in luaext_error.c; it is not a bailout at all. PHP's
+		 * memory_limit is not a bailout either in PHP 8.5 and 8.6: it is a
+		 * delayed error that unwinds like exit() (zend_handle_delayed_oom()),
+		 * and only the hard limit past it is one.
 		 */
-		luaext_timers_php_returned(sandbox);
+		luaext_timers_php_returned(sandbox, way_back);
 	}
 
 	/*
@@ -819,9 +1338,31 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * everywhere else.
 		 */
 		LUAEXT_NO_RAISE_END(L);
+		/*
+		 * Finalisers wait for the push, as they do for the argument walk. The
+		 * clocks reopened above, which unparks the collector, and the push's own
+		 * Lua allocations are collector steps: a finaliser that ran then could
+		 * call a host function that writes the array being walked and move its
+		 * storage. The prior state comes back on every path out of the call,
+		 * success or error, before anything else here can run script code.
+		 */
+		result_gc_was_parked = sandbox->gc_parked;
+		luaext_timers_gc_park(sandbox);
+		sandbox->finalizers_refused = false;
 		const void *armed = luaext_internal_arm(sandbox, &result);
 		status = lua_pcall(L, 2, 1, 0);
 		luaext_internal_disarm(sandbox, armed);
+		sandbox->gc_parked = result_gc_was_parked;
+
+		/*
+		 * Whether the collector was refused a finaliser by this push, and only
+		 * by it: the push runs no script code and so no nested callback, which
+		 * means nothing else can have set or cleared the flag between the two
+		 * statements around the call. Cleared again so it never outlives this
+		 * frame.
+		 */
+		result_push_refused_finalizers = sandbox->finalizers_refused;
+		sandbox->finalizers_refused = false;
 		LUAEXT_NO_RAISE_BEGIN(L);
 	}
 
@@ -834,6 +1375,9 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	for (index = 0; index < argc; index++) {
 		luaext_host_zval_release(sandbox, &params[index]);
 	}
+
+	luaext_phpcall_drop_held(sandbox, &held_closure);
+	luaext_phpcall_drop_held(sandbox, &held_object);
 
 	/*
 	 * An exception pending here will pin these arguments through its trace once
@@ -898,6 +1442,9 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 	LUAEXT_CHECK(L);
 
 	if (EG(exception) != NULL) {
+		/* Before the count is set: a finaliser's own failed callback would take it. */
+		luaext_phpcall_window(L, sandbox, true);
+
 		/* Consumed by the raise on the very next statement. */
 		sandbox->failed_call_argument_bytes = failed_argument_bytes;
 		/*
@@ -905,6 +1452,10 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 		 * Does not return.
 		 */
 		luaext_error_raise_from_exception(L);
+	}
+
+	if (verdict == LUAEXT_PHPCALL_ARGS_NO_MEMORY) {
+		luaext_phpcall_raise_refused(L, label, argc, true);
 	}
 
 	/* After the exception routing on purpose: a real exception outranks the gate's message. */
@@ -928,18 +1479,46 @@ int luaext_phpcall_invoke_target(lua_State *L, const luaext_phpcall_target *targ
 						   "The arguments to the host callback %s could not be converted", label);
 	}
 
+	/*
+	 * The finalisers the collector was refused during this callback's own result
+	 * push wait for the window below. A scripted loop whose allocation comes
+	 * mostly from callback results would otherwise have every collector step land
+	 * inside a push and never reach the queue. Only where nothing here is owned
+	 * any more (the result sits on the Lua stack, and the run works above it) may
+	 * the window run them, and only when no other host frame is open, so the
+	 * limits can stop a finaliser and a fatal in it latches on the call that owns
+	 * it. Costs a few loads when nothing waits.
+	 */
+	if (result_push_refused_finalizers) {
+		sandbox->finalizers_awaiting_window = true;
+	}
+
+	luaext_phpcall_window(L, sandbox, false);
+
 	return 1;
 }
 
-/* The C closure every registered callable is reached through. */
+/*
+ * The C closure every registered callable is reached through.
+ *
+ * THE STORAGE IS ONLY TO BE READ BEFORE THE DISPATCH. A script that replaced the
+ * metatable's __gc with a Lua function of its own can finalise this closure's box
+ * while the callback runs (a finaliser it keeps the closure in, called by hand),
+ * and that releases the storage the pointer below names: the fcc is handed to the
+ * deferred queue, which drains at a callback window, at the return of a nested call
+ * (which can run during this dispatch, so the call holds its own references) or at the
+ * outermost return, but the name and the storage itself are freed. So everything the closure needs (the fcc, the label) is taken
+ * from the storage first, and nothing reads `slot`, `target.fcc` or the label
+ * once the arguments are released.
+ */
 static int luaext_phpcall_invoke(lua_State *L)
 {
-	luaext_phpcall_ud *slot = (luaext_phpcall_ud *)lua_touserdata(L, lua_upvalueindex(1));
+	luaext_phpcall_ud *slot = luaext_phpcall_storage(L, lua_upvalueindex(1));
 	luaext_phpcall_target target = {0};
 
 	/* Only read out of the storage once the storage has been vouched for: a
 	 * userdata that is not ours has no name field to read. */
-	if (slot == NULL || slot->magic != LUAEXT_PHPCALL_MAGIC || !ZEND_FCC_INITIALIZED(slot->fcc)) {
+	if (slot == NULL || !ZEND_FCC_INITIALIZED(slot->fcc)) {
 		luaext_error_raise(L, LUAEXT_ERR_ABORT, true,
 						   "A host callback was invoked after its storage was released");
 	}
@@ -978,25 +1557,42 @@ static int luaext_phpcall_build_closure(lua_State *L)
 {
 	luaext_phpcall_build *build;
 	luaext_phpcall_ud *slot;
+	luaext_owned_box *box;
+	size_t charged;
 
 	LUAEXT_INTERNAL_ONLY(L, 1);
 	build = (luaext_phpcall_build *)lua_touserdata(L, 1);
 	lua_settop(L, 0);
 	luaL_checkstack(L, LUAEXT_PHPCALL_SLOTS, "luaext: no stack to build a host callback");
 
-	slot = (luaext_phpcall_ud *)lua_newuserdatauv(L, sizeof(*slot), 0);
+	box = (luaext_owned_box *)lua_newuserdatauv(L, sizeof(*box), 0);
+	box->magic = LUAEXT_PHPCALL_BOX_MAGIC;
+	box->node = NULL;
+	box->sandbox = LUAEXT_SB(L);
 
-	memset(slot, 0, sizeof(*slot));
-	slot->magic = LUAEXT_PHPCALL_MAGIC;
-	slot->fcc = empty_fcall_info_cache;
-
-	/*
-	 * __gc is armed before the storage owns anything. A raise from any step
-	 * below then still leaves a userdata the collector will finalise, rather
-	 * than one holding references nothing will ever release.
-	 */
+	/* The metatable before the storage exists: a raise here leaves a box that
+	 * names nothing, whose finaliser does nothing. */
 	luaext_phpcall_metatable(L);
 	lua_setmetatable(L, -2);
+
+	/* Billed before anything is allocated, where a refusal can still raise: the
+	 * entry, the storage and the name. Given back when the entry is released. */
+	charged = luaext_owned_cost(sizeof(*slot) + (build->name != NULL && build->name_len > 0
+													 ? _ZSTR_STRUCT_SIZE(build->name_len)
+													 : 0));
+
+	if (!luaext_alloc_charge(box->sandbox, charged)) {
+		luaext_error_raise(L, LUAEXT_ERR_MEMORY, true,
+						   "A host callback does not fit in the sandbox's memory budget");
+	}
+
+	/* From here nothing can raise until the closure is made: the storage is
+	 * persistent and listed on the sandbox, which releases it at close however
+	 * the box ends. */
+	slot = (luaext_phpcall_ud *)pecalloc(1, sizeof(*slot), 1);
+	slot->magic = LUAEXT_PHPCALL_MAGIC;
+	slot->fcc = empty_fcall_info_cache;
+	box->node = luaext_owned_add(box->sandbox, slot, luaext_phpcall_release_entry, charged);
 
 	zend_fcc_dup(&slot->fcc, &build->fcc);
 
@@ -1012,14 +1608,27 @@ static int luaext_phpcall_build_closure(lua_State *L)
 /*
  * Turn the Lua error a protected build failed with into a thrown PHP exception.
  *
- * Only a memory error can get here, so the class is the honest one rather than
- * a generic failure. lua_tostring() rather than luaL_tolstring(): this runs
+ * A refused allocation is a MemoryLimitError; any other failure keeps its own class
+ * (see luaext_error_throw_unless_memory). lua_tostring() rather than luaL_tolstring(): this runs
  * outside any protected call, and a __tostring metamethod must not be given the
  * chance to raise where nothing would catch it.
  */
-static void luaext_phpcall_throw_lua_failure(lua_State *L, const char *what, const char *name)
+static void luaext_phpcall_throw_lua_failure(lua_State *L, int status, const char *what,
+											 const char *name)
 {
-	const char *message = lua_tostring(L, -1);
+	const char *message;
+	char described[256];
+
+	/* Anything but a refused allocation (too little C stack, say) is classed as what it
+	 * is: a RuntimeError, or the breach the sandbox has latched. */
+	snprintf(described, sizeof(described), "Cannot %s \"%s\"", what,
+			 name != NULL ? name : LUAEXT_PHPCALL_ANONYMOUS);
+
+	if (luaext_error_throw_unless_memory(LUAEXT_SB(L), L, status, described)) {
+		return;
+	}
+
+	message = lua_tostring(L, -1);
 
 	zend_throw_exception_ex(luaext_ce_memory_limit_error, 0, "Cannot %s \"%s\": %s", what,
 							name != NULL ? name : LUAEXT_PHPCALL_ANONYMOUS,
@@ -1087,6 +1696,15 @@ bool luaext_phpcall_push(luaext_sandbox *sandbox, lua_State *L, zval *callable, 
 		return false;
 	}
 
+	/*
+	 * Resolving can autoload a class, which is host code: it may have closed the
+	 * sandbox, or let another fibre in. `L` was read before it, so it is read again.
+	 */
+	if (!luaext_sandbox_check_usable(sandbox)) {
+		return false;
+	}
+
+	L = luaext_exec_state(sandbox);
 	build.name = name;
 	build.name_len = name != NULL ? strlen(name) : 0;
 
@@ -1100,14 +1718,21 @@ bool luaext_phpcall_push(luaext_sandbox *sandbox, lua_State *L, zval *callable, 
 	lua_pushcfunction(L, luaext_phpcall_build_closure);
 	lua_pushlightuserdata(L, &build);
 
+	/* From a host callback an outer call may carry a breach: it is not this build's. */
+	luaext_fatal_scope latch_scope;
+
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	const void *armed = luaext_internal_arm(sandbox, &build);
 	int status = luaext_pcall_internal(sandbox, L, 1, 1);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
-		luaext_phpcall_throw_lua_failure(L, "expose a PHP callable to Lua as", name);
+		luaext_phpcall_throw_lua_failure(L, status, "expose a PHP callable to Lua as", name);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		return false;
 	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	return true;
 }
@@ -1148,7 +1773,7 @@ static int luaext_phpcall_build_table(lua_State *L)
 	 * a script is not allowed to see through, and a host registering a library
 	 * is not the caller that metatable exists to constrain.
 	 */
-	lua_pushglobaltable(L);
+	luaext_sandbox_push_globals(L);
 	lua_pushlstring(L, build->name, build->name_len);
 	lua_rawget(L, -2);
 
@@ -1241,6 +1866,12 @@ bool luaext_phpcall_register_table(luaext_sandbox *sandbox, const char *name, si
 		return false;
 	}
 
+	/* Checking a callable can autoload a class, which is host code that may have closed
+	 * the sandbox or let another fibre in: asked again before the interpreter is read. */
+	if (!luaext_sandbox_check_usable(sandbox)) {
+		return false;
+	}
+
 	build.sandbox = sandbox;
 	build.name = name;
 	build.name_len = name_len;
@@ -1261,14 +1892,34 @@ bool luaext_phpcall_register_table(luaext_sandbox *sandbox, const char *name, si
 	lua_pushcfunction(L, luaext_phpcall_build_table);
 	lua_pushlightuserdata(L, &build);
 
+	/*
+	 * A registration can be made from a host callback while an outer call
+	 * carries a latched breach (a <close> handler or finaliser calling the host
+	 * during the unwind). The latch is that call's, so the scope moves it aside:
+	 * delivering it here would let the callback's own catch consume it and the
+	 * script go on. Plain lua_pcall, as in unregister(), not
+	 * luaext_pcall_internal(): inside the scope the latch is this call's own and
+	 * luaext_error_throw_from_lua() needs it to classify a memory refusal, and
+	 * leaving the scope drops whatever this call latched and restores the
+	 * outer one, so nothing it set outlives it.
+	 */
+	luaext_fatal_scope latch_scope;
+
+	luaext_fatal_scope_enter(sandbox, &latch_scope);
 	const void *armed = luaext_internal_arm(sandbox, &build);
-	int status = luaext_pcall_internal(sandbox, L, 1, 0);
+	int status = luaext_pcall_host(sandbox, L, 1, 0, 0);
 	luaext_internal_disarm(sandbox, armed);
 
 	if (status != LUA_OK) {
-		luaext_phpcall_throw_lua_failure(L, "register the Lua library", name);
+		/* Classified like every other host-side pcall: a memory refusal is a
+		 * MemoryLimitError, any other failure (a replaced globals table, say)
+		 * a RuntimeError that says what happened. */
+		luaext_error_throw_from_lua(sandbox, L, status);
+		luaext_fatal_scope_leave(sandbox, &latch_scope);
 		return false;
 	}
+
+	luaext_fatal_scope_leave(sandbox, &latch_scope);
 
 	return !build.failed;
 }

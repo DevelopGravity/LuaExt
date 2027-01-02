@@ -25,7 +25,36 @@
 #
 # including `make -f Makefile clean`, which is the unscoped one.
 
+# Makefile.dev sets SHELL := /bin/bash and its recipes use bash syntax. Where
+# /bin/bash is missing (Alpine and other minimal images, a checkout used by an
+# installer there) including it makes every recipe, the build included, fail with
+# `make: /bin/bash: No such file or directory`. So it is included only when both
+# it and bash exist; otherwise the default goal and the generated Makefile's own
+# targets go there through the rules in the else branch below, and the targets
+# only Makefile.dev has stop with a message.
+ifneq ($(and $(wildcard /bin/bash),$(wildcard Makefile.dev)),)
 include Makefile.dev
+else
+.DEFAULT_GOAL := luaext-generated-default
+.PHONY: luaext-generated-default
+luaext-generated-default:
+	@$(MAKE) -f Makefile
+
+# Targets only Makefile.dev provides. Forwarded they would do nothing and report
+# success (`build` is "up to date" because phpize makes a build/ directory), so
+# they stop with a message instead. Keep in step with Makefile.dev's .PHONY list;
+# `clean`, `install`, `test` and the default goal go to the generated Makefile,
+# so here `clean` is its unscoped one.
+luaext_developer_targets := build reconfigure build-debug test-opcache check dev leak-check format format-check vendor-verify gen-stubs gen-stubs-check docs-check fuzz ci-local clean-tests
+.PHONY: $(luaext_developer_targets)
+$(luaext_developer_targets):
+	@echo "make $@ needs /bin/bash and Makefile.dev; use make -f Makefile for the generated build" >&2; exit 2
+endif
+
+# One goal at a time at this level: two forwarded goals (`make -j4 all install`)
+# would start two generated makes on the same objects. The compile itself runs in
+# the forwarded make, which still gets its -j.
+.NOTPARALLEL:
 
 # EVERYTHING NOT NAMED IN Makefile.dev MUST STILL REACH THE GENERATED MAKEFILE,
 # and this rule is required, not a convenience.
