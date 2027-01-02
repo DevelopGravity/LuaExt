@@ -24,7 +24,7 @@ Package: `developgravity/lua-ext` · extension name `luaext` · namespace `Devel
 Via [PIE](https://github.com/php/pie):
 
 ```bash
-pie install developgravity/lua-ext:0.1.0-rc.3
+pie install developgravity/lua-ext:0.1.0-rc.4
 ```
 
 **The version suffix is required**, and while the releases are still release candidates it has to name one explicitly — a bare `pie install developgravity/lua-ext` looks for a stable version and finds none. Linux and macOS build from source; Windows x64 installs the prebuilt DLL attached to that release. Building from a checkout works too: `phpize && ./configure && make && make install`. The configure options `--enable-luaext-debug` and `--enable-luaext-sanitize=<list>` are for development; see [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -34,7 +34,7 @@ pie install developgravity/lua-ext:0.1.0-rc.3
 For IDE autocomplete and static analysis without loading the extension, add the stub package as a dev dependency. Name a version, for the same reason as above:
 
 ```bash
-composer require --dev developgravity/lua-ext-stubs:0.1.0-rc.3
+composer require --dev developgravity/lua-ext-stubs:0.1.0-rc.4
 ```
 
 Its files declare real classes, so they are never autoloaded. Tools read them: PHPStan needs them under `scanFiles` (not `stubFiles`), Psalm under `<stubs>`, PhpStorm needs nothing. [stubs/README.md](stubs/README.md) has the configuration.

@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0-rc.4] - 2027-01-02
+
 Changes since `0.1.0-rc.3`. Entries under **Changed** that need a change in host code or configuration come first.
 
 ### Changed

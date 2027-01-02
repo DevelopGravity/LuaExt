@@ -11,7 +11,7 @@ composer require --dev developgravity/lua-ext-stubs:<version>
 
 Use the version of the extension you run. The stub package carries the same version
 numbers as the extension, with no `v` prefix: `0.2.0` here is the API of `luaext` `0.2.0`.
-While only pre-releases exist, name one in full, for example `0.1.0-rc.3`: Composer
+While only pre-releases exist, name one in full, for example `0.1.0-rc.4`: Composer
 refuses a pre-release when you give no version, because its default minimum stability is
 `stable`.
 
